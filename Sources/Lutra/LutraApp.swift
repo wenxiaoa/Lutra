@@ -1,0 +1,101 @@
+import SwiftUI
+import AppKit
+
+final class LutraAppDelegate: NSObject, NSApplicationDelegate {
+    private var windowObservers: [NSObjectProtocol] = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+
+        DispatchQueue.main.async {
+            for window in NSApplication.shared.windows {
+                Self.configureImmersiveWindow(window)
+            }
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        }
+
+        // Re-ensure transparent full-bleed titlebar after exiting native macOS Fullscreen
+        let exitObs = NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { note in
+            if let win = note.object as? NSWindow {
+                Self.configureImmersiveWindow(win)
+            }
+        }
+        windowObservers.append(exitObs)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    static func configureImmersiveWindow(_ window: NSWindow) {
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        if !window.styleMask.contains(.fullScreen) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.06, alpha: 1.0)
+        window.isMovableByWindowBackground = false
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(type)?.alphaValue = 1.0
+            window.standardWindowButton(type)?.isHidden = false
+        }
+    }
+}
+
+@main
+struct LutraApp: App {
+    @NSApplicationDelegateAdaptor(LutraAppDelegate.self) private var appDelegate
+    @StateObject private var emby = EmbyService()
+
+    var body: some Scene {
+        // Use standard WindowGroup + .unified(showsTitle: false) instead of .hiddenTitleBar
+        // to avoid macOS SwiftUI's fullscreen hit-testing, toolbar band, and exit-fullscreen layout bugs.
+        WindowGroup("Lutra") {
+            RootView(emby: emby)
+                .frame(minWidth: 1060, minHeight: 680)
+                .background(WindowConfigurator())
+        }
+        .defaultSize(width: 1360, height: 860)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+            CommandMenu("媒体库") {
+                Button("刷新首页与片库") {
+                    Task { await emby.fetchHomeContent(force: true) }
+                }
+                .keyboardShortcut("r", modifiers: [.command])
+
+                Button("搜索影片与剧集") {
+                    NotificationCenter.default.post(name: .embyOpenSearch, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: [.command])
+            }
+        }
+    }
+}
+
+private struct WindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                LutraAppDelegate.configureImmersiveWindow(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                LutraAppDelegate.configureImmersiveWindow(window)
+            }
+        }
+    }
+}

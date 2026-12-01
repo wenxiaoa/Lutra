@@ -1,0 +1,473 @@
+import SwiftUI
+import AppKit
+
+// MARK: - Full-Page Liquid Glass Settings View (Top Nav Tab #4: "设置")
+
+struct SettingsView: View {
+    @ObservedObject var emby: EmbyService
+    let isWindowFullscreen: Bool
+    let onAddNewServer: () -> Void
+
+    @ViewState private var newBackupLine: String = ""
+    @ViewState private var isRefreshing: Bool = false
+
+    var body: some View {
+        ZStack {
+            // Subtle ambient color fields so Liquid Glass panels refract rich depth
+            ZStack {
+                Circle()
+                    .fill(Color.indigo.opacity(0.16))
+                    .frame(width: 520, height: 520)
+                    .blur(radius: 130)
+                    .offset(x: -260, y: -160)
+
+                Circle()
+                    .fill(Color.cyan.opacity(0.10))
+                    .frame(width: 440, height: 440)
+                    .blur(radius: 130)
+                    .offset(x: 280, y: 160)
+            }
+            .allowsHitTesting(false)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 24) {
+                    // Page Title
+                    HStack(alignment: .center) {
+                        Text("设置")
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundStyle(.white)
+
+                        Spacer()
+
+                        Button {
+                            guard !isRefreshing else { return }
+                            isRefreshing = true
+                            Task {
+                                await emby.fetchHomeContent(force: true)
+                                isRefreshing = false
+                            }
+                        } label: {
+                            HStack(spacing: 7) {
+                                if isRefreshing {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                Text(isRefreshing ? "正在同步..." : "刷新媒体库")
+                                    .font(.system(size: 13, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8.5)
+                            .liquidGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    // 1. Current Server & Account Card
+                    if let prof = emby.activeProfile {
+                        VStack(alignment: .leading, spacing: 16) {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.14))
+                                        .frame(width: 44, height: 44)
+                                    Image(systemName: "externaldrive.connected.to.line.below.fill")
+                                        .font(.system(size: 19, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                }
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 8) {
+                                        Text(prof.name)
+                                            .font(.system(size: 17, weight: .bold))
+                                            .foregroundStyle(.white)
+                                        Text("已连接")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 8.5)
+                                            .padding(.vertical, 2.5)
+                                            .background(Color.white.opacity(0.94), in: Capsule())
+                                    }
+
+                                    Text("\(prof.username)  ·  \(emby.serverURL)")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    emby.logout()
+                                } label: {
+                                    Text("退出账号")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.red.opacity(0.95))
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 7.5)
+                                        .liquidGlassCapsule(interactive: true, tint: .red.opacity(0.18))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(22)
+                        .liquidGlassRounded(cornerRadius: 20)
+
+                        // 2. Server Lines / Backup Routes Card
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("服务器线路切换")
+                                .font(.system(size: 15.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.95))
+
+                            VStack(spacing: 8) {
+                                ForEach(prof.allLines, id: \.self) { line in
+                                    let isActive = (line == emby.serverURL)
+                                    let isBackup = prof.backupURLs.contains(line)
+
+                                    HStack(spacing: 12) {
+                                        Button {
+                                            guard !isActive else { return }
+                                            Task { await emby.switchLine(to: line) }
+                                        } label: {
+                                            HStack(spacing: 10) {
+                                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 15, weight: .semibold))
+                                                    .foregroundStyle(isActive ? .white : .white.opacity(0.4))
+
+                                                Text(line)
+                                                    .font(.system(size: 13.5, weight: isActive ? .semibold : .regular, design: .monospaced))
+                                                    .foregroundStyle(.white.opacity(isActive ? 0.96 : 0.72))
+                                                    .lineLimit(1)
+
+                                                if line == prof.primaryURL {
+                                                    Text("主线路")
+                                                        .font(.system(size: 10.5, weight: .semibold))
+                                                        .foregroundStyle(.white.opacity(0.6))
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.white.opacity(0.08), in: Capsule())
+                                                }
+
+                                                Spacer()
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        if isBackup {
+                                            Button {
+                                                emby.removeBackupLine(line)
+                                            } label: {
+                                                Image(systemName: "trash")
+                                                    .font(.system(size: 12.5))
+                                                    .foregroundStyle(.white.opacity(0.48))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("移除此备用线路")
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(isActive ? Color.white.opacity(0.09) : Color.white.opacity(0.035))
+                                    )
+                                }
+                            }
+
+                            HStack(spacing: 10) {
+                                TextField("输入备用线路地址（如 https://host:port）", text: $newBackupLine)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 9)
+                                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
+                                    )
+
+                                Button {
+                                    emby.addBackupLine(newBackupLine)
+                                    newBackupLine = ""
+                                } label: {
+                                    Text("添加线路")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(Color.white.opacity(0.92), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(newBackupLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(22)
+                        .liquidGlassRounded(cornerRadius: 20)
+                    }
+
+                    // 3. Playback Engine Card
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("播放内核")
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
+
+                        VStack(spacing: 8) {
+                            ForEach(PlayerEnginePreference.allCases) { eng in
+                                let isChosen = (emby.enginePreference == eng)
+                                Button {
+                                    emby.enginePreference = eng
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(isChosen ? .white : .white.opacity(0.4))
+
+                                        Text(eng.label)
+                                            .font(.system(size: 13.5, weight: isChosen ? .semibold : .regular))
+                                            .foregroundStyle(.white.opacity(isChosen ? 0.96 : 0.72))
+
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(isChosen ? Color.white.opacity(0.10) : Color.white.opacity(0.035))
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(22)
+                    .liquidGlassRounded(cornerRadius: 20)
+
+                    // 4. Home Library Visibility & Ordering Card ("首页媒体库展示管理")
+                    if !emby.orderedAllLibraries.isEmpty {
+                        let orderedLibs = emby.orderedAllLibraries
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(alignment: .center) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("首页媒体库展示管理")
+                                        .font(.system(size: 15.5, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.95))
+                                    Text("调整首页快捷频道与内容货架的排序及显隐（排在前面的启用媒体库将优先作为首页货架加载）")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.white.opacity(0.52))
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    emby.resetLibraryDisplayPreferences()
+                                } label: {
+                                    Text("恢复默认")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.88))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .liquidGlassCapsule(interactive: true)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            VStack(spacing: 6) {
+                                ForEach(Array(orderedLibs.enumerated()), id: \.element.Id) { idx, lib in
+                                    let hidden = emby.isLibraryHidden(lib.Id)
+                                    HStack(spacing: 10) {
+                                        Text("\(idx + 1)")
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(hidden ? 0.28 : 0.55))
+                                            .frame(width: 22, alignment: .trailing)
+
+                                        Text(lib.Name)
+                                            .font(.system(size: 13.5, weight: hidden ? .regular : .semibold))
+                                            .foregroundStyle(.white.opacity(hidden ? 0.42 : 0.94))
+                                            .lineLimit(1)
+
+                                        Spacer(minLength: 10)
+
+                                        HStack(spacing: 4) {
+                                            Button {
+                                                emby.moveLibraryToTop(libId: lib.Id)
+                                            } label: {
+                                                Image(systemName: "arrow.up.to.line")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(.white.opacity(idx == 0 ? 0.2 : 0.72))
+                                                    .frame(width: 26, height: 26)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(idx == 0)
+                                            .help("置顶")
+
+                                            Button {
+                                                emby.moveLibrary(libId: lib.Id, offset: -1)
+                                            } label: {
+                                                Image(systemName: "chevron.up")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(.white.opacity(idx == 0 ? 0.2 : 0.72))
+                                                    .frame(width: 26, height: 26)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(idx == 0)
+                                            .help("上移")
+
+                                            Button {
+                                                emby.moveLibrary(libId: lib.Id, offset: 1)
+                                            } label: {
+                                                Image(systemName: "chevron.down")
+                                                    .font(.system(size: 11, weight: .semibold))
+                                                    .foregroundStyle(.white.opacity(idx == orderedLibs.count - 1 ? 0.2 : 0.72))
+                                                    .frame(width: 26, height: 26)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(idx == orderedLibs.count - 1)
+                                            .help("下移")
+                                        }
+
+                                        Button {
+                                            emby.toggleLibraryVisibility(lib.Id)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: hidden ? "eye.slash" : "eye.fill")
+                                                    .font(.system(size: 10.5, weight: .bold))
+                                                Text(hidden ? "已隐藏" : "显示")
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                            }
+                                            .foregroundStyle(hidden ? .white.opacity(0.58) : .black)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                hidden ? Color.white.opacity(0.08) : Color.white.opacity(0.94),
+                                                in: Capsule()
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7.5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .fill(Color.white.opacity(hidden ? 0.02 : 0.055))
+                                    )
+                                }
+                            }
+                        }
+                        .padding(22)
+                        .liquidGlassRounded(cornerRadius: 20)
+                    }
+
+                    // 5. Multi-Server Profiles Card
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text("媒体服务器档案")
+                                .font(.system(size: 15.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.95))
+
+                            Spacer()
+
+                            Button(action: onAddNewServer) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                    Text("添加服务器")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .liquidGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        ForEach(emby.savedServers) { prof in
+                            let isCurrent = (prof.id == emby.activeProfileId)
+                            HStack(spacing: 12) {
+                                Image(systemName: isCurrent ? "checkmark.seal.fill" : "server.rack")
+                                    .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(prof.name)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text("\(prof.username)  ·  \(prof.activeURL)")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.white.opacity(0.5))
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                if !isCurrent {
+                                    Button {
+                                        emby.applyProfile(prof)
+                                        Task { await emby.fetchHomeContent(force: true) }
+                                    } label: {
+                                        Text("切换")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(.black)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 5.5)
+                                            .background(Color.white, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        emby.deleteServerProfile(prof)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .foregroundStyle(.white.opacity(0.45))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(isCurrent ? Color.white.opacity(0.08) : Color.white.opacity(0.035))
+                            )
+                        }
+                    }
+                    .padding(22)
+                    .liquidGlassRounded(cornerRadius: 20)
+
+                    // 6. Lutra 1.0 Brand Footer
+                    HStack(spacing: 12) {
+                        Image(nsImage: NSApplication.shared.applicationIconImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 38, height: 38)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Lutra")
+                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.92))
+                            Text("Version 1.0.0  ·  Native Liquid Glass Cinema")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.45))
+                        }
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .liquidGlassRounded(cornerRadius: 16, clear: true)
+                }
+                .frame(maxWidth: 780)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 40)
+                .padding(.top, isWindowFullscreen ? 112 : 98)
+                .padding(.bottom, 64)
+            }
+        }
+    }
+}

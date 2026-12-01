@@ -1,0 +1,977 @@
+import SwiftUI
+
+// MARK: - Full-Window Liquid Glass Media Detail View (Supports Movie, Series & Episode)
+
+struct MediaDetailView: View {
+    let initialItem: EmbyItem
+    @ObservedObject var emby: EmbyService
+    let onPlay: (PlaybackLaunchRequest) -> Void
+    let onOpenItem: (EmbyItem) -> Void
+
+    @ViewState private var item: EmbyItem
+    @ViewState private var seasons: [EmbyItem] = []
+    @ViewState private var selectedSeasonId: String?
+    @ViewState private var episodes: [EmbyItem] = []
+    @ViewState private var similarItems: [EmbyItem] = []
+    @ViewState private var isLoadingEpisodes = false
+
+    // Pre-Playback Selectors (Video Source, Audio, Subtitle)
+    @ViewState private var selectedMediaSourceId: String?
+    @ViewState private var selectedAudioIndex: Int?
+    @ViewState private var selectedSubtitleIndex: Int? = nil // -1 = Off, nil = Default
+
+    init(
+        item: EmbyItem,
+        emby: EmbyService,
+        onPlay: @escaping (PlaybackLaunchRequest) -> Void,
+        onOpenItem: @escaping (EmbyItem) -> Void
+    ) {
+        self.initialItem = item
+        self.emby = emby
+        self.onPlay = onPlay
+        self.onOpenItem = onOpenItem
+        let overlaid = emby.overlayFreshLocalProgress(on: item)
+        self._item = ViewState(initialValue: overlaid)
+        self._selectedMediaSourceId = ViewState(initialValue: overlaid.MediaSources?.first?.Id)
+    }
+
+    /// For Movies/Episodes, inspects `item`; for TV Series, inspects the target playable episode
+    private var streamTargetItem: EmbyItem {
+        if item.isSeries, let ep = primaryPlayableEpisode {
+            return ep
+        }
+        return item
+    }
+
+    private var availableSources: [EmbyMediaSource] {
+        streamTargetItem.MediaSources ?? []
+    }
+
+    private var activeMediaSource: EmbyMediaSource? {
+        guard !availableSources.isEmpty else { return nil }
+        if let wanted = selectedMediaSourceId,
+           let found = availableSources.first(where: { $0.Id == wanted }) {
+            return found
+        }
+        return availableSources.first
+    }
+
+    private var audioStreams: [EmbyMediaStream] {
+        let streams = activeMediaSource?.MediaStreams ?? streamTargetItem.MediaStreams ?? []
+        return streams.filter { $0.Type == "Audio" }
+    }
+
+    private var subtitleStreams: [EmbyMediaStream] {
+        let streams = activeMediaSource?.MediaStreams ?? streamTargetItem.MediaStreams ?? []
+        return streams.filter { $0.Type == "Subtitle" }
+    }
+
+    private var primaryPlayableEpisode: EmbyItem? {
+        guard item.isSeries else { return nil }
+        if let inProgress = episodes.first(where: { $0.resumeSeconds > 15 && !$0.isPlayed }) {
+            return inProgress
+        }
+        if let nextUnplayed = episodes.first(where: { !$0.isPlayed }) {
+            return nextUnplayed
+        }
+        return episodes.first
+    }
+
+    private var activeFallbackDate: String? {
+        streamTargetItem.formattedDateAdded ?? item.formattedDateAdded
+    }
+
+    /// Pure metadata value chips (NO field names!)
+    private var pureDetailValueChips: [String] {
+        var chips: [String] = []
+        if let genres = item.Genres, !genres.isEmpty {
+            chips.append(genres.joined(separator: " / "))
+        }
+        if let directors = item.People?.filter({ $0.Type == "Director" }).map(\.Name), !directors.isEmpty {
+            chips.append(directors.prefix(3).joined(separator: " · "))
+        }
+        if let premiere = item.formattedPremiereDate {
+            chips.append(premiere)
+        }
+        if let src = activeMediaSource {
+            for val in src.pureMetadataValues(fallbackDate: activeFallbackDate) where !chips.contains(val) {
+                chips.append(val)
+            }
+        } else if let added = activeFallbackDate, !chips.contains(added) {
+            chips.append(added)
+        }
+        return chips
+    }
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 26) {
+                // 1. Cinematic Full-Bleed Backdrop Header + Percentage-Filled Continue Play Button
+                headerBanner
+
+                // 2. Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (NO field labels, NO 版本1/字幕数!)
+                if !availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty {
+                    streamSelectorsBar
+                        .padding(.horizontal, 44)
+                }
+
+                // 3. Plot Overview & Pure-Value Metadata Strip (NO field labels!)
+                overviewAndPureValuesSection
+                    .padding(.horizontal, 44)
+
+                // 4. TV Series OR Episode's Sibling Episodes Browser
+                if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
+                    seasonsAndEpisodesSection
+                }
+
+                // 5. Cast & Crew
+                if let people = item.People, !people.isEmpty {
+                    castSection(people: Array(people.prefix(18)))
+                }
+
+                // 6. Similar Recommendations
+                if !similarItems.isEmpty {
+                    MediaShelfSection(title: "相关推荐", items: similarItems) { sim in
+                        PosterCardView(
+                            item: sim,
+                            emby: emby,
+                            onSelect: { onOpenItem(sim) },
+                            onPlayDirect: {
+                                if sim.isSeries {
+                                    onOpenItem(sim)
+                                } else {
+                                    onPlay(PlaybackLaunchRequest(item: sim))
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            .padding(.bottom, 64)
+        }
+        .ignoresSafeArea(edges: .top)
+        .task(id: initialItem.Id) {
+            await loadFullDetails()
+        }
+        .onReceive(emby.$localPlaybackSnapshots) { _ in
+            self.item = emby.overlayFreshLocalProgress(on: self.item)
+            if !self.episodes.isEmpty {
+                self.episodes = self.episodes.map { emby.overlayFreshLocalProgress(on: $0) }
+            }
+        }
+        .onChange(of: primaryPlayableEpisode?.Id) { _, _ in
+            syncDefaultTracksForActiveSource()
+        }
+    }
+
+    // MARK: - Header Banner
+
+    private var headerBanner: some View {
+        ZStack(alignment: .bottomLeading) {
+            GeometryReader { geo in
+                if let backdrop = emby.backdropURL(for: item, maxWidth: 1920)
+                    ?? (item.isEpisode ? emby.wideCardURL(for: item, maxWidth: 1600) : nil) {
+                    CachedRemoteImage(url: backdrop, maxPixelSize: 1600) {
+                        detailAmbientFallback(size: geo.size)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                } else {
+                    detailAmbientFallback(size: geo.size)
+                }
+            }
+            .frame(height: 500)
+
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(0.34), location: 0.0),
+                    .init(color: .clear, location: 0.28),
+                    .init(color: Color(red: 0.04, green: 0.04, blue: 0.06).opacity(0.76), location: 0.75),
+                    .init(color: Color(red: 0.04, green: 0.04, blue: 0.06), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 500)
+            .allowsHitTesting(false)
+
+            LinearGradient(
+                colors: [.black.opacity(0.72), .black.opacity(0.26), .clear],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 500)
+            .allowsHitTesting(false)
+
+            HStack(alignment: .bottom, spacing: 28) {
+                CachedRemoteImage(url: emby.posterURL(for: item, maxWidth: 480), maxPixelSize: 480) {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
+                }
+                .frame(width: 168, height: 252)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.6), radius: 22, y: 10)
+
+                VStack(alignment: .leading, spacing: 13) {
+                    if item.isEpisode, let seriesName = item.SeriesName, !seriesName.isEmpty {
+                        Button {
+                            if let seriesId = item.SeriesId {
+                                Task {
+                                    if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                        onOpenItem(series)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "tv")
+                                Text(seriesName)
+                                if let code = item.episodeCode, !code.isEmpty {
+                                    Text("·")
+                                    Text(code)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5.5)
+                            .liquidGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if !item.isEpisode, let logoURL = emby.logoURL(for: item, maxWidth: 760) {
+                        CachedRemoteImage(url: logoURL, contentMode: .fit, maxPixelSize: 760) {
+                            Text(item.Name)
+                                .font(.system(size: 36, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: 380, maxHeight: 92, alignment: .bottomLeading)
+                        .shadow(color: .black.opacity(0.5), radius: 10, y: 4)
+                    } else {
+                        Text(item.Name)
+                            .font(.system(size: 36, weight: .bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                    }
+
+                    if let orig = item.OriginalTitle, !orig.isEmpty, orig != item.Name {
+                        Text(orig)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.58))
+                    }
+
+                    HStack(spacing: 8) {
+                        if let year = item.ProductionYear {
+                            Text(String(year))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+
+                        if !item.durationText.isEmpty {
+                            Text("·").foregroundStyle(.white.opacity(0.4))
+                            Text(item.durationText)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+
+                        if let official = item.OfficialRating, !official.isEmpty {
+                            MediaBadgePill(text: official)
+                        }
+
+                        if let rating = item.CommunityRating, rating > 0 {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: "star.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.yellow)
+                                Text(String(format: "%.1f", rating))
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.95))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .liquidGlassCapsule(clear: true)
+                        }
+
+                        ForEach(streamTargetItem.mediaBadges(for: activeMediaSource), id: \.self) { badge in
+                            MediaBadgePill(text: badge)
+                        }
+                    }
+
+                    // Primary Action Buttons with Percentage-Filled Progress Bar!
+                    LiquidGlassCluster(spacing: 12) {
+                        HStack(spacing: 12) {
+                            if item.isSeries {
+                                if let targetEp = primaryPlayableEpisode {
+                                    let hasResume = targetEp.resumeSeconds > 15
+                                    let pctText = Int(round(targetEp.progressRatio * 100))
+                                    LiquidGlassProgressPlayButton(
+                                        title: hasResume
+                                            ? "继续播放 \(targetEp.episodeShortCode ?? "") · \(pctText)%（\(targetEp.resumeTimeFormatted)）"
+                                            : "播放 \(targetEp.episodeShortCode ?? "第 1 集")",
+                                        progress: hasResume ? targetEp.progressRatio : 0,
+                                        action: {
+                                            onPlay(PlaybackLaunchRequest(
+                                                item: targetEp,
+                                                mediaSourceId: activeMediaSource?.Id,
+                                                preferredAudioStreamIndex: selectedAudioIndex,
+                                                preferredSubtitleStreamIndex: selectedSubtitleIndex,
+                                                episodeQueue: episodes
+                                            ))
+                                        }
+                                    )
+                                }
+                            } else {
+                                let hasResume = item.resumeSeconds > 15 || item.progressRatio > 0.01
+                                let pctText = Int(round(item.progressRatio * 100))
+                                LiquidGlassProgressPlayButton(
+                                    title: hasResume
+                                        ? "继续播放 · \(pctText)%（\(item.resumeTimeFormatted)）"
+                                        : "立即播放",
+                                    progress: hasResume ? item.progressRatio : 0,
+                                    action: {
+                                        launchPlayback(fromBeginning: false)
+                                    }
+                                )
+
+                                if hasResume {
+                                    Button {
+                                        launchPlayback(fromBeginning: true)
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "arrow.counterclockwise")
+                                            Text("从头播放")
+                                        }
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 11)
+                                        .liquidGlassCapsule(interactive: true)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            Button {
+                                Task {
+                                    let target = !item.isPlayed
+                                    if await emby.setPlayed(itemId: item.Id, played: target),
+                                       let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+                                        self.item = refreshed
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: item.isPlayed ? "checkmark" : "checkmark")
+                                    .font(.system(size: 14.5, weight: .bold))
+                                    .foregroundStyle(item.isPlayed ? .black : .white)
+                                    .frame(width: 42, height: 42)
+                                    .background {
+                                        if item.isPlayed {
+                                            Circle().fill(Color.white.opacity(0.95))
+                                        } else {
+                                            Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.isPlayed ? "标记为未观看" : "标记为已观看")
+
+                            Button {
+                                Task {
+                                    let target = !item.isFavorite
+                                    if await emby.setFavorite(itemId: item.Id, favorite: target),
+                                       let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+                                        self.item = refreshed
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: item.isFavorite ? "heart.fill" : "heart")
+                                    .font(.system(size: 15.5, weight: .semibold))
+                                    .foregroundStyle(item.isFavorite ? .black : .white)
+                                    .frame(width: 42, height: 42)
+                                    .background {
+                                        if item.isFavorite {
+                                            Circle().fill(Color.white.opacity(0.95))
+                                        } else {
+                                            Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .help(item.isFavorite ? "取消收藏" : "加入收藏")
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 44)
+            .padding(.bottom, 22)
+        }
+    }
+
+    // MARK: - Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (Capped Widths + Full Dropdown Specs!)
+
+    private var streamSelectorsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LiquidGlassCluster(spacing: 10) {
+                HStack(spacing: 10) {
+                    if item.isSeries, let ep = primaryPlayableEpisode, let code = ep.episodeShortCode {
+                        Text(code)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8.5)
+                            .liquidGlassCapsule()
+                    }
+
+                    // 1. Video Source Selector: Concise middle-truncated filename + size on collapsed capsule; full rich values in dropdown!
+                    if !availableSources.isEmpty {
+                        let collapsedSourceText = Self.middleShorten(
+                            activeMediaSource?.compactCapsuleTitle ?? availableSources[0].compactCapsuleTitle,
+                            head: 24,
+                            tail: 18
+                        )
+
+                        Menu {
+                            ForEach(availableSources, id: \.Id) { src in
+                                Button {
+                                    selectedMediaSourceId = src.Id
+                                    syncDefaultTracks(for: src)
+                                } label: {
+                                    HStack {
+                                        Text(src.richValuesSummary(fallbackDate: activeFallbackDate))
+                                        if src.Id == activeMediaSource?.Id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            pureValueSelectorCapsule(
+                                icon: "film.stack.fill",
+                                value: collapsedSourceText,
+                                maxWidth: 360,
+                                truncationMode: .middle
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+
+                    // 2. Audio Track Selector: Capped width so Subtitle selector never gets pushed off-screen
+                    if !audioStreams.isEmpty {
+                        let currentAudio = audioStreams.first(where: { $0.Index == selectedAudioIndex })
+                            ?? audioStreams.first(where: { $0.IsDefault == true })
+                            ?? audioStreams.first
+                        let collapsedAudioText = Self.tailShorten(currentAudio?.readableTitle ?? "", limit: 28)
+
+                        Menu {
+                            ForEach(audioStreams) { stream in
+                                Button {
+                                    selectedAudioIndex = stream.Index
+                                } label: {
+                                    HStack {
+                                        Text(stream.readableTitle)
+                                        if stream.Index == currentAudio?.Index {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            pureValueSelectorCapsule(
+                                icon: "speaker.wave.2.fill",
+                                value: collapsedAudioText,
+                                maxWidth: 250,
+                                truncationMode: .tail
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+
+                    // 3. Subtitle Track Selector
+                    if !subtitleStreams.isEmpty {
+                        let currentSubTitle: String = {
+                            if selectedSubtitleIndex == -1 { return "关闭字幕" }
+                            if let sIdx = selectedSubtitleIndex,
+                               let match = subtitleStreams.first(where: { $0.Index == sIdx }) {
+                                return match.readableTitle
+                            }
+                            if let def = subtitleStreams.first(where: { $0.IsDefault == true }) {
+                                return def.readableTitle
+                            }
+                            return subtitleStreams.first?.readableTitle ?? ""
+                        }()
+                        let collapsedSubText = Self.tailShorten(currentSubTitle, limit: 28)
+
+                        Menu {
+                            Button {
+                                selectedSubtitleIndex = -1
+                            } label: {
+                                HStack {
+                                    Text("关闭字幕")
+                                    if selectedSubtitleIndex == -1 { Image(systemName: "checkmark") }
+                                }
+                            }
+                            Divider()
+                            ForEach(subtitleStreams) { sub in
+                                Button {
+                                    selectedSubtitleIndex = sub.Index
+                                } label: {
+                                    HStack {
+                                        Text(sub.readableTitle)
+                                        let isEffective = (selectedSubtitleIndex == sub.Index) ||
+                                            (selectedSubtitleIndex == nil && (sub.IsDefault == true || sub.Index == subtitleStreams.first?.Index))
+                                        if isEffective {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            pureValueSelectorCapsule(
+                                icon: "captions.bubble.fill",
+                                value: collapsedSubText,
+                                maxWidth: 250,
+                                truncationMode: .tail
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func pureValueSelectorCapsule(
+        icon: String,
+        value: String,
+        maxWidth: CGFloat = 320,
+        truncationMode: Text.TruncationMode = .tail
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.76))
+            Text(value)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.96))
+                .lineLimit(1)
+                .truncationMode(truncationMode)
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(.white.opacity(0.48))
+        }
+        .padding(.horizontal, 15)
+        .padding(.vertical, 9)
+        .frame(maxWidth: maxWidth)
+        .liquidGlassCapsule(interactive: true)
+    }
+
+    private static func middleShorten(_ text: String, head: Int, tail: Int) -> String {
+        guard text.count > (head + tail + 3) else { return text }
+        return "\(text.prefix(head))…\(text.suffix(tail))"
+    }
+
+    private static func tailShorten(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        return "\(text.prefix(limit - 1))…"
+    }
+
+    // MARK: - Overview & Pure-Value Metadata Chips (Zero Field Labels!)
+
+    private var overviewAndPureValuesSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let tagline = item.Taglines?.first, !tagline.isEmpty {
+                Text("“\(tagline)”")
+                    .font(.system(size: 15, weight: .semibold))
+                    .italic()
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+
+            if let overview = item.Overview, !overview.isEmpty {
+                Text(overview)
+                    .font(.system(size: 14.5))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineSpacing(5)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !pureDetailValueChips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(pureDetailValueChips, id: \.self) { val in
+                            Text(val)
+                                .font(.system(size: 12, weight: .medium, design: .rounded))
+                                .foregroundStyle(.white.opacity(0.78))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .liquidGlassCapsule(clear: true)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - Seasons & Episodes Section
+
+    private var seasonsAndEpisodesSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Text(item.isEpisode ? "同季分集列表" : "剧集选集")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.95))
+
+                if seasons.count > 1, let seriesId = item.isSeries ? item.Id : item.SeriesId {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LiquidGlassCluster(spacing: 8) {
+                            HStack(spacing: 8) {
+                                ForEach(seasons) { season in
+                                    let isSelected = season.Id == selectedSeasonId
+                                    Button {
+                                        selectedSeasonId = season.Id
+                                        Task { await loadEpisodes(seriesId: seriesId, seasonId: season.Id) }
+                                    } label: {
+                                        Text(season.Name)
+                                            .font(.system(size: 13, weight: isSelected ? .bold : .medium))
+                                            .foregroundStyle(isSelected ? .black : .white.opacity(0.88))
+                                            .padding(.horizontal, 15)
+                                            .padding(.vertical, 7)
+                                            .background {
+                                                if isSelected {
+                                                    Capsule().fill(Color.white.opacity(0.95))
+                                                } else {
+                                                    Capsule().fill(Color.clear).liquidGlassCapsule(interactive: true)
+                                                }
+                                            }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer()
+
+                if !episodes.isEmpty {
+                    Text("\(episodes.count) 集")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+            }
+            .padding(.horizontal, 44)
+
+            if isLoadingEpisodes {
+                HStack {
+                    Spacer()
+                    ProgressView("加载分集列表...")
+                        .tint(.white)
+                    Spacer()
+                }
+                .padding(.vertical, 30)
+            } else {
+                LazyVStack(spacing: 12) {
+                    ForEach(episodes) { ep in
+                        EpisodeCardRow(
+                            episode: ep,
+                            isCurrentViewing: item.isEpisode && ep.Id == item.Id,
+                            emby: emby,
+                            onOpenEpisodeDetail: {
+                                if ep.Id != item.Id {
+                                    onOpenItem(ep)
+                                }
+                            },
+                            onPlayDirect: {
+                                onPlay(PlaybackLaunchRequest(
+                                    item: ep,
+                                    mediaSourceId: ep.MediaSources?.first?.Id,
+                                    episodeQueue: episodes
+                                ))
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 44)
+            }
+        }
+    }
+
+    // MARK: - Cast Section
+
+    private func castSection(people: [EmbyPerson]) -> some View {
+        MediaShelfSection(title: "演职人员", items: people) { person in
+            VStack(spacing: 8) {
+                CachedRemoteImage(url: emby.personImageURL(for: person), maxPixelSize: 260) {
+                    Circle()
+                        .fill(Color.white.opacity(0.08))
+                        .overlay {
+                            Image(systemName: "person.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white.opacity(0.32))
+                        }
+                }
+                .frame(width: 96, height: 96)
+                .clipShape(Circle())
+                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+
+                Text(person.Name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .frame(width: 108)
+
+                if let role = person.Role, !role.isEmpty {
+                    Text(role)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                        .frame(width: 108)
+                }
+            }
+        }
+    }
+
+    private func detailAmbientFallback(size: CGSize) -> some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.11, green: 0.13, blue: 0.19), Color(red: 0.04, green: 0.04, blue: 0.06)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            CachedRemoteImage(url: emby.posterURL(for: item, maxWidth: 480), maxPixelSize: 360) {
+                Color.clear
+            }
+            .frame(width: size.width, height: size.height)
+            .blur(radius: 42)
+            .scaleEffect(1.22)
+            .overlay(Color.black.opacity(0.32))
+        }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+    }
+
+    // MARK: - Helpers
+
+    private func launchPlayback(fromBeginning: Bool) {
+        onPlay(PlaybackLaunchRequest(
+            item: item,
+            mediaSourceId: activeMediaSource?.Id,
+            preferredAudioStreamIndex: selectedAudioIndex,
+            preferredSubtitleStreamIndex: selectedSubtitleIndex,
+            startFromBeginning: fromBeginning,
+            episodeQueue: episodes
+        ))
+    }
+
+    private func syncDefaultTracksForActiveSource() {
+        if let src = activeMediaSource {
+            selectedMediaSourceId = src.Id
+            syncDefaultTracks(for: src)
+        }
+    }
+
+    private func syncDefaultTracks(for src: EmbyMediaSource) {
+        let streams = src.MediaStreams ?? []
+        selectedAudioIndex = streams.first(where: { $0.Type == "Audio" && $0.IsDefault == true })?.Index
+            ?? streams.first(where: { $0.Type == "Audio" })?.Index
+        selectedSubtitleIndex = streams.first(where: { $0.Type == "Subtitle" && $0.IsDefault == true })?.Index
+            ?? streams.first(where: { $0.Type == "Subtitle" })?.Index
+    }
+
+    private func loadFullDetails() async {
+        if let full = await emby.fetchItemDetail(itemId: initialItem.Id) {
+            self.item = full
+            if let firstSrc = full.MediaSources?.first {
+                self.selectedMediaSourceId = firstSrc.Id
+                syncDefaultTracks(for: firstSrc)
+            }
+        }
+
+        if item.isSeries {
+            let fetchedSeasons = await emby.fetchSeasons(seriesId: item.Id)
+            self.seasons = fetchedSeasons
+            if let firstRegular = fetchedSeasons.first(where: { ($0.IndexNumber ?? 1) > 0 }) ?? fetchedSeasons.first {
+                self.selectedSeasonId = firstRegular.Id
+                await loadEpisodes(seriesId: item.Id, seasonId: firstRegular.Id)
+            } else {
+                await loadEpisodes(seriesId: item.Id, seasonId: nil)
+            }
+            syncDefaultTracksForActiveSource()
+        } else if item.isEpisode, let seriesId = item.SeriesId {
+            let fetchedSeasons = await emby.fetchSeasons(seriesId: seriesId)
+            self.seasons = fetchedSeasons
+            let targetSeason = item.SeasonId ?? fetchedSeasons.first?.Id
+            self.selectedSeasonId = targetSeason
+            await loadEpisodes(seriesId: seriesId, seasonId: targetSeason)
+        }
+
+        let simTargetId = (item.isEpisode ? item.SeriesId : item.Id) ?? item.Id
+        self.similarItems = await emby.fetchSimilar(itemId: simTargetId)
+    }
+
+    private func loadEpisodes(seriesId: String, seasonId: String?) async {
+        isLoadingEpisodes = true
+        self.episodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: seasonId)
+        isLoadingEpisodes = false
+    }
+}
+
+// MARK: - Episode Horizontal Row Card
+// Fixed 210×118 thumbnail on left (zero empty space around image!) + adaptive full-width text on right,
+// with video source dropdown & subtitle count badge cleanly removed.
+
+private struct EpisodeCardRow: View {
+    let episode: EmbyItem
+    var isCurrentViewing: Bool = false
+    @ObservedObject var emby: EmbyService
+    let onOpenEpisodeDetail: () -> Void
+    let onPlayDirect: () -> Void
+
+    @ViewState private var isHovered = false
+
+    private let thumbWidth: CGFloat = 210
+    private let thumbHeight: CGFloat = 118
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 18) {
+            // Strictly fixed 210×118 thumbnail container — never expands when window widens!
+            ZStack(alignment: .bottomTrailing) {
+                CachedRemoteImage(url: emby.wideCardURL(for: episode, maxWidth: 480), maxPixelSize: 480) {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.white.opacity(0.07))
+                        .overlay {
+                            Image(systemName: "play.rectangle")
+                                .foregroundStyle(.white.opacity(0.3))
+                        }
+                }
+                .frame(width: thumbWidth, height: thumbHeight)
+                .clipped()
+
+                // Dedicated Play Button pinned to bottom-right of the 210×118 thumbnail
+                Button(action: onPlayDirect) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(isHovered ? .black : .white)
+                        .frame(width: 34, height: 34)
+                        .background {
+                            if isHovered {
+                                Circle().fill(Color.white)
+                            } else {
+                                Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                            }
+                        }
+                        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 10)
+                .padding(.bottom, (episode.progressRatio > 0 && !episode.isPlayed) ? 14 : 10)
+                .help("立即播放本集")
+
+                // Watch Progress Bar pinned strictly inside thumbnail width
+                if episode.progressRatio > 0 && !episode.isPlayed {
+                    let barTrackWidth = thumbWidth - 16
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.black.opacity(0.62))
+                            .frame(width: barTrackWidth, height: 3.5)
+                        Capsule().fill(Color.white)
+                            .frame(width: max(barTrackWidth * episode.progressRatio, 5), height: 3.5)
+                    }
+                    .frame(width: barTrackWidth, height: 3.5)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 7)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(width: thumbWidth, height: thumbHeight)
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
+            )
+
+            // Adaptive Text Column: Fills 100% of remaining horizontal row width when window widens!
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 8) {
+                    if let idx = episode.IndexNumber {
+                        Text("第 \(idx) 集")
+                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(isCurrentViewing ? .white : .white.opacity(0.65))
+                    }
+
+                    Text(episode.Name)
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.96))
+                        .lineLimit(1)
+
+                    if isCurrentViewing {
+                        Text("当前查看")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.94), in: Capsule())
+                    }
+
+                    if episode.isPlayed {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.black, .white.opacity(0.90))
+                    }
+
+                    Spacer(minLength: 12)
+
+                    if !episode.durationText.isEmpty {
+                        Text(episode.durationText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+
+                if let overview = episode.Overview, !overview.isEmpty {
+                    Text(overview)
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.white.opacity(0.66))
+                        .lineSpacing(3)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if !episode.mediaBadges.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(episode.mediaBadges.prefix(4), id: \.self) { badge in
+                            MediaBadgePill(text: badge)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(13)
+        .liquidGlassRounded(
+            cornerRadius: 15,
+            interactive: false,
+            tint: isCurrentViewing ? .white.opacity(0.14) : (isHovered ? .white.opacity(0.08) : nil),
+            clear: !isCurrentViewing && !isHovered
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .onTapGesture(perform: onOpenEpisodeDetail)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.16), value: isHovered)
+    }
+}

@@ -1,0 +1,17 @@
+# Swift Package Manager & Build Outputs
+.build/
+.swiftpm/
+dist/
+*.dmg
+*.app/
+
+# macOS System Metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode / IDE User State
+*.xcodeproj/project.xcworkspace/xcuserdata/
+xcuserdata/
+DerivedData/
