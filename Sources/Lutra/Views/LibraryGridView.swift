@@ -44,8 +44,10 @@ enum WatchedStatusFilter: String, CaseIterable, Identifiable {
 
 struct LibraryGridView: View {
     let title: String
+    var subtitle: String? = nil
     var parentId: String? = nil
     var includeItemTypes: String? = nil
+    var personId: String? = nil
     var isFavoriteOnly: Bool = false
     var isWindowFullscreen: Bool = false
 
@@ -73,7 +75,11 @@ struct LibraryGridView: View {
                         Text(title)
                             .font(.system(size: 30, weight: .bold))
                             .foregroundStyle(.white)
-                        if totalCount > 0 {
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(totalCount > 0 ? "\(subtitle)  ·  共 \(totalCount) 部作品" : subtitle)
+                                .font(.subheadline)
+                                .foregroundStyle(.white.opacity(0.55))
+                        } else if totalCount > 0 {
                             Text("共 \(totalCount) 部作品")
                                 .font(.subheadline)
                                 .foregroundStyle(.white.opacity(0.5))
@@ -243,11 +249,15 @@ struct LibraryGridView: View {
             }
             .padding(.bottom, 56)
         }
-        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")") {
+        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")") {
             selectedGenre = ""
-            genres = await emby.fetchGenres(parentId: parentId, includeItemTypes: includeItemTypes)
+            if personId == nil {
+                genres = await emby.fetchGenres(parentId: parentId, includeItemTypes: includeItemTypes)
+            } else {
+                genres = []
+            }
         }
-        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(isFavoriteOnly)|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(selectedGenre)") {
+        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")|\(isFavoriteOnly)|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(selectedGenre)") {
             await reloadFromScratch()
         }
     }
@@ -257,6 +267,7 @@ struct LibraryGridView: View {
         let result = await emby.fetchLibraryPage(
             parentId: parentId,
             includeItemTypes: includeItemTypes,
+            personId: personId,
             sortBy: sortOption.sortBy,
             sortOrder: sortOption.sortOrder,
             isFavorite: isFavoriteOnly,
@@ -276,6 +287,7 @@ struct LibraryGridView: View {
         let next = await emby.fetchLibraryPage(
             parentId: parentId,
             includeItemTypes: includeItemTypes,
+            personId: personId,
             sortBy: sortOption.sortBy,
             sortOrder: sortOption.sortOrder,
             isFavorite: isFavoriteOnly,

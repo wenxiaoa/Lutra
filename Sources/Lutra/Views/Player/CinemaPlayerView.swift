@@ -52,11 +52,63 @@ private final class DisplaySleepBlocker {
     }
 }
 
+@MainActor
+private enum MiniPlayerWindowCoordinator {
+    static var savedNormalFrame: NSRect?
+    static var isTransitioningEpisode: Bool = false
+
+    static func enterMiniPlayer(window win: NSWindow) {
+        if savedNormalFrame == nil {
+            savedNormalFrame = win.frame
+        }
+        win.contentMinSize = NSSize(width: 360, height: 202)
+        win.level = .floating
+        win.collectionBehavior.insert(.canJoinAllSpaces)
+        win.aspectRatio = NSSize(width: 16, height: 9)
+
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            win.standardWindowButton(type)?.alphaValue = 0.0
+            win.standardWindowButton(type)?.isHidden = true
+        }
+
+        let visible = (win.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let pipW: CGFloat = 480
+        let pipH: CGFloat = 270
+        let targetFrame = NSRect(
+            x: visible.maxX - pipW - 24,
+            y: visible.minY + 28,
+            width: pipW,
+            height: pipH
+        )
+        win.setFrame(targetFrame, display: true, animate: true)
+    }
+
+    static func exitMiniPlayer(window win: NSWindow, animate: Bool, restoreTrafficLightsVisible: Bool) {
+        win.level = .normal
+        win.collectionBehavior.remove(.canJoinAllSpaces)
+        win.resizeIncrements = NSSize(width: 1, height: 1)
+
+        if let saved = savedNormalFrame {
+            win.setFrame(saved, display: true, animate: animate)
+            savedNormalFrame = nil
+        }
+        win.contentMinSize = NSSize(width: 1060, height: 680)
+
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            if let btn = win.standardWindowButton(type) {
+                btn.isHidden = false
+                btn.alphaValue = restoreTrafficLightsVisible ? 1.0 : 0.0
+            }
+        }
+    }
+}
+
 private final class InteractionClock {
     var hudShownAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     var lastActiveTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     var lastWindowExitTime: CFAbsoluteTime = 0
     var lastProgressReport: CFAbsoluteTime = 0
+    var lastVolumeToastTime: CFAbsoluteTime = 0
 
     weak var canvasNSView: PlayerCanvasInteractionOverlay.CanvasGestureNSView?
     var bottomPodFrame: CGRect = .zero
@@ -142,6 +194,7 @@ private final class InteractionClock {
 struct CinemaPlayerView: View {
     let request: PlaybackLaunchRequest
     @ObservedObject var emby: EmbyService
+    @Binding var isMiniPlayerBinding: Bool
     let onClose: () -> Void
     let onSwitchEpisode: (PlaybackLaunchRequest) -> Void
 
@@ -177,11 +230,15 @@ struct CinemaPlayerView: View {
     @ViewState private var showEpisodeDrawer: Bool = false
     @ViewState private var showPlaybackStats: Bool = true
     @ViewState private var isHoldingFastForward: Bool = false
+    @ViewState private var showVolumeToast: Bool = false
+    @ViewState private var autoReconnectCount: Int = 0
+    @ViewState private var isAutoReconnecting: Bool = false
 
     @ViewState private var hasReportedStart: Bool = false
     @ViewState private var keyDownMonitor: Any?
     @ViewState private var keyUpMonitor: Any?
     @ViewState private var mouseMoveMonitor: Any?
+    @ViewState private var scrollWheelMonitor: Any?
 
     private let clock = InteractionClock()
     private let sleepBlocker = DisplaySleepBlocker()
@@ -276,17 +333,21 @@ struct CinemaPlayerView: View {
         // Top-level GeometryReader locks EVERY subview strictly inside physical window bounds!
         GeometryReader { viewport in
             let vw = max(viewport.size.width, 320)
-            let vh = max(viewport.size.height, 240)
-            let adaptivePodWidth = min(max(round(vw * 0.50), 540), 760)
+            let vh = max(viewport.size.height, 200)
+            let isCompactMini = isMiniPlayerBinding || vw < 580
+            let adaptivePodWidth = isCompactMini
+                ? max(vw - 24, 336)
+                : min(max(round(vw * 0.50), 540), 760)
             let isVideoReady = (useAVPlayerMode || mpvController.hasFirstFrame) &&
                 streamError == nil && mpvController.playerError == nil
             let effectiveBottomPodVisible = showHUD && isVideoReady
 
             // Apple TV / Infuse Synchronized Bottom Stack Geometry:
-            // Idle: subtitles sit cleanly at bottom (24pt / 28pt).
-            // Active: control pod sits at bottom (22pt / 26pt) and smoothly lifts subtitles to `podTop + 16pt` on the exact same curve!
-            let idleSubtitleBottom: CGFloat = (isWindowFullscreen ? 28 : 24) + CGFloat(mpvController.subtitleExtraLiftPt)
-            let liftedSubtitleBottom: CGFloat = max(measuredPodTotalHeight + 16, idleSubtitleBottom)
+            // Idle: subtitles sit cleanly at bottom (24pt / 28pt, or 14pt in Mini Player).
+            // Active: control pod sits at bottom and smoothly lifts subtitles to `podTop + 14pt` on the exact same curve!
+            let idleSubtitleBottom: CGFloat = (isCompactMini ? 14 : (isWindowFullscreen ? 28 : 24)) +
+                (isCompactMini ? 0 : CGFloat(mpvController.subtitleExtraLiftPt))
+            let liftedSubtitleBottom: CGFloat = max(measuredPodTotalHeight + (isCompactMini ? 10 : 16), idleSubtitleBottom)
             let bottomSyncAnimation: Animation = effectiveBottomPodVisible
                 ? .spring(response: 0.34, dampingFraction: 0.88)
                 : .easeInOut(duration: 0.50)
@@ -356,31 +417,60 @@ struct CinemaPlayerView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 4. Temporary Hold-to-2x Speed Pill (Top Center)
-                if isHoldingFastForward {
-                    VStack {
-                        HStack(spacing: 6) {
-                            Text(String(format: "%.1fx", useAVPlayerMode ? avRate : mpvController.playbackSpeed))
-                                .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                            Image(systemName: "forward.fill")
-                                .font(.system(size: 10.5, weight: .bold))
+                // 4. Top-Center Transient Pills (Hold-to-2x Speed · Scroll Volume · Silent Reconnect)
+                if isHoldingFastForward || showVolumeToast || isAutoReconnecting {
+                    VStack(spacing: 8) {
+                        if isAutoReconnecting {
+                            HStack(spacing: 7) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                                Text("网络波动，正在自动重连...")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 7.5)
+                            .liquidGlassCapsule()
+                            .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
+                        } else if isHoldingFastForward {
+                            HStack(spacing: 6) {
+                                Text(String(format: "%.1fx", useAVPlayerMode ? avRate : mpvController.playbackSpeed))
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                Image(systemName: "forward.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .liquidGlassCapsule()
+                            .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
+                        } else if showVolumeToast {
+                            let volInt = Int(round(mpvController.volume))
+                            let icon = volInt <= 1 ? "speaker.slash.fill" : (volInt < 45 ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
+                            HStack(spacing: 7) {
+                                Image(systemName: icon)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("\(volInt)%")
+                                    .font(.system(size: 12.5, weight: .bold, design: .rounded).monospacedDigit())
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .liquidGlassCapsule()
+                            .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
                         }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .liquidGlassCapsule()
-                        .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
-                        .padding(.top, isWindowFullscreen ? 50 : 38)
 
                         Spacer()
                     }
+                    .padding(.top, isCompactMini ? 16 : (isWindowFullscreen ? 50 : 38))
                     .frame(width: vw, height: vh)
                     .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
                 }
 
                 // 5. Error Recovery Card
-                if let err = streamError ?? mpvController.playerError {
+                if !isAutoReconnecting, let err = streamError ?? mpvController.playerError {
                     VStack(spacing: 16) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 38))
@@ -496,7 +586,10 @@ struct CinemaPlayerView: View {
 
                 // 8. Unified Apple TV / Infuse HUD (Top Bar + Natural Bottom-Anchored Control Pod)
                 VStack(spacing: 0) {
-                    topOverlayBar(isInfoCardVisible: showHUD && isVideoReady && showPlaybackStats)
+                    topOverlayBar(
+                        isInfoCardVisible: showHUD && isVideoReady && showPlaybackStats && !isCompactMini,
+                        isCompactMini: isCompactMini
+                    )
                         .opacity(showHUD ? 1.0 : 0.0)
                         .offset(y: showHUD ? 0 : -6)
                         .allowsHitTesting(showHUD)
@@ -510,7 +603,8 @@ struct CinemaPlayerView: View {
                     if !useAVPlayerMode {
                         AppleTVFloatingControlPod(
                             podWidth: adaptivePodWidth,
-                            bottomMargin: isWindowFullscreen ? 26 : 22,
+                            bottomMargin: isCompactMini ? 12 : (isWindowFullscreen ? 26 : 22),
+                            isMiniPlayer: isMiniPlayerBinding,
                             controller: mpvController,
                             timeline: mpvController.timeline,
                             availableSources: availableSources,
@@ -533,6 +627,7 @@ struct CinemaPlayerView: View {
                                 clock.bottomPodFrame = frameInRoot
                             },
                             onUserInteract: { wakeFullHUD() },
+                            onToggleMiniPlayer: { toggleMiniPlayerMode() },
                             onSelectMediaSource: { newSourceId in
                                 selectedMediaSourceId = newSourceId
                                 Task { await prepareAndStartPlayback(preserveCurrentPosition: true) }
@@ -565,6 +660,8 @@ struct CinemaPlayerView: View {
         .ignoresSafeArea()
         .onChange(of: mpvController.hasFirstFrame) { _, ready in
             if ready {
+                autoReconnectCount = 0
+                isAutoReconnecting = false
                 let now = CFAbsoluteTimeGetCurrent()
                 clock.hudShownAt = now
                 clock.lastActiveTime = now
@@ -574,6 +671,10 @@ struct CinemaPlayerView: View {
         }
         .onChange(of: isCurrentlyPlaying) { _, playing in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
+            let curPos = useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.timeline.currentTime
+            let dur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+            let rate = useAVPlayerMode ? avRate : mpvController.playbackSpeed
+            NowPlayingManager.shared.updateProgress(duration: dur, elapsed: curPos, rate: rate, isPlaying: playing)
             if !playing {
                 manuallyHiddenWhilePaused = false
                 wakeFullHUD()
@@ -582,7 +683,27 @@ struct CinemaPlayerView: View {
                 clock.lastActiveTime = CFAbsoluteTimeGetCurrent()
             }
         }
-        .onChange(of: streamError != nil || mpvController.playerError != nil) { _, _ in
+        .onChange(of: mpvController.playerError) { _, newErr in
+            sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
+            guard let newErr, !newErr.isEmpty else { return }
+            // Automatic silent reconnect on mid-movie transient proxy/CDN drop (up to 2 attempts)
+            if mpvController.timeline.currentTime > 3 && autoReconnectCount < 2 {
+                autoReconnectCount += 1
+                isAutoReconnecting = true
+                mpvController.playerError = nil
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard !Task.isCancelled else { return }
+                    await prepareAndStartPlayback(preserveCurrentPosition: true)
+                    if streamError != nil {
+                        isAutoReconnecting = false
+                    }
+                }
+            } else {
+                isAutoReconnecting = false
+            }
+        }
+        .onChange(of: streamError != nil) { _, _ in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
@@ -602,6 +723,8 @@ struct CinemaPlayerView: View {
             setWindowTrafficLightsVisible(showHUD, animated: false)
         }
         .task {
+            MiniPlayerWindowCoordinator.isTransitioningEpisode = false
+            ImagePipeline.shared.trimMemoryCache()
             isWindowFullscreen = NSApplication.shared.keyWindow?.styleMask.contains(.fullScreen) == true
             selectedMediaSourceId = request.mediaSourceId ?? request.item.MediaSources?.first?.Id
             useAVPlayerMode = (emby.enginePreference == .nativeAVKit)
@@ -630,7 +753,14 @@ struct CinemaPlayerView: View {
         .onDisappear {
             sleepBlocker.release()
             NSCursor.setHiddenUntilMouseMoves(false)
-            setWindowTrafficLightsVisible(true, animated: false)
+            if !MiniPlayerWindowCoordinator.isTransitioningEpisode {
+                if isMiniPlayerBinding, let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
+                    isMiniPlayerBinding = false
+                    MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: false, restoreTrafficLightsVisible: true)
+                } else {
+                    setWindowTrafficLightsVisible(true, animated: false)
+                }
+            }
             removeKeyboardShortcuts()
             teardownEngines()
         }
@@ -640,6 +770,13 @@ struct CinemaPlayerView: View {
         guard let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first,
               !win.styleMask.contains(.fullScreen) else { return }
         let types: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        if isMiniPlayerBinding {
+            for type in types {
+                win.standardWindowButton(type)?.alphaValue = 0.0
+                win.standardWindowButton(type)?.isHidden = true
+            }
+            return
+        }
         for type in types {
             guard let btn = win.standardWindowButton(type) else { continue }
             btn.isHidden = false
@@ -656,16 +793,16 @@ struct CinemaPlayerView: View {
 
     // MARK: - Top Bar: Left Back + Title | Top-Right 3-Tier Floating Playback Info Card (Generous Edge Margins!)
 
-    private func topOverlayBar(isInfoCardVisible: Bool) -> some View {
+    private func topOverlayBar(isInfoCardVisible: Bool, isCompactMini: Bool) -> some View {
         HStack(alignment: .top, spacing: 16) {
-            HStack(alignment: .center, spacing: 14) {
+            HStack(alignment: .center, spacing: isCompactMini ? 10 : 14) {
                 Button {
                     closeAndSyncProgress()
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: isCompactMini ? 12.5 : 14, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
+                        .frame(width: isCompactMini ? 32 : 38, height: isCompactMini ? 32 : 38)
                         .liquidGlassCircle(interactive: true)
                 }
                 .buttonStyle(.plain)
@@ -673,23 +810,25 @@ struct CinemaPlayerView: View {
 
                 VStack(alignment: .leading, spacing: 2.5) {
                     if item.isEpisode {
-                        Text(item.displayTitle)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
+                        if !isCompactMini {
+                            Text(item.displayTitle)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(1)
+                        }
 
                         Text(appleTVEpisodeSubtitle)
-                            .font(.system(size: 15.5, weight: .bold))
+                            .font(.system(size: isCompactMini ? 13.5 : 15.5, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                     } else {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(item.Name)
-                                .font(.system(size: 16, weight: .bold))
+                                .font(.system(size: isCompactMini ? 14 : 16, weight: .bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
 
-                            if let year = item.ProductionYear {
+                            if !isCompactMini, let year = item.ProductionYear {
                                 Text(String(year))
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(.white.opacity(0.58))
@@ -705,32 +844,33 @@ struct CinemaPlayerView: View {
                 clock.topLeftFrame = rect
             }
 
-            Spacer(minLength: 20)
+            Spacer(minLength: 12)
 
-            TopRightPlaybackInfoCard(
-                sourceFileName: activeSourceFileName,
-                modeDescription: resolvedStream?.modeDescription ?? "Direct Play",
-                specBadges: mpvController.videoSpecBadges,
-                timeline: mpvController.timeline
-            )
-            .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .named("PlayerRootSpace"))
-            } action: { rect in
-                clock.topRightFrame = rect
+            if !isCompactMini {
+                TopRightPlaybackInfoCard(
+                    sourceFileName: activeSourceFileName,
+                    modeDescription: resolvedStream?.modeDescription ?? "Direct Play",
+                    specBadges: mpvController.videoSpecBadges,
+                    timeline: mpvController.timeline
+                )
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("PlayerRootSpace"))
+                } action: { rect in
+                    clock.topRightFrame = rect
+                }
+                .opacity(isInfoCardVisible ? 1.0 : 0.0)
+                .offset(y: isInfoCardVisible ? 0 : -6)
+                .allowsHitTesting(isInfoCardVisible)
+                .animation(
+                    isInfoCardVisible ? .easeOut(duration: 0.32) : .easeInOut(duration: 0.50),
+                    value: isInfoCardVisible
+                )
             }
-            .opacity(isInfoCardVisible ? 1.0 : 0.0)
-            .offset(y: isInfoCardVisible ? 0 : -6)
-            .allowsHitTesting(isInfoCardVisible)
-            .animation(
-                isInfoCardVisible ? .easeOut(duration: 0.32) : .easeInOut(duration: 0.50),
-                value: isInfoCardVisible
-            )
         }
-        // Generous edge margins in Windowed, Maximized Windowed, and Fullscreen modes:
-        // 48pt (windowed/maximized) clears traffic lights (y=8..22pt) by 26pt and leaves ample top rim breathing space!
-        .padding(.horizontal, isWindowFullscreen ? 38 : 34)
-        .padding(.top, isWindowFullscreen ? 52 : 48)
-        .padding(.bottom, 22)
+        // Generous edge margins in Windowed, Maximized Windowed, Fullscreen, and Mini-Player PiP modes:
+        .padding(.horizontal, isCompactMini ? 16 : (isWindowFullscreen ? 38 : 34))
+        .padding(.top, isCompactMini ? 14 : (isWindowFullscreen ? 52 : 48))
+        .padding(.bottom, isCompactMini ? 12 : 22)
         .background(
             LinearGradient(
                 colors: [.black.opacity(0.56), .black.opacity(0.18), .clear],
@@ -940,6 +1080,90 @@ struct CinemaPlayerView: View {
 
         let startTicks = Int64(resumeTarget * 10_000_000)
         hasReportedStart = true
+
+        // Register Cmd+Q safe termination flush hook
+        let capturedItem = item
+        let capturedMsId = resolved.mediaSource?.Id ?? selectedMediaSourceId
+        let capturedPsId = resolved.playSessionId
+        let isAV = useAVPlayerMode
+        let capturedAV = avPlayer
+        let mpvRef = mpvController
+        emby.activeSessionHook = EmbyService.ActivePlaybackSessionHook(
+            item: capturedItem,
+            mediaSourceId: capturedMsId,
+            playSessionId: capturedPsId,
+            hasReportedStart: { true },
+            currentPositionProvider: { [weak mpvRef, weak capturedAV] in
+                let pos = isAV ? (capturedAV?.currentTime().seconds ?? 0) : (mpvRef?.timeline.currentTime ?? 0)
+                let dur = (mpvRef?.timeline.duration ?? 0) > 0 ? (mpvRef?.timeline.duration ?? 0) : capturedItem.durationSeconds
+                return (pos, dur)
+            },
+            engineShutdown: { [weak mpvRef, weak capturedAV] in
+                capturedAV?.pause()
+                mpvRef?.shutdown()
+            }
+        )
+
+        // Activate macOS System Media Center (AirPods, Physical F7/F8/F9 Media Keys & Control Center Now Playing)
+        let npSubtitle: String? = {
+            if item.isEpisode {
+                if let code = item.episodeShortCode { return "\(item.displayTitle) · \(code)" }
+                return item.displayTitle
+            }
+            return item.ProductionYear.map(String.init)
+        }()
+        let hasNext = (nextEpisodeInQueue != nil)
+        NowPlayingManager.shared.activate(
+            title: item.Name,
+            subtitle: npSubtitle,
+            artworkURL: emby.posterURL(for: item, maxWidth: 600),
+            duration: item.durationSeconds,
+            elapsed: resumeTarget,
+            rate: useAVPlayerMode ? avRate : mpvController.playbackSpeed,
+            isPlaying: true,
+            handlers: NowPlayingManager.Handlers(
+                onPlay: {
+                    if isAV { capturedAV?.play() } else { mpvRef.setPaused(false) }
+                },
+                onPause: {
+                    if isAV { capturedAV?.pause() } else { mpvRef.setPaused(true) }
+                },
+                onTogglePlayPause: {
+                    if isAV {
+                        if (capturedAV?.rate ?? 0) > 0 { capturedAV?.pause() } else { capturedAV?.play() }
+                    } else {
+                        mpvRef.togglePlayPause()
+                    }
+                },
+                onSkipForward: { delta in
+                    if isAV, let p = capturedAV {
+                        p.seek(to: CMTime(seconds: p.currentTime().seconds + delta, preferredTimescale: 600))
+                    } else {
+                        mpvRef.seekRelative(by: delta)
+                    }
+                },
+                onSkipBackward: { delta in
+                    if isAV, let p = capturedAV {
+                        p.seek(to: CMTime(seconds: max(p.currentTime().seconds - delta, 0), preferredTimescale: 600))
+                    } else {
+                        mpvRef.seekRelative(by: -delta)
+                    }
+                },
+                onSeekTo: { targetSec in
+                    if isAV, let p = capturedAV {
+                        p.seek(to: CMTime(seconds: max(targetSec, 0), preferredTimescale: 600))
+                    } else {
+                        mpvRef.seekAbsolute(to: targetSec)
+                    }
+                },
+                onNextTrack: hasNext ? {
+                    if let nextEp = nextEpisodeInQueue {
+                        switchToEpisode(nextEp)
+                    }
+                } : nil
+            )
+        )
+
         Task {
             await emby.reportPlaybackStart(
                 itemId: item.Id,
@@ -1018,9 +1242,16 @@ struct CinemaPlayerView: View {
         }
 
         let now = CFAbsoluteTimeGetCurrent()
+        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+        NowPlayingManager.shared.updateProgress(
+            duration: knownDur,
+            elapsed: seconds,
+            rate: useAVPlayerMode ? avRate : mpvController.playbackSpeed,
+            isPlaying: !paused
+        )
+
         guard seconds > 1, now - clock.lastProgressReport >= 12 else { return }
         clock.lastProgressReport = now
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
         emby.recordLocalPlaybackProgress(item: item, seconds: seconds, knownDuration: knownDur)
 
         let ticks = Int64(seconds * 10_000_000)
@@ -1038,8 +1269,14 @@ struct CinemaPlayerView: View {
     }
 
     private func closeAndSyncProgress() {
+        emby.activeSessionHook = nil
         NSCursor.setHiddenUntilMouseMoves(false)
-        setWindowTrafficLightsVisible(true, animated: false)
+        if isMiniPlayerBinding, let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
+            isMiniPlayerBinding = false
+            MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: true, restoreTrafficLightsVisible: true)
+        } else {
+            setWindowTrafficLightsVisible(true, animated: false)
+        }
         let finalPos = useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.timeline.currentTime
         let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
@@ -1073,6 +1310,8 @@ struct CinemaPlayerView: View {
     }
 
     private func switchToEpisode(_ nextEp: EmbyItem) {
+        MiniPlayerWindowCoordinator.isTransitioningEpisode = true
+        emby.activeSessionHook = nil
         let finalPos = mpvController.timeline.currentTime
         let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
@@ -1123,6 +1362,8 @@ struct CinemaPlayerView: View {
     }
 
     private func teardownEngines() {
+        emby.activeSessionHook = nil
+        NowPlayingManager.shared.deactivate()
         sleepBlocker.release()
         cleanupAVPlayer()
         mpvController.shutdown()
@@ -1149,10 +1390,50 @@ struct CinemaPlayerView: View {
 
     private func toggleWindowFullscreen() {
         guard let win = NSApplication.shared.keyWindow else { return }
+        if isMiniPlayerBinding {
+            isMiniPlayerBinding = false
+            MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: false, restoreTrafficLightsVisible: showHUD)
+        }
         if !win.styleMask.contains(.fullScreen) {
             enteredFullscreenInPlayer = true
         }
         win.toggleFullScreen(nil)
+    }
+
+    private func toggleMiniPlayerMode() {
+        guard let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first else { return }
+        if isMiniPlayerBinding {
+            isMiniPlayerBinding = false
+            MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: true, restoreTrafficLightsVisible: showHUD)
+        } else {
+            if win.styleMask.contains(.fullScreen) {
+                win.toggleFullScreen(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.68) {
+                    isMiniPlayerBinding = true
+                    MiniPlayerWindowCoordinator.enterMiniPlayer(window: win)
+                }
+            } else {
+                isMiniPlayerBinding = true
+                MiniPlayerWindowCoordinator.enterMiniPlayer(window: win)
+            }
+        }
+    }
+
+    private func triggerVolumeScrollToast() {
+        let now = CFAbsoluteTimeGetCurrent()
+        clock.lastVolumeToastTime = now
+        if !showVolumeToast {
+            withAnimation(.easeOut(duration: 0.14)) {
+                showVolumeToast = true
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
+            if CFAbsoluteTimeGetCurrent() - clock.lastVolumeToastTime >= 0.98 {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    showVolumeToast = false
+                }
+            }
+        }
     }
 
     // MARK: - Ground-Truth AppKit Coordinate HUD State Machine (6-Scenario Precision)
@@ -1265,6 +1546,34 @@ struct CinemaPlayerView: View {
             return event
         }
 
+        // Vertical two-finger trackpad scroll / mouse wheel smooth volume adjustment
+        scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+            guard !useAVPlayerMode,
+                  let win = event.window,
+                  win == (clock.canvasNSView?.window ?? NSApplication.shared.keyWindow) else {
+                return event
+            }
+            // Allow EpisodeQuickDrawer to scroll normally when cursor is over the drawer
+            if showEpisodeDrawer, let nsView = clock.canvasNSView {
+                let local = nsView.convert(event.locationInWindow, from: nil)
+                let topDown = CGPoint(x: local.x, y: nsView.isFlipped ? local.y : (nsView.bounds.height - local.y))
+                if clock.drawerFrame.insetBy(dx: -8, dy: -8).contains(topDown) {
+                    return event
+                }
+            }
+            let dy = event.scrollingDeltaY
+            let dx = event.scrollingDeltaX
+            guard abs(dy) > max(abs(dx) * 1.2, 0.25) else { return event }
+            let delta = event.hasPreciseScrollingDeltas ? Double(dy) * 0.22 : Double(dy) * 2.4
+            let nextVol = min(max(mpvController.volume + delta, 0), 130)
+            if abs(nextVol - mpvController.volume) > 0.05 {
+                if nextVol > 5 { clock.preMuteVolume = nextVol }
+                mpvController.setVolume(nextVol)
+                triggerVolumeScrollToast()
+            }
+            return nil
+        }
+
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             switch event.keyCode {
             case 49: // Space
@@ -1330,9 +1639,19 @@ struct CinemaPlayerView: View {
                 }
                 return event
 
+            case 35: // P (Toggle Always-on-Top Mini Player PiP)
+                if event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                    wakeFullHUD()
+                    toggleMiniPlayerMode()
+                    return nil
+                }
+                return event
+
             case 53: // Esc
                 if showEpisodeDrawer {
                     withAnimation(.easeOut(duration: 0.2)) { showEpisodeDrawer = false }
+                } else if isMiniPlayerBinding {
+                    toggleMiniPlayerMode()
                 } else if let win = NSApplication.shared.keyWindow, win.styleMask.contains(.fullScreen) {
                     win.toggleFullScreen(nil)
                 } else {
@@ -1379,6 +1698,10 @@ struct CinemaPlayerView: View {
         if let m = mouseMoveMonitor {
             NSEvent.removeMonitor(m)
             mouseMoveMonitor = nil
+        }
+        if let m = scrollWheelMonitor {
+            NSEvent.removeMonitor(m)
+            scrollWheelMonitor = nil
         }
         if let m = keyDownMonitor {
             NSEvent.removeMonitor(m)
@@ -1469,6 +1792,7 @@ private struct PlayerCanvasInteractionOverlay: NSViewRepresentable {
 private struct AppleTVFloatingControlPod: View {
     let podWidth: CGFloat
     let bottomMargin: CGFloat
+    let isMiniPlayer: Bool
     @ObservedObject var controller: MPVPlayerController
     @ObservedObject var timeline: MPVTimelineState
     let availableSources: [EmbyMediaSource]
@@ -1483,6 +1807,7 @@ private struct AppleTVFloatingControlPod: View {
     let onVolumeDragActiveChanged: (Bool) -> Void
     let onCardFrameChanged: (CGRect) -> Void
     let onUserInteract: () -> Void
+    let onToggleMiniPlayer: () -> Void
     let onSelectMediaSource: (String) -> Void
     let onPickLocalSubtitle: () -> Void
 
@@ -1490,7 +1815,7 @@ private struct AppleTVFloatingControlPod: View {
     @ViewState private var dragPreviewSeconds: Double = 0
 
     private var uiScale: CGFloat {
-        min(max(podWidth / 640.0, 0.92), 1.14)
+        min(max(podWidth / 640.0, 0.78), 1.14)
     }
 
     private var shownPos: Double {
@@ -1535,22 +1860,24 @@ private struct AppleTVFloatingControlPod: View {
                         }
                         .buttonStyle(.plain)
 
-                        AppleTVMiniVolumeSlider(
-                            volume: controller.volume,
-                            onDragActiveChanged: onVolumeDragActiveChanged,
-                            onChange: { newVol in
-                                onUserInteract()
-                                if newVol > 5 { onSavePreMuteVolume(newVol) }
-                                controller.setVolume(newVol)
-                            }
-                        )
-                        .frame(width: round(70 * uiScale), height: 18)
+                        if podWidth >= 470 {
+                            AppleTVMiniVolumeSlider(
+                                volume: controller.volume,
+                                onDragActiveChanged: onVolumeDragActiveChanged,
+                                onChange: { newVol in
+                                    onUserInteract()
+                                    if newVol > 5 { onSavePreMuteVolume(newVol) }
+                                    controller.setVolume(newVol)
+                                }
+                            )
+                            .frame(width: round(70 * uiScale), height: 18)
+                        }
                     }
 
                     Spacer(minLength: 0)
 
-                    // Right Wing: Clean Monochrome Controls (1.0x · Audio&Subtitles · [Episode] · More)
-                    HStack(spacing: 10) {
+                    // Right Wing: Clean Monochrome Controls (1.0x · Audio&Subtitles · [Episode] · PiP · More)
+                    HStack(spacing: podWidth < 470 ? 6 : 9) {
                         let isCustomSpeed = abs(activeSpeed - 1.0) > 0.01
                         Menu {
                             ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { spd in
@@ -1658,6 +1985,18 @@ private struct AppleTVFloatingControlPod: View {
                             .buttonStyle(.plain)
                             .help("选集")
                         }
+
+                        Button {
+                            onUserInteract()
+                            onToggleMiniPlayer()
+                        } label: {
+                            Image(systemName: isMiniPlayer ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(isMiniPlayer ? 1.0 : 0.80))
+                                .frame(width: 26, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                        .help(isMiniPlayer ? "退出置顶小窗 (P)" : "置顶悬浮小窗 (P)")
 
                         Menu {
                             if !availableSources.isEmpty {
@@ -1873,7 +2212,8 @@ private struct AppleTVSubtitleOverlay: View {
     }
 
     private var primaryFontSize: CGFloat {
-        let base = min(max(viewportHeight * 0.031, 20.0), 35.0)
+        let minSize: CGFloat = viewportHeight < 420 ? 15.0 : 20.0
+        let base = min(max(viewportHeight * 0.031, minSize), 35.0)
         return round(base * CGFloat(scale) * 2.0) / 2.0
     }
 

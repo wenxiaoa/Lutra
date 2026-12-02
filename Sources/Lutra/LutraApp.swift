@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 
 final class LutraAppDelegate: NSObject, NSApplicationDelegate {
+    weak var embyService: EmbyService?
     private var windowObservers: [NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -32,6 +33,17 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let emby = embyService, emby.activeSessionHook != nil else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            await emby.flushActivePlaybackBeforeTermination()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     static func configureImmersiveWindow(_ window: NSWindow) {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -59,8 +71,10 @@ struct LutraApp: App {
         // to avoid macOS SwiftUI's fullscreen hit-testing, toolbar band, and exit-fullscreen layout bugs.
         WindowGroup("Lutra") {
             RootView(emby: emby)
-                .frame(minWidth: 1060, minHeight: 680)
                 .background(WindowConfigurator())
+                .onAppear {
+                    appDelegate.embyService = emby
+                }
         }
         .defaultSize(width: 1360, height: 860)
         .commands {

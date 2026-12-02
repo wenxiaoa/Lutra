@@ -61,6 +61,17 @@ final class EmbyService: ObservableObject {
     @Published var localPlaybackSnapshots: [String: (seconds: Double, duration: Double, updatedAt: Date)] = [:]
     @Published var libraryPrefsRevision: Int = 0
 
+    // Graceful Cmd+Q termination hook for active playback session
+    struct ActivePlaybackSessionHook {
+        let item: EmbyItem
+        let mediaSourceId: String?
+        let playSessionId: String?
+        let hasReportedStart: () -> Bool
+        let currentPositionProvider: () -> (seconds: Double, duration: Double)
+        let engineShutdown: () -> Void
+    }
+    var activeSessionHook: ActivePlaybackSessionHook?
+
     // Preferences
     @Published var enginePreference: PlayerEnginePreference {
         didSet { UserDefaults.standard.set(enginePreference.rawValue, forKey: "emby_engine_pref") }
@@ -120,9 +131,28 @@ final class EmbyService: ObservableObject {
     }
 
     private func loadSavedProfiles() {
+        var didMigratePlaintextTokens = false
         if let data = UserDefaults.standard.data(forKey: "emby_saved_profiles_v1"),
-           let decoded = try? JSONDecoder().decode([SavedServerProfile].self, from: data) {
+           var decoded = try? JSONDecoder().decode([SavedServerProfile].self, from: data) {
+            for idx in decoded.indices {
+                let pid = decoded[idx].id
+                if let kcToken = KeychainStore.readToken(for: pid), !kcToken.isEmpty {
+                    if !decoded[idx].accessToken.isEmpty {
+                        didMigratePlaintextTokens = true
+                    }
+                    decoded[idx].accessToken = kcToken
+                } else if !decoded[idx].accessToken.isEmpty {
+                    // One-time silent migration from plaintext UserDefaults plist -> macOS Keychain
+                    if KeychainStore.saveToken(decoded[idx].accessToken, for: pid) {
+                        didMigratePlaintextTokens = true
+                    }
+                }
+            }
             self.savedServers = decoded
+        }
+
+        if didMigratePlaintextTokens {
+            persistProfiles()
         }
 
         let lastActiveId = UserDefaults.standard.string(forKey: "emby_active_profile_id")
@@ -134,21 +164,156 @@ final class EmbyService: ObservableObject {
     }
 
     private func persistProfiles() {
-        if let data = try? JSONEncoder().encode(savedServers) {
+        var scrubbedForDefaults: [SavedServerProfile] = []
+        scrubbedForDefaults.reserveCapacity(savedServers.count)
+
+        for prof in savedServers {
+            var copy = prof
+            if !prof.accessToken.isEmpty {
+                if KeychainStore.saveToken(prof.accessToken, for: prof.id) {
+                    copy.accessToken = "" // Scrub plaintext token before writing UserDefaults plist
+                }
+            } else if KeychainStore.readToken(for: prof.id) != nil {
+                copy.accessToken = ""
+            }
+            scrubbedForDefaults.append(copy)
+        }
+
+        if let data = try? JSONEncoder().encode(scrubbedForDefaults) {
             UserDefaults.standard.set(data, forKey: "emby_saved_profiles_v1")
         }
         UserDefaults.standard.set(activeProfileId, forKey: "emby_active_profile_id")
     }
 
     func applyProfile(_ profile: SavedServerProfile) {
+        let resolvedToken = !profile.accessToken.isEmpty
+            ? profile.accessToken
+            : (KeychainStore.readToken(for: profile.id) ?? "")
         self.activeProfileId = profile.id
         self.serverURL = profile.activeURL
         self.apiPrefix = profile.apiPrefix
         self.serverName = profile.name
         self.userId = profile.userId
         self.username = profile.username
-        self.accessToken = profile.accessToken
+        self.accessToken = resolvedToken
+        if let idx = savedServers.firstIndex(where: { $0.id == profile.id }), savedServers[idx].accessToken != resolvedToken {
+            savedServers[idx].accessToken = resolvedToken
+        }
         persistProfiles()
+        loadCachedHomeSnapshot(for: profile.id)
+    }
+
+    // MARK: - Local SWR Home Snapshot Cache (< 15ms Cold Launch)
+
+    private static func homeSnapshotFileURL(for profileId: String) -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let cacheDir = appSupport.appendingPathComponent("Lutra/HomeCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let safeFileName = Data(profileId.utf8).base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "=", with: "")
+        return cacheDir.appendingPathComponent("home_\(safeFileName).json")
+    }
+
+    private func loadCachedHomeSnapshot(for profileId: String) {
+        guard let url = Self.homeSnapshotFileURL(for: profileId),
+              let data = try? Data(contentsOf: url),
+              let cached = try? JSONDecoder().decode(HomeSnapshotCache.self, from: data) else {
+            return
+        }
+        let hiddenResume = loadHiddenResumeIds()
+        let hiddenLibs = loadHiddenLibraryIds()
+        let orderedViews = sortLibrariesByUserOrder(cached.libraries)
+        self.libraries = orderedViews
+        self.resumeItems = cached.resumeItems.filter { !hiddenResume.contains($0.Id) }
+        self.nextUpItems = cached.nextUpItems.filter { !hiddenResume.contains($0.Id) }
+        self.latestMovies = cached.latestMovies
+        self.latestShows = cached.latestShows
+        var sections = cached.sections
+            .filter { !hiddenLibs.contains($0.library.Id) }
+            .map { (library: $0.library, items: $0.items) }
+        let orderedIds = loadOrderedLibraryIds()
+        if !orderedIds.isEmpty {
+            var rank: [String: Int] = [:]
+            for (i, id) in orderedIds.enumerated() { rank[id] = i }
+            sections.sort { (rank[$0.library.Id] ?? 999) < (rank[$1.library.Id] ?? 999) }
+        }
+        self.librarySections = sections
+    }
+
+    private func persistCurrentHomeSnapshot(for profileId: String) {
+        guard let url = Self.homeSnapshotFileURL(for: profileId) else { return }
+        let snapshot = HomeSnapshotCache(
+            libraries: libraries,
+            resumeItems: resumeItems,
+            nextUpItems: nextUpItems,
+            latestMovies: latestMovies,
+            latestShows: latestShows,
+            sections: librarySections.map { CachedLibraryShelf(library: $0.library, items: $0.items) },
+            savedAt: Date()
+        )
+        Task.detached(priority: .utility) {
+            if let encoded = try? JSONEncoder().encode(snapshot) {
+                try? encoded.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private static func deleteCachedHomeSnapshot(for profileId: String) {
+        guard let url = Self.homeSnapshotFileURL(for: profileId) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    // MARK: - Graceful App Termination Flush (Cmd + Q Safe Progress Sync)
+
+    func flushActivePlaybackBeforeTermination() async {
+        guard let hook = activeSessionHook else { return }
+        activeSessionHook = nil
+
+        let (finalPos, knownDur) = hook.currentPositionProvider()
+        if finalPos > 2 {
+            recordLocalPlaybackProgress(item: hook.item, seconds: finalPos, knownDuration: knownDur)
+            if let pid = activeProfileId, let url = Self.homeSnapshotFileURL(for: pid) {
+                let snapshot = HomeSnapshotCache(
+                    libraries: libraries,
+                    resumeItems: resumeItems,
+                    nextUpItems: nextUpItems,
+                    latestMovies: latestMovies,
+                    latestShows: latestShows,
+                    sections: librarySections.map { CachedLibraryShelf(library: $0.library, items: $0.items) },
+                    savedAt: Date()
+                )
+                if let encoded = try? JSONEncoder().encode(snapshot) {
+                    try? encoded.write(to: url, options: .atomic)
+                }
+            }
+        }
+
+        let didStart = hook.hasReportedStart()
+        hook.engineShutdown()
+
+        guard didStart else { return }
+        let stopTicks = Int64(max(finalPos, 0) * 10_000_000)
+
+        // Race network Stopped report against a 1.1s deadline so Cmd+Q never hangs on dead network
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { @MainActor [weak self] in
+                await self?.reportPlaybackStopped(
+                    itemId: hook.item.Id,
+                    mediaSourceId: hook.mediaSourceId,
+                    playSessionId: hook.playSessionId,
+                    positionTicks: stopTicks
+                )
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 1_100_000_000)
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
     }
 
     /// Switch between primary and backup lines without re-authenticating or pinging multiple servers at once
@@ -345,6 +510,8 @@ final class EmbyService: ObservableObject {
     }
 
     func deleteServerProfile(_ profile: SavedServerProfile) {
+        KeychainStore.deleteToken(for: profile.id)
+        Self.deleteCachedHomeSnapshot(for: profile.id)
         savedServers.removeAll { $0.id == profile.id }
         if activeProfileId == profile.id {
             if let next = savedServers.first {
@@ -413,6 +580,22 @@ final class EmbyService: ObservableObject {
             h["X-Emby-Token"] = accessToken
         }
         return h
+    }
+
+    /// Minimal stream headers for libmpv/AVPlayer on 302-redirected DirectPlay streams.
+    /// Since the initial request URL already carries `api_key=`, omitting `X-Emby-Token` and `X-Emby-Authorization`
+    /// prevents libavformat from forwarding sensitive main-server tokens across 302 redirects to third-party CDN storage nodes.
+    var redirectSafeStreamHeaders: [String: String] {
+        [
+            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+        ]
+    }
+
+    nonisolated static func redactSensitiveTokens(in raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        return raw
+            .replacingOccurrences(of: "api_key=[^&\\s\"')]+", with: "api_key=[REDACTED]", options: .regularExpression)
+            .replacingOccurrences(of: "Token=\"[^\"]+\"", with: "Token=\"[REDACTED]\"", options: .regularExpression)
     }
 
     private func endpointURL(_ path: String, baseOverride: String? = nil, prefixOverride: String? = nil) -> URL? {
@@ -557,7 +740,8 @@ final class EmbyService: ObservableObject {
                 await fetchHomeContent(force: true)
                 return true
             } catch {
-                lastError = "网络连接失败：\(error.localizedDescription)（如使用公益服/海外服，请检查系统代理或节点连接）"
+                let cleanDesc = Self.redactSensitiveTokens(in: error.localizedDescription)
+                lastError = "网络连接失败：\(cleanDesc)（如使用公益服/海外服，请检查系统代理或节点连接）"
                 break
             }
         }
@@ -672,6 +856,10 @@ final class EmbyService: ObservableObject {
             self.latestMovies = resolvedMovies
             self.latestShows = resolvedShows
         }
+
+        if let pid = activeProfileId {
+            persistCurrentHomeSnapshot(for: pid)
+        }
     }
 
     func fetchViews() async -> [EmbyItem] {
@@ -683,6 +871,7 @@ final class EmbyService: ObservableObject {
     func fetchLibraryPage(
         parentId: String? = nil,
         includeItemTypes: String? = nil,
+        personId: String? = nil,
         sortBy: String = "DateCreated,SortName",
         sortOrder: String = "Descending",
         isFavorite: Bool = false,
@@ -706,6 +895,9 @@ final class EmbyService: ObservableObject {
         }
         if let includeItemTypes, !includeItemTypes.isEmpty {
             queryItems.append(URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes))
+        }
+        if let personId, !personId.isEmpty {
+            queryItems.append(URLQueryItem(name: "PersonIds", value: personId))
         }
 
         var filters: [String] = []
@@ -965,7 +1157,7 @@ final class EmbyService: ObservableObject {
            let fullURL = buildAuthenticatedStreamURL(from: dsPath) {
             return ResolvedPlaybackStream(
                 url: fullURL,
-                headers: standardHeaders,
+                headers: redirectSafeStreamHeaders,
                 playSessionId: pbResponse?.PlaySessionId,
                 mediaSource: chosenSource,
                 allMediaSources: candidates,
@@ -983,7 +1175,7 @@ final class EmbyService: ObservableObject {
             if let fullURL = endpointURL(rawPath) {
                 return ResolvedPlaybackStream(
                     url: fullURL,
-                    headers: standardHeaders,
+                    headers: redirectSafeStreamHeaders,
                     playSessionId: pbResponse?.PlaySessionId,
                     mediaSource: chosenSource,
                     allMediaSources: candidates,
@@ -999,7 +1191,7 @@ final class EmbyService: ObservableObject {
            let fullURL = buildAuthenticatedStreamURL(from: transPath) {
             return ResolvedPlaybackStream(
                 url: fullURL,
-                headers: standardHeaders,
+                headers: redirectSafeStreamHeaders,
                 playSessionId: pbResponse?.PlaySessionId,
                 mediaSource: chosenSource,
                 allMediaSources: candidates,
@@ -1014,7 +1206,7 @@ final class EmbyService: ObservableObject {
         guard let fallbackURL = endpointURL(fallbackPath) else { return nil }
         return ResolvedPlaybackStream(
             url: fallbackURL,
-            headers: standardHeaders,
+            headers: redirectSafeStreamHeaders,
             playSessionId: pbResponse?.PlaySessionId,
             mediaSource: chosenSource,
             allMediaSources: candidates,

@@ -8,6 +8,7 @@ final class ImagePipeline {
     static let shared = ImagePipeline()
 
     private let memoryCache = NSCache<NSString, NSImage>()
+    private let diskCache: URLCache
     private let session: URLSession
     private var inFlightTasks: [String: Task<NSImage?, Never>] = [:]
     private let lock = NSLock()
@@ -16,13 +17,14 @@ final class ImagePipeline {
         memoryCache.countLimit = 600
         memoryCache.totalCostLimit = 320 * 1024 * 1024 // 320 MB pre-decoded bitmap cache
 
-        let diskCache = URLCache(
-            memoryCapacity: 64 * 1024 * 1024,
+        let cache = URLCache(
+            memoryCapacity: 48 * 1024 * 1024,
             diskCapacity: 640 * 1024 * 1024,
             diskPath: "LutraArtworkCache"
         )
+        self.diskCache = cache
         let config = URLSessionConfiguration.default
-        config.urlCache = diskCache
+        config.urlCache = cache
         config.requestCachePolicy = .returnCacheDataElseLoad
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 6
@@ -38,6 +40,21 @@ final class ImagePipeline {
 
     func cachedImage(for url: URL, maxPixelSize: Int = 900) -> NSImage? {
         memoryCache.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize) as NSString)
+    }
+
+    /// Releases up to 320 MB of decoded poster/backdrop bitmaps from RAM during 4K video playback
+    /// while preserving 100% of the 640 MB on-disk cache for instant reload upon exiting the player.
+    func trimMemoryCache() {
+        memoryCache.removeAllObjects()
+    }
+
+    func diskCacheUsageBytes() -> Int {
+        diskCache.currentDiskUsage
+    }
+
+    func clearAllCaches() {
+        memoryCache.removeAllObjects()
+        diskCache.removeAllCachedResponses()
     }
 
     func loadImage(from url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) async -> NSImage? {

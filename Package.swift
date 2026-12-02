@@ -13,13 +13,20 @@ let package = Package(
         .target(
             name: "CMPV",
             path: "Sources/CMPV",
-            publicHeadersPath: "include"
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("OpenGL"),
+                .linkedFramework("CoreGraphics")
+            ]
         ),
         .executableTarget(
             name: "Lutra",
             dependencies: ["CMPV"],
             path: "Sources/Lutra",
             linkerSettings: [
+                .linkedFramework("Security"),
+                .linkedFramework("MediaPlayer"),
                 .unsafeFlags([
                     "-L/opt/homebrew/lib",
                     "-lmpv",

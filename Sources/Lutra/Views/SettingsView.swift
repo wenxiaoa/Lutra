@@ -10,6 +10,8 @@ struct SettingsView: View {
 
     @ViewState private var newBackupLine: String = ""
     @ViewState private var isRefreshing: Bool = false
+    @ViewState private var diskCacheBytes: Int = 0
+    @ViewState private var didClearCacheToast: Bool = false
 
     var body: some View {
         ZStack {
@@ -91,6 +93,16 @@ struct SettingsView: View {
                                             .padding(.horizontal, 8.5)
                                             .padding(.vertical, 2.5)
                                             .background(Color.white.opacity(0.94), in: Capsule())
+                                        HStack(spacing: 3.5) {
+                                            Image(systemName: "lock.shield.fill")
+                                                .font(.system(size: 10))
+                                            Text("钥匙串加密")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                        }
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2.5)
+                                        .background(Color.white.opacity(0.08), in: Capsule())
                                     }
 
                                     Text("\(prof.username)  ·  \(emby.serverURL)")
@@ -440,7 +452,56 @@ struct SettingsView: View {
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
-                    // 6. Lutra 1.0 Brand Footer
+                    // 5B. Artwork & Memory Cache Management Card
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("存储与图片缓存")
+                                    .font(.system(size: 15.5, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.95))
+                                Text("观影时会自动释放内存中的解码海报位图；本地磁盘缓存可加速冷启动与片库滑动加载")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.52))
+                            }
+
+                            Spacer()
+
+                            HStack(spacing: 12) {
+                                Text(didClearCacheToast ? "已清空" : Self.formatBytes(diskCacheBytes))
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.82))
+
+                                Button {
+                                    ImagePipeline.shared.clearAllCaches()
+                                    diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        didClearCacheToast = true
+                                    }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            didClearCacheToast = false
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                        Text("清空缓存")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .liquidGlassCapsule(interactive: true)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(22)
+                    .liquidGlassRounded(cornerRadius: 20)
+
+                    // 6. Lutra 1.1 Brand Footer
                     HStack(spacing: 12) {
                         Image(nsImage: NSApplication.shared.applicationIconImage)
                             .resizable()
@@ -451,7 +512,7 @@ struct SettingsView: View {
                             Text("Lutra")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                            Text("Version 1.0.0  ·  Native Liquid Glass Cinema")
+                            Text("Version 1.1.0  ·  Native Liquid Glass Cinema")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.45))
                         }
@@ -469,5 +530,17 @@ struct SettingsView: View {
                 .padding(.bottom, 64)
             }
         }
+        .onAppear {
+            diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int) -> String {
+        guard bytes > 10_240 else { return "0.0 MB" }
+        let mb = Double(bytes) / 1_048_576.0
+        if mb >= 1024.0 {
+            return String(format: "%.2f GB", mb / 1024.0)
+        }
+        return String(format: "%.1f MB", mb)
     }
 }

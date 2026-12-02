@@ -6,11 +6,13 @@ struct RootView: View {
 
     @ViewState private var selectedTab: TopNavTab = .home
     @ViewState private var openedLibrary: EmbyItem? = nil
-    @ViewState private var detailStack: [EmbyItem] = []
+    @ViewState private var detailStack: [DetailNavigationRoute] = []
     @ViewState private var activePlayback: PlaybackLaunchRequest?
+    @ViewState private var isMiniPlayerActive: Bool = false
     @ViewState private var searchText: String = ""
     @ViewState private var showAddServerSheet: Bool = false
     @ViewState private var isWindowFullscreen: Bool = false
+    @ViewState private var didPerformColdLaunchSync: Bool = false
 
     private var canNavigateBack: Bool {
         !detailStack.isEmpty || openedLibrary != nil
@@ -25,12 +27,21 @@ struct RootView: View {
             if !emby.isLoggedIn {
                 LoginView(emby: emby)
             } else if let request = activePlayback {
-                // Fullscreen-clean exclusive Cinema Player
+                // Fullscreen-clean & Mini-Player PiP capable Cinema Player
                 CinemaPlayerView(
                     request: request,
                     emby: emby,
+                    isMiniPlayerBinding: $isMiniPlayerActive,
                     onClose: {
-                        detailStack = detailStack.map { emby.overlayFreshLocalProgress(on: $0) }
+                        isMiniPlayerActive = false
+                        detailStack = detailStack.map { route in
+                            switch route {
+                            case .item(let it):
+                                return .item(emby.overlayFreshLocalProgress(on: it))
+                            case .person(let p):
+                                return .person(p)
+                            }
+                        }
                         withAnimation(.easeInOut(duration: 0.2)) {
                             activePlayback = nil
                         }
@@ -63,10 +74,7 @@ struct RootView: View {
                             .frame(height: 34)
                     }
 
-                    // Top Floating Liquid Glass Chrome:
-                    // Windowed mode: y = 34pt places the 42pt capsule completely below macOS's 28pt NSTitlebarContainerView
-                    // and traffic lights (y = 8..24pt), preventing any top-edge clipping while aligning < 返回 on the exact same axis!
-                    // Fullscreen mode: y = 48pt clears macOS's 38pt fullscreen dropdown bar.
+                    // Top Floating Liquid Glass Chrome
                     ZStack {
                         HStack {
                             Spacer(minLength: 0)
@@ -112,6 +120,10 @@ struct RootView: View {
                 .ignoresSafeArea()
             }
         }
+        .frame(
+            minWidth: (activePlayback != nil && isMiniPlayerActive) ? 360 : 1060,
+            minHeight: (activePlayback != nil && isMiniPlayerActive) ? 202 : 680
+        )
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .onAppear {
@@ -152,7 +164,10 @@ struct RootView: View {
             .frame(minWidth: 680, minHeight: 620)
         }
         .task {
-            if emby.isLoggedIn && emby.latestMovies.isEmpty && emby.resumeItems.isEmpty {
+            // Stale-While-Revalidate: cached home shelves render in <15ms on launch,
+            // while this background sync silently revalidates fresh progress & latest arrivals!
+            if emby.isLoggedIn && !didPerformColdLaunchSync {
+                didPerformColdLaunchSync = true
                 await emby.fetchHomeContent(force: true)
             }
         }
@@ -162,23 +177,53 @@ struct RootView: View {
 
     @ViewBuilder
     private var mainContentCanvas: some View {
-        if let topDetail = detailStack.last {
-            MediaDetailView(
-                item: topDetail,
-                emby: emby,
-                onPlay: { req in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        activePlayback = req
+        if let topRoute = detailStack.last {
+            switch topRoute {
+            case .item(let topDetail):
+                MediaDetailView(
+                    item: topDetail,
+                    emby: emby,
+                    onPlay: { req in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            activePlayback = req
+                        }
+                    },
+                    onOpenItem: { nextItem in
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            detailStack.append(.item(nextItem))
+                        }
+                    },
+                    onOpenPerson: { personRoute in
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            detailStack.append(.person(personRoute))
+                        }
                     }
-                },
-                onOpenItem: { nextItem in
-                    withAnimation(.easeInOut(duration: 0.22)) {
-                        detailStack.append(nextItem)
+                )
+                .id("detail-\(topDetail.Id)")
+                .transition(.opacity)
+
+            case .person(let personRoute):
+                LibraryGridView(
+                    title: personRoute.name,
+                    subtitle: personRoute.role.map { "\($0) · 馆藏作品" } ?? "馆藏参演与执导作品",
+                    includeItemTypes: "Movie,Series",
+                    personId: personRoute.id,
+                    isWindowFullscreen: isWindowFullscreen,
+                    emby: emby,
+                    onOpenItem: { item in
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            detailStack.append(.item(item))
+                        }
+                    },
+                    onPlayItem: { req in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            activePlayback = req
+                        }
                     }
-                }
-            )
-            .id(topDetail.Id)
-            .transition(.opacity)
+                )
+                .id("person-\(personRoute.id)")
+                .transition(.opacity)
+            }
         } else if let lib = openedLibrary {
             LibraryGridView(
                 title: lib.Name,
@@ -187,7 +232,7 @@ struct RootView: View {
                 emby: emby,
                 onOpenItem: { item in
                     withAnimation(.easeInOut(duration: 0.22)) {
-                        detailStack.append(item)
+                        detailStack.append(.item(item))
                     }
                 },
                 onPlayItem: { req in
@@ -205,7 +250,7 @@ struct RootView: View {
                     emby: emby,
                     onOpenItem: { item in
                         withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(item)
+                            detailStack.append(.item(item))
                         }
                     },
                     onPlayItem: { req in
@@ -226,7 +271,7 @@ struct RootView: View {
                     isWindowFullscreen: isWindowFullscreen,
                     onOpenItem: { item in
                         withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(item)
+                            detailStack.append(.item(item))
                         }
                     },
                     onPlayItem: { req in
@@ -244,7 +289,7 @@ struct RootView: View {
                     emby: emby,
                     onOpenItem: { item in
                         withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(item)
+                            detailStack.append(.item(item))
                         }
                     },
                     onPlayItem: { req in

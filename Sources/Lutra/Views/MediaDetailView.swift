@@ -7,6 +7,7 @@ struct MediaDetailView: View {
     @ObservedObject var emby: EmbyService
     let onPlay: (PlaybackLaunchRequest) -> Void
     let onOpenItem: (EmbyItem) -> Void
+    let onOpenPerson: ((SelectedPersonRoute) -> Void)?
 
     @ViewState private var item: EmbyItem
     @ViewState private var seasons: [EmbyItem] = []
@@ -14,6 +15,7 @@ struct MediaDetailView: View {
     @ViewState private var episodes: [EmbyItem] = []
     @ViewState private var similarItems: [EmbyItem] = []
     @ViewState private var isLoadingEpisodes = false
+    @ViewState private var didAutoScrollToEpisode = false
 
     // Pre-Playback Selectors (Video Source, Audio, Subtitle)
     @ViewState private var selectedMediaSourceId: String?
@@ -24,12 +26,14 @@ struct MediaDetailView: View {
         item: EmbyItem,
         emby: EmbyService,
         onPlay: @escaping (PlaybackLaunchRequest) -> Void,
-        onOpenItem: @escaping (EmbyItem) -> Void
+        onOpenItem: @escaping (EmbyItem) -> Void,
+        onOpenPerson: ((SelectedPersonRoute) -> Void)? = nil
     ) {
         self.initialItem = item
         self.emby = emby
         self.onPlay = onPlay
         self.onOpenItem = onOpenItem
+        self.onOpenPerson = onOpenPerson
         let overlaid = emby.overlayFreshLocalProgress(on: item)
         self._item = ViewState(initialValue: overlaid)
         self._selectedMediaSourceId = ViewState(initialValue: overlaid.MediaSources?.first?.Id)
@@ -104,50 +108,64 @@ struct MediaDetailView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 26) {
-                // 1. Cinematic Full-Bleed Backdrop Header + Percentage-Filled Continue Play Button
-                headerBanner
+        ScrollViewReader { scrollProxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 26) {
+                    // 1. Cinematic Full-Bleed Backdrop Header + Percentage-Filled Continue Play Button
+                    headerBanner
 
-                // 2. Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (NO field labels, NO 版本1/字幕数!)
-                if !availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty {
-                    streamSelectorsBar
+                    // 2. Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (NO field labels, NO 版本1/字幕数!)
+                    if !availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty {
+                        streamSelectorsBar
+                            .padding(.horizontal, 44)
+                    }
+
+                    // 3. Plot Overview & Pure-Value Metadata Strip (NO field labels!)
+                    overviewAndPureValuesSection
                         .padding(.horizontal, 44)
-                }
 
-                // 3. Plot Overview & Pure-Value Metadata Strip (NO field labels!)
-                overviewAndPureValuesSection
-                    .padding(.horizontal, 44)
+                    // 4. TV Series OR Episode's Sibling Episodes Browser
+                    if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
+                        seasonsAndEpisodesSection(scrollProxy: scrollProxy)
+                    }
 
-                // 4. TV Series OR Episode's Sibling Episodes Browser
-                if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
-                    seasonsAndEpisodesSection
-                }
+                    // 5. Cast & Crew
+                    if let people = item.People, !people.isEmpty {
+                        castSection(people: Array(people.prefix(18)))
+                    }
 
-                // 5. Cast & Crew
-                if let people = item.People, !people.isEmpty {
-                    castSection(people: Array(people.prefix(18)))
-                }
-
-                // 6. Similar Recommendations
-                if !similarItems.isEmpty {
-                    MediaShelfSection(title: "相关推荐", items: similarItems) { sim in
-                        PosterCardView(
-                            item: sim,
-                            emby: emby,
-                            onSelect: { onOpenItem(sim) },
-                            onPlayDirect: {
-                                if sim.isSeries {
-                                    onOpenItem(sim)
-                                } else {
-                                    onPlay(PlaybackLaunchRequest(item: sim))
+                    // 6. Similar Recommendations
+                    if !similarItems.isEmpty {
+                        MediaShelfSection(title: "相关推荐", items: similarItems) { sim in
+                            PosterCardView(
+                                item: sim,
+                                emby: emby,
+                                onSelect: { onOpenItem(sim) },
+                                onPlayDirect: {
+                                    if sim.isSeries {
+                                        onOpenItem(sim)
+                                    } else {
+                                        onPlay(PlaybackLaunchRequest(item: sim))
+                                    }
                                 }
-                            }
-                        )
+                            )
+                        }
+                    }
+                }
+                .padding(.bottom, 64)
+            }
+            .onChange(of: episodes.map(\.Id)) { _, _ in
+                guard item.isEpisode, !didAutoScrollToEpisode,
+                      let currentIdx = episodes.firstIndex(where: { $0.Id == item.Id }) else { return }
+                didAutoScrollToEpisode = true
+                if currentIdx >= 3 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        withAnimation(.spring(response: 0.44, dampingFraction: 0.88)) {
+                            scrollProxy.scrollTo("episode-\(item.Id)", anchor: .center)
+                        }
                     }
                 }
             }
-            .padding(.bottom, 64)
         }
         .ignoresSafeArea(edges: .top)
         .task(id: initialItem.Id) {
@@ -628,7 +646,7 @@ struct MediaDetailView: View {
 
     // MARK: - Seasons & Episodes Section
 
-    private var seasonsAndEpisodesSection: some View {
+    private func seasonsAndEpisodesSection(scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
                 Text(item.isEpisode ? "同季分集列表" : "剧集选集")
@@ -667,6 +685,26 @@ struct MediaDetailView: View {
 
                 Spacer()
 
+                if item.isEpisode, episodes.contains(where: { $0.Id == item.Id }) {
+                    Button {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                            scrollProxy.scrollTo("episode-\(item.Id)", anchor: .center)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("定位当前集")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5.5)
+                        .liquidGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 if !episodes.isEmpty {
                     Text("\(episodes.count) 集")
                         .font(.system(size: 12.5, weight: .medium))
@@ -703,6 +741,7 @@ struct MediaDetailView: View {
                                 ))
                             }
                         )
+                        .id("episode-\(ep.Id)")
                     }
                 }
                 .padding(.horizontal, 44)
@@ -710,38 +749,23 @@ struct MediaDetailView: View {
         }
     }
 
-    // MARK: - Cast Section
+    // MARK: - Cast Section (Interactive Filmography Drill-Down!)
 
     private func castSection(people: [EmbyPerson]) -> some View {
         MediaShelfSection(title: "演职人员", items: people) { person in
-            VStack(spacing: 8) {
-                CachedRemoteImage(url: emby.personImageURL(for: person), maxPixelSize: 260) {
-                    Circle()
-                        .fill(Color.white.opacity(0.08))
-                        .overlay {
-                            Image(systemName: "person.fill")
-                                .font(.title3)
-                                .foregroundStyle(.white.opacity(0.32))
-                        }
+            CastMemberCardButton(
+                person: person,
+                emby: emby,
+                onSelect: {
+                    guard let pid = person.Id, !pid.isEmpty else { return }
+                    let roleSubtitle: String? = {
+                        if person.Type == "Director" { return "导演" }
+                        if let r = person.Role, !r.isEmpty { return r }
+                        return nil
+                    }()
+                    onOpenPerson?(SelectedPersonRoute(id: pid, name: person.Name, role: roleSubtitle))
                 }
-                .frame(width: 96, height: 96)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
-
-                Text(person.Name)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(1)
-                    .frame(width: 108)
-
-                if let role = person.Role, !role.isEmpty {
-                    Text(role)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .lineLimit(1)
-                        .frame(width: 108)
-                }
-            }
+            )
         }
     }
 
@@ -973,5 +997,70 @@ private struct EpisodeCardRow: View {
         .onTapGesture(perform: onOpenEpisodeDetail)
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.16), value: isHovered)
+    }
+}
+
+private struct CastMemberCardButton: View {
+    let person: EmbyPerson
+    @ObservedObject var emby: EmbyService
+    let onSelect: () -> Void
+
+    @ViewState private var isHovered: Bool = false
+
+    private var canOpenFilmography: Bool {
+        guard let pid = person.Id else { return false }
+        return !pid.isEmpty
+    }
+
+    var body: some View {
+        Button(action: onSelect) {
+            VStack(spacing: 8) {
+                CachedRemoteImage(url: emby.personImageURL(for: person), maxPixelSize: 260) {
+                    Circle()
+                        .fill(Color.white.opacity(0.08))
+                        .overlay {
+                            Image(systemName: "person.fill")
+                                .font(.title3)
+                                .foregroundStyle(.white.opacity(0.32))
+                        }
+                }
+                .frame(width: 96, height: 96)
+                .clipShape(Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        Color.white.opacity(isHovered && canOpenFilmography ? 0.65 : 0.18),
+                        lineWidth: isHovered && canOpenFilmography ? 1.6 : 1.0
+                    )
+                )
+                .scaleEffect(isHovered && canOpenFilmography ? 1.04 : 1.0)
+                .shadow(color: .black.opacity(isHovered ? 0.45 : 0.2), radius: isHovered ? 12 : 5, y: 4)
+
+                Text(person.Name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.92))
+                    .lineLimit(1)
+                    .frame(width: 108)
+
+                if let role = person.Role, !role.isEmpty {
+                    Text(role)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                        .frame(width: 108)
+                } else if person.Type == "Director" {
+                    Text("导演")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                        .frame(width: 108)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canOpenFilmography)
+        .onHover { isHovered = $0 }
+        .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isHovered)
+        .help(canOpenFilmography ? "查看 \(person.Name) 的馆藏作品" : person.Name)
     }
 }

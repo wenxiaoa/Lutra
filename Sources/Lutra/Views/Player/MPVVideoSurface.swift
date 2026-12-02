@@ -1,8 +1,6 @@
 import SwiftUI
 import AppKit
 import QuartzCore
-import OpenGL.GL
-import OpenGL.GL3
 import CMPV
 
 // MARK: - Discovered Track & Chapter Models
@@ -77,7 +75,7 @@ struct MPVVideoSurface: NSViewRepresentable, Equatable {
 
 final class MPVHostView: NSView {
     private weak var controller: MPVPlayerController?
-    private let glLayer = MPVOpenGLLayer()
+    private let renderBridge = CMPVRenderBridge()
     private var windowObservers: [NSObjectProtocol] = []
 
     init(controller: MPVPlayerController) {
@@ -86,7 +84,7 @@ final class MPVHostView: NSView {
         autoresizingMask = [.width, .height]
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
-        controller.attachLayer(glLayer)
+        controller.attachBridge(renderBridge)
     }
 
     required init?(coder: NSCoder) {
@@ -100,8 +98,9 @@ final class MPVHostView: NSView {
     }
 
     override func makeBackingLayer() -> CALayer {
-        glLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        return glLayer
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        renderBridge.setContentsScaleFactor(scale)
+        return renderBridge.layer
     }
 
     override func viewDidMoveToWindow() {
@@ -149,211 +148,8 @@ final class MPVHostView: NSView {
 
     private func syncScaleAndRedraw() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        if glLayer.contentsScale != scale {
-            glLayer.contentsScale = scale
-        }
-        glLayer.markForceRedraw()
-    }
-}
-
-// MARK: - Hardware VSync Asynchronous CAOpenGLLayer (Exact GL_VIEWPORT Sizing for Seamless Fullscreen)
-
-final class MPVOpenGLLayer: CAOpenGLLayer {
-    var renderContext: OpaquePointer?
-    var onFirstFrameRendered: (() -> Void)?
-
-    private let stateLock = NSLock()
-    private var hasPendingMPVUpdate = false
-    private var forceRedraw = false
-    private var hasRenderedFirstFrame = false
-
-    override init() {
-        super.init()
-        isAsynchronous = true
-        isOpaque = true
-        backgroundColor = NSColor.black.cgColor
-        needsDisplayOnBoundsChange = true
-        autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-    }
-
-    override init(layer: Any) {
-        super.init(layer: layer)
-        if let other = layer as? MPVOpenGLLayer {
-            self.renderContext = other.renderContext
-        }
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func copyCGLPixelFormat(forDisplayMask mask: UInt32) -> CGLPixelFormatObj {
-        let attrs: [CGLPixelFormatAttribute] = [
-            kCGLPFAOpenGLProfile, CGLPixelFormatAttribute(kCGLOGLPVersion_3_2_Core.rawValue),
-            kCGLPFAAccelerated,
-            kCGLPFAAllowOfflineRenderers,
-            CGLPixelFormatAttribute(0)
-        ]
-        var pix: CGLPixelFormatObj?
-        var npix: GLint = 0
-        CGLChoosePixelFormat(attrs, &pix, &npix)
-        return pix ?? super.copyCGLPixelFormat(forDisplayMask: mask)
-    }
-
-    func setupMPVRenderContext(mpv: OpaquePointer) {
-        guard renderContext == nil else { return }
-        let pf = copyCGLPixelFormat(forDisplayMask: CGMainDisplayID())
-        let ctx = copyCGLContext(forPixelFormat: pf)
-        CGLSetCurrentContext(ctx)
-
-        let getProcAddress: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? = { _, name in
-            guard let name else { return nil }
-            let symbolName = String(cString: name)
-            guard let handle = dlopen("/System/Library/Frameworks/OpenGL.framework/OpenGL", RTLD_LAZY) else {
-                return nil
-            }
-            return dlsym(handle, symbolName)
-        }
-
-        var glInitParams = mpv_opengl_init_params(
-            get_proc_address: getProcAddress,
-            get_proc_address_ctx: nil
-        )
-        var advancedControl: CInt = 0
-
-        MPV_RENDER_API_TYPE_OPENGL.withCString { apiTypePtr in
-            withUnsafeMutablePointer(to: &glInitParams) { glInitPtr in
-                withUnsafeMutablePointer(to: &advancedControl) { advPtr in
-                    var params: [mpv_render_param] = [
-                        mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: apiTypePtr)),
-                        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: glInitPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_ADVANCED_CONTROL, data: advPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
-                    ]
-                    var outCtx: OpaquePointer?
-                    let err = mpv_render_context_create(&outCtx, mpv, &params)
-                    if err >= 0, let created = outCtx {
-                        self.stateLock.withLock {
-                            self.renderContext = created
-                            self.hasPendingMPVUpdate = true
-                        }
-                        let weakLayer = Unmanaged.passUnretained(self).toOpaque()
-                        mpv_render_context_set_update_callback(created, { ctxPtr in
-                            guard let ctxPtr else { return }
-                            let layer = Unmanaged<MPVOpenGLLayer>.fromOpaque(ctxPtr).takeUnretainedValue()
-                            layer.notifyMPVHasUpdate()
-                        }, weakLayer)
-                    }
-                }
-            }
-        }
-    }
-
-    private func notifyMPVHasUpdate() {
-        stateLock.withLock {
-            hasPendingMPVUpdate = true
-        }
-    }
-
-    func markForceRedraw() {
-        stateLock.withLock {
-            forceRedraw = true
-        }
-    }
-
-    func destroyRenderContext() {
-        isAsynchronous = false
-        let rcToFree: OpaquePointer? = stateLock.withLock {
-            let current = renderContext
-            renderContext = nil
-            hasPendingMPVUpdate = false
-            return current
-        }
-        if let rc = rcToFree {
-            mpv_render_context_set_update_callback(rc, nil, nil)
-            mpv_render_context_free(rc)
-        }
-    }
-
-    override func canDraw(
-        inCGLContext ctx: CGLContextObj,
-        pixelFormat pf: CGLPixelFormatObj,
-        forLayerTime t: CFTimeInterval,
-        displayTime ts: UnsafePointer<CVTimeStamp>?
-    ) -> Bool {
-        let (rcOpt, pending, forced) = stateLock.withLock { () -> (OpaquePointer?, Bool, Bool) in
-            let r = renderContext
-            let p = hasPendingMPVUpdate
-            let f = forceRedraw
-            hasPendingMPVUpdate = false
-            forceRedraw = false
-            return (r, p, f)
-        }
-        guard let rc = rcOpt else { return false }
-        if forced {
-            _ = mpv_render_context_update(rc)
-            return true
-        }
-        guard pending else { return false }
-        let flags = mpv_render_context_update(rc)
-        return (flags & UInt64(MPV_RENDER_UPDATE_FRAME.rawValue)) != 0
-    }
-
-    override func draw(
-        inCGLContext ctx: CGLContextObj,
-        pixelFormat pf: CGLPixelFormatObj,
-        forLayerTime t: CFTimeInterval,
-        displayTime ts: UnsafePointer<CVTimeStamp>?
-    ) {
-        let rcOpt = stateLock.withLock { renderContext }
-        guard let rc = rcOpt else {
-            glClearColor(0, 0, 0, 1)
-            glClear(GLbitfield(GL_COLOR_BUFFER_BIT))
-            glFlush()
-            return
-        }
-
-        var fbo: GLint = 0
-        glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
-
-        // Query exact bound FBO viewport set by CoreAnimation so fullscreen resize animations never mismatch bounds!
-        var viewport: [GLint] = [0, 0, 0, 0]
-        glGetIntegerv(GLenum(GL_VIEWPORT), &viewport)
-
-        let scale = contentsScale > 0 ? contentsScale : 2.0
-        let pixelW = viewport[2] > 0 ? viewport[2] : max(Int32(bounds.width * scale), 1)
-        let pixelH = viewport[3] > 0 ? viewport[3] : max(Int32(bounds.height * scale), 1)
-
-        var fboData = mpv_opengl_fbo(
-            fbo: fbo,
-            w: pixelW,
-            h: pixelH,
-            internal_format: 0
-        )
-        var flipY: CInt = 1
-        var blockForTargetTime: CInt = 0
-
-        withUnsafeMutablePointer(to: &fboData) { fboPtr in
-            withUnsafeMutablePointer(to: &flipY) { flipPtr in
-                withUnsafeMutablePointer(to: &blockForTargetTime) { blockPtr in
-                    var params: [mpv_render_param] = [
-                        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: fboPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_FLIP_Y, data: flipPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: blockPtr),
-                        mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil)
-                    ]
-                    _ = mpv_render_context_render(rc, &params)
-                }
-            }
-        }
-        glFlush()
-        mpv_render_context_report_swap(rc)
-
-        if !hasRenderedFirstFrame {
-            hasRenderedFirstFrame = true
-            let cb = onFirstFrameRendered
-            DispatchQueue.main.async { cb?() }
-        }
+        renderBridge.setContentsScaleFactor(scale)
+        renderBridge.markForceRedraw()
     }
 }
 
@@ -375,7 +171,7 @@ private final class MPVAsyncEngine {
         case duration(Double)
         case cachedUntil(Double)
         case cacheSpeed(Double)
-        case videoSummary(codec: String?, hwdec: String?, width: Int?, height: Int?)
+        case videoSummary(codec: String?, hwdec: String?, width: Int?, height: Int?, dynamicRange: String?)
         case tracks([MPVTrackItem], [MPVTrackItem], Int)
         case chapters([MPVChapterItem])
         case subtitleText(String)
@@ -388,6 +184,8 @@ private final class MPVAsyncEngine {
     private var cachedHwdec: String = ""
     private var cachedWidth: Int = 0
     private var cachedHeight: Int = 0
+    private var cachedGamma: String = ""
+    private var cachedPrimaries: String = ""
     private var cachedPausedForCache: Bool = false
     private var cachedPaused: Bool = false
     private var hasFileLoaded: Bool = false
@@ -426,13 +224,18 @@ private final class MPVAsyncEngine {
         setOption(handle, "sub-visibility", "no")
         setOption(handle, "sub-pos", "88")
 
-        // Proxy readahead cache
+        // Proxy readahead cache + automatic transient network drop reconnect
         setOption(handle, "cache", "yes")
         setOption(handle, "cache-secs", "90")
         setOption(handle, "demuxer-readahead-secs", "30")
         setOption(handle, "demuxer-max-bytes", "220MiB")
         setOption(handle, "demuxer-max-back-bytes", "64MiB")
         setOption(handle, "network-timeout", "25")
+        setOption(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
+
+        // 16-bit Float Extended Dynamic Range (EDR / HDR10 / Dolby Vision) precision
+        setOption(handle, "target-colorspace-hint", "yes")
+        setOption(handle, "dither-depth", "auto")
 
         setOption(handle, "profile", "fast")
         setOption(handle, "scale", "bilinear")
@@ -460,6 +263,8 @@ private final class MPVAsyncEngine {
         mpv_observe_property(handle, 13, "height", MPV_FORMAT_INT64)
         mpv_observe_property(handle, 14, "eof-reached", MPV_FORMAT_FLAG)
         mpv_observe_property(handle, 15, "sub-text", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 16, "video-params/gamma", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 17, "video-params/primaries", MPV_FORMAT_STRING)
 
         let retainedSelf = Unmanaged.passUnretained(self).toOpaque()
         mpv_set_wakeup_callback(handle, { ctx in
@@ -498,9 +303,7 @@ private final class MPVAsyncEngine {
                 .filter { $0.key.lowercased() != "user-agent" }
                 .map { "\($0.key): \($0.value)" }
                 .joined(separator: ",")
-            if !headerLines.isEmpty {
-                self.setPropertyStringAsync(handle, "http-header-fields", headerLines)
-            }
+            self.setPropertyStringAsync(handle, "http-header-fields", headerLines)
 
             self.setPropertyStringAsync(handle, "http-proxy", proxyURL ?? "")
             self.setPropertyStringAsync(handle, "start", startSeconds > 3 ? String(format: "+%.1f", startSeconds) : "none")
@@ -587,7 +390,7 @@ private final class MPVAsyncEngine {
             if let endPtr = ev.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                 let endInfo = endPtr.pointee
                 if endInfo.reason == MPV_END_FILE_REASON_ERROR {
-                    let errStr = String(cString: mpv_error_string(endInfo.error))
+                    let errStr = EmbyService.redactSensitiveTokens(in: String(cString: mpv_error_string(endInfo.error)))
                     emit(.error("视频流加载失败：\(errStr)（请检查代理连接或切换备用线路）"))
                 } else if endInfo.reason == MPV_END_FILE_REASON_EOF {
                     emit(.eofReached)
@@ -676,6 +479,20 @@ private final class MPVAsyncEngine {
                 emitVideoSummary()
             }
 
+        case "video-params/gamma":
+            if prop.format == MPV_FORMAT_STRING,
+               let cStrPtr = prop.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                cachedGamma = String(cString: cStrPtr).lowercased()
+                emitVideoSummary()
+            }
+
+        case "video-params/primaries":
+            if prop.format == MPV_FORMAT_STRING,
+               let cStrPtr = prop.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                cachedPrimaries = String(cString: cStrPtr).lowercased()
+                emitVideoSummary()
+            }
+
         case "track-list":
             if prop.format == MPV_FORMAT_NODE, let nodePtr = prop.data?.assumingMemoryBound(to: mpv_node.self),
                let rawTracks = Self.nodeToSwift(nodePtr.pointee) as? [[String: Any]] {
@@ -735,11 +552,19 @@ private final class MPVAsyncEngine {
     }
 
     private func emitVideoSummary() {
+        let rangeBadge: String? = {
+            if cachedGamma.contains("dolby") || cachedGamma == "dovi" { return "杜比视界" }
+            if cachedGamma == "pq" { return "HDR10" }
+            if cachedGamma == "hlg" { return "HLG" }
+            if cachedPrimaries.contains("bt.2020") { return "HDR" }
+            return nil
+        }()
         emit(.videoSummary(
             codec: cachedVideoFormat.isEmpty ? nil : cachedVideoFormat,
             hwdec: cachedHwdec.isEmpty ? nil : cachedHwdec,
             width: cachedWidth > 0 ? cachedWidth : nil,
-            height: cachedHeight > 0 ? cachedHeight : nil
+            height: cachedHeight > 0 ? cachedHeight : nil,
+            dynamicRange: rangeBadge
         ))
     }
 
@@ -859,7 +684,7 @@ final class MPVPlayerController: ObservableObject {
     var onPeriodicProgressTick: ((Double, Bool) -> Void)?
 
     private let engine = MPVAsyncEngine()
-    private weak var attachedLayer: MPVOpenGLLayer?
+    private weak var attachedBridge: CMPVRenderBridge?
     private var readyHandle: OpaquePointer?
     private var pendingLoadAction: (() -> Void)?
     private var telemetryCurrentlyVisible: Bool = true
@@ -880,8 +705,8 @@ final class MPVPlayerController: ObservableObject {
             Task { @MainActor in
                 guard let self, !self.isShutDown else { return }
                 self.readyHandle = handle
-                if let layer = self.attachedLayer {
-                    layer.setupMPVRenderContext(mpv: handle)
+                if let bridge = self.attachedBridge {
+                    bridge.attachMPVHandle(handle)
                 }
                 self.pendingLoadAction?()
                 self.pendingLoadAction = nil
@@ -897,9 +722,9 @@ final class MPVPlayerController: ObservableObject {
         engine.start()
     }
 
-    func attachLayer(_ layer: MPVOpenGLLayer) {
-        self.attachedLayer = layer
-        layer.onFirstFrameRendered = { [weak self] in
+    func attachBridge(_ bridge: CMPVRenderBridge) {
+        self.attachedBridge = bridge
+        bridge.onFirstFrameRendered = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 if !self.hasFirstFrame { self.hasFirstFrame = true }
@@ -907,7 +732,7 @@ final class MPVPlayerController: ObservableObject {
             }
         }
         if let handle = readyHandle {
-            layer.setupMPVRenderContext(mpv: handle)
+            bridge.attachMPVHandle(handle)
         }
     }
 
@@ -929,8 +754,8 @@ final class MPVPlayerController: ObservableObject {
 
         let action = { [weak self] in
             guard let self, !self.isShutDown else { return }
-            if let layer = self.attachedLayer, let handle = self.readyHandle, layer.renderContext == nil {
-                layer.setupMPVRenderContext(mpv: handle)
+            if let bridge = self.attachedBridge, let handle = self.readyHandle, !bridge.hasRenderContext {
+                bridge.attachMPVHandle(handle)
             }
             self.engine.loadStream(
                 url: url,
@@ -1011,7 +836,7 @@ final class MPVPlayerController: ObservableObject {
         engine.setProperty("sub-scale", String(format: "%.2f", scale))
         if !isPlaying {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                self?.attachedLayer?.markForceRedraw()
+                self?.attachedBridge?.markForceRedraw()
             }
         }
     }
@@ -1026,7 +851,7 @@ final class MPVPlayerController: ObservableObject {
         isCropToFill.toggle()
         engine.setProperty("panscan", isCropToFill ? "1.0" : "0.0")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.attachedLayer?.markForceRedraw()
+            self?.attachedBridge?.markForceRedraw()
         }
     }
 
@@ -1051,7 +876,7 @@ final class MPVPlayerController: ObservableObject {
             engine.setProperty("sid", "\(id)")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.attachedLayer?.markForceRedraw()
+            self?.attachedBridge?.markForceRedraw()
         }
     }
 
@@ -1068,7 +893,7 @@ final class MPVPlayerController: ObservableObject {
         guard !isShutDown else { return }
         isShutDown = true
         pendingLoadAction = nil
-        attachedLayer?.destroyRenderContext()
+        attachedBridge?.destroyRenderContext()
         readyHandle = nil
         engine.shutdown()
     }
@@ -1108,9 +933,10 @@ final class MPVPlayerController: ObservableObject {
             if telemetryCurrentlyVisible || isBuffering {
                 self.timeline.cacheSpeedBytesPerSec = clampedBps
             }
-        case .videoSummary(let codec, let hwdec, let w, let h):
+        case .videoSummary(let codec, let hwdec, let w, let h, let dynamicRange):
             var badges: [String] = []
             if let w, let h, w > 0, h > 0 { badges.append("\(w)×\(h)") }
+            if let dynamicRange, !dynamicRange.isEmpty { badges.append(dynamicRange) }
             if let codec, !codec.isEmpty { badges.append(codec.uppercased()) }
             if let hwdec, !hwdec.isEmpty, hwdec != "no" { badges.append("硬解") }
             if !badges.isEmpty && self.videoSpecBadges != badges {

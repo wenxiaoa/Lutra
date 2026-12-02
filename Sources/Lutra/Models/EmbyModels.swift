@@ -832,3 +832,40 @@ struct PlaybackLaunchRequest: Identifiable, Equatable {
         lhs.id == rhs.id
     }
 }
+
+// MARK: - Local SWR Home Snapshot Cache Models (0.05s Instant Cold Launch)
+
+struct CachedLibraryShelf: Codable {
+    let library: EmbyItem
+    let items: [EmbyItem]
+}
+
+struct HomeSnapshotCache: Codable {
+    let libraries: [EmbyItem]
+    let resumeItems: [EmbyItem]
+    let nextUpItems: [EmbyItem]
+    let latestMovies: [EmbyItem]
+    let latestShows: [EmbyItem]
+    let sections: [CachedLibraryShelf]
+    let savedAt: Date
+}
+
+// MARK: - Unified Navigation Stack Routes (Item Detail + Cast/Director Filmography)
+
+struct SelectedPersonRoute: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let role: String?
+}
+
+enum DetailNavigationRoute: Identifiable, Hashable {
+    case item(EmbyItem)
+    case person(SelectedPersonRoute)
+
+    var id: String {
+        switch self {
+        case .item(let it): return "item-\(it.Id)"
+        case .person(let p): return "person-\(p.id)"
+        }
+    }
+}
