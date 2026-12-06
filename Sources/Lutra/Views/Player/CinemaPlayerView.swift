@@ -2449,9 +2449,16 @@ private struct EpisodeQuickDrawer: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
 
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(ep.IndexNumber.map { "第 \($0) 集" } ?? (ep.episodeShortCode ?? ""))
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(.white.opacity(0.60))
+                                        HStack(spacing: 5) {
+                                            if !isPlaying && !ep.isPlayed && ep.progressRatio <= 0.005 {
+                                                Circle()
+                                                    .fill(Color.white.opacity(0.92))
+                                                    .frame(width: 5.5, height: 5.5)
+                                            }
+                                            Text(ep.IndexNumber.map { "第 \($0) 集" } ?? (ep.episodeShortCode ?? ""))
+                                                .font(.system(size: 11, weight: .semibold))
+                                                .foregroundStyle(.white.opacity(0.60))
+                                        }
 
                                         Text(ep.Name)
                                             .font(.system(size: 13, weight: isPlaying ? .bold : .medium))
@@ -2465,10 +2472,6 @@ private struct EpisodeQuickDrawer: View {
                                         Image(systemName: "waveform")
                                             .font(.system(size: 12, weight: .bold))
                                             .foregroundStyle(.white)
-                                    } else if ep.isPlayed {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(.white.opacity(0.45))
                                     }
                                 }
                                 .padding(8)

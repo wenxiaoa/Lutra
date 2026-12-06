@@ -503,7 +503,7 @@ struct SettingsView: View {
                             Text("Lutra")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                            Text("Version 1.1.2  ·  Native Liquid Glass Cinema")
+                            Text("Version 1.1.3  ·  Native Liquid Glass Cinema")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.45))
                         }

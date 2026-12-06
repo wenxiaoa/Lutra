@@ -836,13 +836,13 @@ private struct EpisodeCardRow: View {
     private let thumbWidth: CGFloat = 210
     private let thumbHeight: CGFloat = 118
 
-    private var shouldDimAsWatched: Bool {
-        episode.isPlayed && !isCurrentViewing && !isHovered
+    private var isCompletelyUnwatched: Bool {
+        !episode.isPlayed && episode.progressRatio <= 0.005
     }
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
-            // Strictly fixed 210×118 Retina-sharp thumbnail container
+            // Strictly fixed 210×118 Retina-sharp thumbnail container (Zero clutter on watched thumbnails!)
             ZStack(alignment: .bottomTrailing) {
                 CachedRemoteImage(url: emby.wideCardURL(for: episode, maxWidth: 640), maxPixelSize: 640) {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -853,32 +853,7 @@ private struct EpisodeCardRow: View {
                         }
                 }
                 .frame(width: thumbWidth, height: thumbHeight)
-                .opacity(shouldDimAsWatched ? 0.78 : 1.0)
                 .clipped()
-
-                // Top-Right High-Contrast Watched Checkmark Badge on Thumbnail
-                if episode.isPlayed {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            ZStack {
-                                Circle()
-                                    .fill(Color.black.opacity(0.72))
-                                    .frame(width: 24, height: 24)
-                                    .overlay(
-                                        Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9)
-                                    )
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 11, weight: .black))
-                                    .foregroundStyle(.white)
-                            }
-                            .shadow(color: .black.opacity(0.55), radius: 5, y: 2)
-                        }
-                        Spacer()
-                    }
-                    .padding(8)
-                    .allowsHitTesting(false)
-                }
 
                 // Dedicated Vector-Crisp Play Button pinned to bottom-right of the 210×118 thumbnail
                 Button(action: onPlayDirect) {
@@ -904,7 +879,7 @@ private struct EpisodeCardRow: View {
                 .padding(.bottom, (episode.progressRatio > 0 && !episode.isPlayed) ? 14 : 10)
                 .help("立即播放本集")
 
-                // Watch Progress Bar pinned strictly inside thumbnail width
+                // Watch Progress Bar pinned strictly inside thumbnail width (only when partially watched)
                 if episode.progressRatio > 0 && !episode.isPlayed {
                     let barTrackWidth = thumbWidth - 16
                     ZStack(alignment: .leading) {
@@ -926,22 +901,26 @@ private struct EpisodeCardRow: View {
                     .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
             )
 
-            // Adaptive Text Column: Watched items gently de-emphasize so the next unwatched episode pops instantly!
+            // Apple TV Subtraction Philosophy:
+            // Watched episodes stay 100% clean & badge-free; completely unwatched episodes get a crisp 6.5pt luminous dot!
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
+                    if isCompletelyUnwatched {
+                        Circle()
+                            .fill(Color.white.opacity(0.96))
+                            .frame(width: 6.5, height: 6.5)
+                            .shadow(color: .white.opacity(0.35), radius: 3)
+                    }
+
                     if let idx = episode.IndexNumber {
                         Text("第 \(idx) 集")
                             .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(
-                                isCurrentViewing
-                                    ? .white
-                                    : .white.opacity(shouldDimAsWatched ? 0.46 : 0.68)
-                            )
+                            .foregroundStyle(isCurrentViewing ? .white : .white.opacity(0.66))
                     }
 
                     Text(episode.Name)
                         .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(shouldDimAsWatched ? 0.64 : 0.96))
+                        .foregroundStyle(.white.opacity(0.96))
                         .lineLimit(1)
 
                     if isCurrentViewing {
@@ -953,41 +932,19 @@ private struct EpisodeCardRow: View {
                             .background(Color.white.opacity(0.95), in: Capsule())
                     }
 
-                    if episode.isPlayed {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9.5, weight: .black))
-                            Text("已看")
-                                .font(.system(size: 10.5, weight: .bold))
-                        }
-                        .foregroundStyle(isCurrentViewing ? .white.opacity(0.92) : .black)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2.5)
-                        .background {
-                            if isCurrentViewing {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.15))
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.36), lineWidth: 0.8))
-                            } else {
-                                Capsule()
-                                    .fill(Color.white.opacity(isHovered ? 0.95 : 0.82))
-                            }
-                        }
-                    }
-
                     Spacer(minLength: 12)
 
                     if !episode.durationText.isEmpty {
                         Text(episode.durationText)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(shouldDimAsWatched ? 0.40 : 0.52))
+                            .foregroundStyle(.white.opacity(0.5))
                     }
                 }
 
                 if let overview = episode.Overview, !overview.isEmpty {
                     Text(overview)
                         .font(.system(size: 13.5))
-                        .foregroundStyle(.white.opacity(shouldDimAsWatched ? 0.44 : 0.66))
+                        .foregroundStyle(.white.opacity(0.66))
                         .lineSpacing(3)
                         .lineLimit(3)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -999,7 +956,6 @@ private struct EpisodeCardRow: View {
                             MediaBadgePill(text: badge)
                         }
                     }
-                    .opacity(shouldDimAsWatched ? 0.72 : 1.0)
                     .padding(.top, 1)
                 }
             }

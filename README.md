@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.2-white?style=flat-square" alt="v1.1.2" />
+    <img src="https://img.shields.io/badge/Version-v1.1.3-white?style=flat-square" alt="v1.1.3" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
@@ -68,7 +68,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.2-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.3-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -116,7 +116,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
-- **[v1.1.2](../../releases/tag/v1.1.2)**：剧集详情细节收官版——解耦单集详情顶部的「剧集主页跳转胶囊」与「当前季集号静态标签」并实现智能防套娃回退，同时升级已观看分集的「`✓ 已看` 清晰胶囊 + 缩略图高对比角标 + 追剧视觉降噪层次」及全局海报墙深底高对比已看角标。
+- **[v1.1.3](../../releases/tag/v1.1.3)**：Apple TV 原生「未看圆点」减法美学定稿版——已看完分集与海报彻底留白零打勾干扰，仅在未看分集集号前点缀精致亮白圆点（`● 第 X 集`），同时解耦单集详情顶部剧集跳转与集号标签并实现智能防套娃回退。
 - **[v1.1.1](../../releases/tag/v1.1.1)**：交互与视觉精细打磨版——重构原生 AppKit `NSMenu` 播放与全局下拉菜单（彻底解决播放时多级子菜单闪退与模糊问题）、消除 `GlassEffectContainer` 邻近胶囊边缘虚化、重构按「电影 / 剧集」自动分组的个人收藏页、锁定搜索与筛选栏零位移几何布局，并移除冗余页面标题与单集自动滚动。
 - **[v1.1.0](../../releases/tag/v1.1.0)**：全面架构升级版——新增 macOS Keychain 硬件凭证加密、ATS 局域网精细策略与 302 鉴权隔离、16-bit Float EDR/HDR 零警告渲染桥接、0.05s 本地 SWR 秒开缓存、AirPods 与物理媒体键控制中心集成、全桌面置顶小窗（PiP）与双指滚轮调音量、演职人员作品集穿透、`⌘+Q` 退出防丢进度及断流无感自动重连。
 - **[v1.0.0](../../releases/tag/v1.0.0)**：首个正式发行版——确立海獭液态玻璃视觉体系、无侧边栏顶部胶囊导航、无限循环海报巨幕、同源弹簧动画原生字幕托举、AppKit 坐标级悬停状态机与全自包含动态库打包架构。
