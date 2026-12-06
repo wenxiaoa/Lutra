@@ -82,7 +82,7 @@ final class EmbyService: ObservableObject {
     let deviceId: String
     private let session: URLSession
 
-    private let standardItemFields = "Overview,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
+    private let standardItemFields = "Overview,OriginalTitle,ProviderIds,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
 
     var isLoggedIn: Bool {
         !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty
@@ -1274,6 +1274,68 @@ final class EmbyService: ObservableObject {
         }
         let path = "/Videos/\(itemId)/\(mediaSourceId)/Subtitles/\(stream.Index)/0/Stream.vtt?api_key=\(accessToken)"
         return endpointURL(path)
+    }
+
+    // MARK: - Emby Server Remote Subtitle Search & Download
+
+    struct RemoteSubtitleResult: Decodable {
+        let Id: String
+        let Name: String
+        let Format: String?
+        let ProviderName: String?
+        let ThreeLetterISOLanguageName: String?
+        let IsHashMatch: Bool?
+        let DownloadCount: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case Id, Name, Format, ProviderName, ThreeLetterISOLanguageName, IsHashMatch, DownloadCount
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.Id = c.decodeFlexString(.Id) ?? ""
+            self.Name = c.decodeFlexString(.Name) ?? ""
+            self.Format = c.decodeFlexString(.Format)
+            self.ProviderName = c.decodeFlexString(.ProviderName)
+            self.ThreeLetterISOLanguageName = c.decodeFlexString(.ThreeLetterISOLanguageName)
+            self.IsHashMatch = c.decodeFlexBool(.IsHashMatch)
+            self.DownloadCount = c.decodeFlexInt(.DownloadCount)
+        }
+    }
+
+    func searchServerRemoteSubtitles(itemId: String, language: String, mediaSourceId: String?) async -> [RemoteSubtitleResult] {
+        var path = "/Items/\(itemId)/RemoteSearch/Subtitles/\(language)"
+        if let msId = mediaSourceId, !msId.isEmpty,
+           let encoded = msId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            path += "?MediaSourceId=\(encoded)"
+        }
+        guard let url = endpointURL(path) else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5.0
+        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, res) = try? await session.data(for: req),
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let list = try? JSONDecoder().decode([RemoteSubtitleResult].self, from: data) else {
+            return []
+        }
+        return list.filter { !$0.Id.isEmpty && !$0.Name.isEmpty }
+    }
+
+    func downloadServerRemoteSubtitle(itemId: String, subtitleId: String) async -> Bool {
+        guard let encodedSubId = subtitleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = endpointURL("/Items/\(itemId)/RemoteSearch/Subtitles/\(encodedSubId)") else {
+            return false
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 14.0
+        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (_, res) = try? await session.data(for: req),
+              let http = res as? HTTPURLResponse else {
+            return false
+        }
+        return (200...299).contains(http.statusCode)
     }
 
     // MARK: - Automatic Silent macOS System Proxy Passthrough

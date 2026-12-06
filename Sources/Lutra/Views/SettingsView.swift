@@ -12,6 +12,8 @@ struct SettingsView: View {
     @ViewState private var isRefreshing: Bool = false
     @ViewState private var diskCacheBytes: Int = 0
     @ViewState private var didClearCacheToast: Bool = false
+    @ViewState private var assrtTokenInput: String = ""
+    @ViewState private var didSaveAssrtTokenToast: Bool = false
 
     var body: some View {
         ZStack {
@@ -443,6 +445,57 @@ struct SettingsView: View {
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
+                    // 5A. Online Subtitle Search & Optional Assrt API Token Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("在线字幕搜索源")
+                                .font(.system(size: 15.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.95))
+                            Text("默认已内置免配置的云端智能片源字幕库、OpenSubtitles 与服务端远程字幕；可额外填入伪射手网（assrt.net）API Token 扩展冷门字幕源（加密存储于 macOS 钥匙串）")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.52))
+                        }
+
+                        HStack(spacing: 10) {
+                            SecureField("可选：输入 assrt.net API Token...", text: $assrtTokenInput)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.white.opacity(0.06))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6)
+                                        )
+                                )
+
+                            Button {
+                                OnlineSubtitleService.shared.updateAssrtToken(assrtTokenInput)
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    didSaveAssrtTokenToast = true
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        didSaveAssrtTokenToast = false
+                                    }
+                                }
+                            } label: {
+                                Text(didSaveAssrtTokenToast ? "已保存" : "保存密钥")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .liquidGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(22)
+                    .liquidGlassRounded(cornerRadius: 20)
+
                     // 5B. Artwork & Memory Cache Management Card
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .center) {
@@ -464,7 +517,8 @@ struct SettingsView: View {
 
                                 Button {
                                     ImagePipeline.shared.clearAllCaches()
-                                    diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+                                    OnlineSubtitleService.shared.clearAllDownloadedSubtitles()
+                                    diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes() + OnlineSubtitleService.shared.diskUsageBytes()
                                     withAnimation(.easeOut(duration: 0.2)) {
                                         didClearCacheToast = true
                                     }
@@ -503,7 +557,7 @@ struct SettingsView: View {
                             Text("Lutra")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                            Text("Version 1.1.4  ·  Native Liquid Glass Cinema")
+                            Text("Version 1.1.5  ·  Native Liquid Glass Cinema")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.45))
                         }
@@ -522,7 +576,8 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+            diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes() + OnlineSubtitleService.shared.diskUsageBytes()
+            assrtTokenInput = OnlineSubtitleService.shared.assrtToken
         }
     }
 

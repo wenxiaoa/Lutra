@@ -897,8 +897,12 @@ final class MPVPlayerController: ObservableObject {
         return c.contains("pgs") || c.contains("dvd") || c.contains("dvb") || c.contains("vobsub") || c.contains("xsub")
     }
 
-    func addExternalSubtitle(fileOrURL: String) {
-        engine.command(["sub-add", fileOrURL, "select"])
+    func addExternalSubtitle(fileOrURL: String, title: String? = nil, lang: String? = nil) {
+        if let title, !title.isEmpty {
+            engine.command(["sub-add", fileOrURL, "select", title, lang ?? "chi"])
+        } else {
+            engine.command(["sub-add", fileOrURL, "select"])
+        }
     }
 
     func shutdown() {

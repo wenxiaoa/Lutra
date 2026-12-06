@@ -109,6 +109,7 @@ private final class InteractionClock {
     var lastWindowExitTime: CFAbsoluteTime = 0
     var lastProgressReport: CFAbsoluteTime = 0
     var lastVolumeToastTime: CFAbsoluteTime = 0
+    var lastSubtitleToastTime: CFAbsoluteTime = 0
 
     weak var canvasNSView: PlayerCanvasInteractionOverlay.CanvasGestureNSView?
     var bottomPodFrame: CGRect = .zero
@@ -228,6 +229,8 @@ struct CinemaPlayerView: View {
     @ViewState private var dismissedUpNextPrompt: Bool = false
 
     @ViewState private var showEpisodeDrawer: Bool = false
+    @ViewState private var showSubtitleSearchDrawer: Bool = false
+    @ViewState private var subtitleToastText: String? = nil
     @ViewState private var showPlaybackStats: Bool = true
     @ViewState private var isHoldingFastForward: Bool = false
     @ViewState private var showVolumeToast: Bool = false
@@ -417,8 +420,8 @@ struct CinemaPlayerView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 4. Top-Center Transient Pills (Hold-to-2x Speed · Scroll Volume · Silent Reconnect)
-                if isHoldingFastForward || showVolumeToast || isAutoReconnecting {
+                // 4. Top-Center Transient Pills (Hold-to-2x Speed · Scroll Volume · Subtitle Loaded · Silent Reconnect)
+                if isHoldingFastForward || showVolumeToast || isAutoReconnecting || subtitleToastText != nil {
                     VStack(spacing: 8) {
                         if isAutoReconnecting {
                             HStack(spacing: 7) {
@@ -431,6 +434,20 @@ struct CinemaPlayerView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 15)
                             .padding(.vertical, 7.5)
+                            .liquidGlassCapsule()
+                            .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
+                        } else if let subMsg = subtitleToastText {
+                            HStack(spacing: 7) {
+                                Image(systemName: "captions.bubble.fill")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(subMsg)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 7.5)
+                            .frame(maxWidth: min(vw - 80, 460))
                             .liquidGlassCapsule()
                             .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
                         } else if isHoldingFastForward {
@@ -551,8 +568,39 @@ struct CinemaPlayerView: View {
                     .allowsHitTesting(false)
                 }
 
-                // 7. Floating Episode Picker Drawer (Right Side, TV Series Only)
-                if showEpisodeDrawer && hasEpisodeList {
+                // 7. Floating Right-Side Drawers (Episode Picker OR Online Subtitle Search)
+                if showSubtitleSearchDrawer && !isCompactMini {
+                    HStack {
+                        Spacer()
+                        OnlineSubtitleSearchPanel(
+                            item: item,
+                            rawSourceFileName: activeSourceFileName,
+                            targetDurationSeconds: mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds,
+                            emby: emby,
+                            panelWidth: min(max(vw * 0.34, 360), 420),
+                            maxPanelHeight: max(min(vh - measuredPodTotalHeight - 140, 520), 280),
+                            onSubtitleDownloaded: { saved, localURL, utf8Content in
+                                applyDownloadedSubtitle(saved: saved, localURL: localURL, utf8Content: utf8Content)
+                            },
+                            onClose: {
+                                NSApplication.shared.keyWindow?.makeFirstResponder(nil)
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                                    showSubtitleSearchDrawer = false
+                                }
+                            }
+                        )
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .named("PlayerRootSpace"))
+                        } action: { rect in
+                            clock.drawerFrame = rect
+                        }
+                        .padding(.trailing, 34)
+                        .padding(.top, isWindowFullscreen ? 112 : 100)
+                        .padding(.bottom, measuredPodTotalHeight + 14)
+                    }
+                    .frame(width: vw, height: vh)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                } else if showEpisodeDrawer && hasEpisodeList {
                     HStack {
                         Spacer()
                         EpisodeQuickDrawer(
@@ -632,6 +680,7 @@ struct CinemaPlayerView: View {
                                 selectedMediaSourceId = newSourceId
                                 Task { await prepareAndStartPlayback(preserveCurrentPosition: true) }
                             },
+                            onOpenOnlineSubtitleSearch: { openOnlineSubtitleDrawer() },
                             onPickLocalSubtitle: { pickLocalSubtitleFile() }
                         )
                         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -655,6 +704,9 @@ struct CinemaPlayerView: View {
             .onChange(of: showHUD) { _, vis in
                 mpvController.setTelemetryVisible(vis)
                 setWindowTrafficLightsVisible(vis, animated: true)
+            }
+            .onChange(of: showEpisodeDrawer) { _, open in
+                if open { showSubtitleSearchDrawer = false }
             }
         }
         .ignoresSafeArea()
@@ -1030,14 +1082,36 @@ struct CinemaPlayerView: View {
             }()
 
             let effectiveSubOff = (request.preferredSubtitleStreamIndex == -1) ||
-                (request.preferredSubtitleStreamIndex == nil && request.inheritedSubDisabled)
+                (request.preferredSubtitleStreamIndex == nil && request.preferredLocalSubtitlePath == nil && request.inheritedSubDisabled)
+
+            let savedOnlineSubs = OnlineSubtitleService.shared.savedSubtitles(for: item.Id)
+            let prechosenLocalPath = request.preferredLocalSubtitlePath
+            let hasAutoSelectedSavedSub = !effectiveSubOff && (
+                prechosenLocalPath != nil ||
+                (request.preferredSubtitleStreamIndex == nil && savedOnlineSubs.contains(where: \.isSelectedDefault))
+            )
 
             var externalSubsToAttach: [ExternalServerSubtitle] = []
+            for saved in savedOnlineSubs {
+                let path = OnlineSubtitleService.shared.localFileURL(for: saved, itemId: item.Id).path
+                let shouldSelect: Bool = {
+                    guard !effectiveSubOff else { return false }
+                    if let prechosenLocalPath { return prechosenLocalPath == path }
+                    return request.preferredSubtitleStreamIndex == nil && saved.isSelectedDefault
+                }()
+                externalSubsToAttach.append(ExternalServerSubtitle(
+                    url: path,
+                    title: saved.displayTitle,
+                    lang: saved.langCode,
+                    autoSelect: shouldSelect
+                ))
+            }
+
             if let ms = activeSource {
                 for (i, sub) in externalSubStreams.enumerated() {
                     if let subURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
                         let shouldAutoSelect: Bool = {
-                            if effectiveSubOff { return false }
+                            if effectiveSubOff || hasAutoSelectedSavedSub { return false }
                             if let wanted = request.preferredSubtitleStreamIndex {
                                 return wanted == sub.Index
                             }
@@ -1058,6 +1132,7 @@ struct CinemaPlayerView: View {
 
             let preferredEmbeddedSubOrd: Int? = {
                 if effectiveSubOff { return 0 }
+                if hasAutoSelectedSavedSub { return nil }
                 if let wantedIdx = request.preferredSubtitleStreamIndex,
                    let pos = embeddedSubStreams.firstIndex(where: { $0.Index == wantedIdx }) {
                     return pos + 1
@@ -1190,12 +1265,20 @@ struct CinemaPlayerView: View {
             await player.seek(to: target)
         }
 
-        if let ms = resolved.mediaSource,
-           let sub = ms.MediaStreams?.first(where: { $0.Type == "Subtitle" && $0.isTextSubtitle }),
-           request.preferredSubtitleStreamIndex != -1 && !request.inheritedSubDisabled,
-           let vttURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
+        if let preLocalPath = request.preferredLocalSubtitlePath,
+           let text = try? String(contentsOfFile: preLocalPath, encoding: .utf8) {
+            self.externalCues = SubtitleParser.parse(text)
+        } else if request.preferredSubtitleStreamIndex == nil,
+                  !request.inheritedSubDisabled,
+                  let saved = OnlineSubtitleService.shared.savedSubtitles(for: item.Id).first(where: \.isSelectedDefault),
+                  let text = try? String(contentsOf: OnlineSubtitleService.shared.localFileURL(for: saved, itemId: item.Id), encoding: .utf8) {
+            self.externalCues = SubtitleParser.parse(text)
+        } else if let ms = resolved.mediaSource,
+                  let sub = ms.MediaStreams?.first(where: { $0.Type == "Subtitle" && $0.isTextSubtitle }),
+                  request.preferredSubtitleStreamIndex != -1 && !request.inheritedSubDisabled,
+                  let vttURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
             if let (data, _) = try? await URLSession.shared.data(from: vttURL),
-               let text = String(data: data, encoding: .utf8) {
+               let text = OnlineSubtitleService.decodeSubtitleBytesToUTF8(data) {
                 self.externalCues = SubtitleParser.parse(text)
             }
         }
@@ -1371,6 +1454,52 @@ struct CinemaPlayerView: View {
         mpvController.shutdown()
     }
 
+    private func openOnlineSubtitleDrawer() {
+        if isMiniPlayerBinding, let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
+            isMiniPlayerBinding = false
+            MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: true, restoreTrafficLightsVisible: showHUD)
+        }
+        showEpisodeDrawer = false
+        wakeFullHUD()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+            showSubtitleSearchDrawer = true
+        }
+    }
+
+    private func applyDownloadedSubtitle(saved: SavedLocalSubtitle, localURL: URL, utf8Content: String) {
+        if useAVPlayerMode {
+            externalCues = SubtitleParser.parse(utf8Content)
+        } else {
+            mpvController.addExternalSubtitle(
+                fileOrURL: localURL.path,
+                title: saved.displayTitle,
+                lang: saved.langCode
+            )
+        }
+        triggerSubtitleLoadedToast("已加载：\(saved.displayTitle)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            NSApplication.shared.keyWindow?.makeFirstResponder(nil)
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                showSubtitleSearchDrawer = false
+            }
+        }
+    }
+
+    private func triggerSubtitleLoadedToast(_ message: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        clock.lastSubtitleToastTime = now
+        withAnimation(.easeOut(duration: 0.18)) {
+            subtitleToastText = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            if CFAbsoluteTimeGetCurrent() - clock.lastSubtitleToastTime >= 2.3 {
+                withAnimation(.easeOut(duration: 0.24)) {
+                    subtitleToastText = nil
+                }
+            }
+        }
+    }
+
     private func pickLocalSubtitleFile() {
         let panel = NSOpenPanel()
         panel.title = "选择本地字幕文件"
@@ -1386,7 +1515,14 @@ struct CinemaPlayerView: View {
         ].compactMap { $0 }
 
         if panel.runModal() == .OK, let url = panel.url {
-            mpvController.addExternalSubtitle(fileOrURL: url.path)
+            let utf8URL = OnlineSubtitleService.normalizeLocalSubtitleFileToUTF8(sourceURL: url)
+            let name = url.deletingPathExtension().lastPathComponent
+            if useAVPlayerMode, let text = try? String(contentsOf: utf8URL, encoding: .utf8) {
+                externalCues = SubtitleParser.parse(text)
+            } else {
+                mpvController.addExternalSubtitle(fileOrURL: utf8URL.path, title: "本地 · \(name)", lang: "chi")
+            }
+            triggerSubtitleLoadedToast("已挂载本地字幕：\(name)")
         }
     }
 
@@ -1461,7 +1597,7 @@ struct CinemaPlayerView: View {
 
             let cursor = clock.evaluateCursorState(
                 hasStatsCard: showPlaybackStats,
-                hasDrawer: showEpisodeDrawer && hasEpisodeList,
+                hasDrawer: (showEpisodeDrawer && hasEpisodeList) || showSubtitleSearchDrawer,
                 hasContextAction: hasContextPill
             )
 
@@ -1485,9 +1621,9 @@ struct CinemaPlayerView: View {
                 continue
             }
 
-            // 2. Loading, Episode Drawer, Open NSMenu Dropdown, or Active Scrubber/Volume Drag: 100% Locked Open!
+            // 2. Loading, Episode/Subtitle Drawer, Open NSMenu Dropdown, or Active Scrubber/Volume Drag: 100% Locked Open!
             let isInMenuRunLoop = (RunLoop.main.currentMode == .eventTracking)
-            if !videoReady || showEpisodeDrawer || clock.isMenuOpen || isInMenuRunLoop || clock.isDraggingControl {
+            if !videoReady || showEpisodeDrawer || showSubtitleSearchDrawer || clock.isMenuOpen || isInMenuRunLoop || clock.isDraggingControl {
                 clock.lastActiveTime = now
                 NSCursor.setHiddenUntilMouseMoves(false)
                 continue
@@ -1556,8 +1692,8 @@ struct CinemaPlayerView: View {
                   win == (clock.canvasNSView?.window ?? NSApplication.shared.keyWindow) else {
                 return event
             }
-            // Allow EpisodeQuickDrawer to scroll normally when cursor is over the drawer
-            if showEpisodeDrawer, let nsView = clock.canvasNSView {
+            // Allow EpisodeQuickDrawer / OnlineSubtitleSearchPanel to scroll normally when cursor is over the drawer
+            if (showEpisodeDrawer || showSubtitleSearchDrawer), let nsView = clock.canvasNSView {
                 let local = nsView.convert(event.locationInWindow, from: nil)
                 let topDown = CGPoint(x: local.x, y: nsView.isFlipped ? local.y : (nsView.bounds.height - local.y))
                 if clock.drawerFrame.insetBy(dx: -8, dy: -8).contains(topDown) {
@@ -1578,7 +1714,30 @@ struct CinemaPlayerView: View {
         }
 
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Pass all typing keys straight through when user is editing text inside the Online Subtitle Search field!
+            if event.window?.firstResponder is NSText {
+                if event.keyCode == 53 { // Esc exits text focus & closes subtitle drawer
+                    event.window?.makeFirstResponder(nil)
+                    if showSubtitleSearchDrawer {
+                        withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
+                    }
+                    return nil
+                }
+                return event
+            }
+
             switch event.keyCode {
+            case 1: // S (Toggle Online Subtitle Search Drawer)
+                if event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                    if showSubtitleSearchDrawer {
+                        withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
+                    } else {
+                        openOnlineSubtitleDrawer()
+                    }
+                    return nil
+                }
+                return event
+
             case 49: // Space
                 wakeFullHUD()
                 if useAVPlayerMode {
@@ -1651,7 +1810,10 @@ struct CinemaPlayerView: View {
                 return event
 
             case 53: // Esc
-                if showEpisodeDrawer {
+                if showSubtitleSearchDrawer {
+                    NSApplication.shared.keyWindow?.makeFirstResponder(nil)
+                    withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
+                } else if showEpisodeDrawer {
                     withAnimation(.easeOut(duration: 0.2)) { showEpisodeDrawer = false }
                 } else if isMiniPlayerBinding {
                     toggleMiniPlayerMode()
@@ -1812,6 +1974,7 @@ private struct AppleTVFloatingControlPod: View {
     let onUserInteract: () -> Void
     let onToggleMiniPlayer: () -> Void
     let onSelectMediaSource: (String) -> Void
+    let onOpenOnlineSubtitleSearch: () -> Void
     let onPickLocalSubtitle: () -> Void
 
     private var uiScale: CGFloat {
@@ -1936,6 +2099,13 @@ private struct AppleTVFloatingControlPod: View {
                                     }
                                     builder.addSeparator()
                                     builder.addItem(
+                                        title: "在线搜索字幕...",
+                                        symbolName: "magnifyingglass"
+                                    ) {
+                                        onUserInteract()
+                                        onOpenOnlineSubtitleSearch()
+                                    }
+                                    builder.addItem(
                                         title: "挂载本地字幕...",
                                         symbolName: "plus.circle"
                                     ) {
@@ -1995,6 +2165,14 @@ private struct AppleTVFloatingControlPod: View {
                                     }
 
                                     builder.addSubmenu(title: "字幕外观与同步", symbolName: "captions.bubble") { sub in
+                                        sub.addItem(
+                                            title: "在线搜索字幕...",
+                                            symbolName: "magnifyingglass"
+                                        ) {
+                                            onUserInteract()
+                                            onOpenOnlineSubtitleSearch()
+                                        }
+                                        sub.addSeparator()
                                         sub.addHeader("字幕字号")
                                         for (label, scale) in [("紧凑", 0.82), ("标准", 1.0), ("大号", 1.22), ("特大", 1.45)] {
                                             sub.addItem(

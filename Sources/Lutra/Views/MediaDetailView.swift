@@ -18,10 +18,13 @@ struct MediaDetailView: View {
     @ViewState private var isLoadingEpisodes = false
     @ViewState private var isSeriesLinkHovered = false
 
-    // Pre-Playback Selectors (Video Source, Audio, Subtitle)
+    // Pre-Playback Selectors (Video Source, Audio, Subtitle & Saved Online Subtitles)
+    @ObservedObject private var subtitleService = OnlineSubtitleService.shared
     @ViewState private var selectedMediaSourceId: String?
     @ViewState private var selectedAudioIndex: Int?
     @ViewState private var selectedSubtitleIndex: Int? = nil // -1 = Off, nil = Default
+    @ViewState private var selectedSavedSubtitleId: String? = nil
+    @ViewState private var showOnlineSubtitleSheet: Bool = false
 
     init(
         item: EmbyItem,
@@ -169,6 +172,43 @@ struct MediaDetailView: View {
         }
         .onChange(of: primaryPlayableEpisode?.Id) { _, _ in
             syncDefaultTracksForActiveSource()
+        }
+        .overlay {
+            if showOnlineSubtitleSheet {
+                ZStack {
+                    Color.black.opacity(0.55)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                showOnlineSubtitleSheet = false
+                            }
+                        }
+
+                    OnlineSubtitleSearchPanel(
+                        item: streamTargetItem,
+                        rawSourceFileName: activeMediaSource?.rawFileName,
+                        targetDurationSeconds: streamTargetItem.durationSeconds,
+                        emby: emby,
+                        panelWidth: 440,
+                        maxPanelHeight: 540,
+                        onSubtitleDownloaded: { saved, _, _ in
+                            selectedSubtitleIndex = nil
+                            selectedSavedSubtitleId = saved.id
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    showOnlineSubtitleSheet = false
+                                }
+                            }
+                        },
+                        onClose: {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                showOnlineSubtitleSheet = false
+                            }
+                        }
+                    )
+                }
+                .transition(.opacity)
+            }
         }
     }
 
@@ -350,11 +390,14 @@ struct MediaDetailView: View {
                                             : "播放 \(targetEp.episodeShortCode ?? "第 1 集")",
                                         progress: hasResume ? targetEp.progressRatio : 0,
                                         action: {
+                                            let chosenSaved = selectedSavedSubtitle
                                             onPlay(PlaybackLaunchRequest(
                                                 item: targetEp,
                                                 mediaSourceId: activeMediaSource?.Id,
                                                 preferredAudioStreamIndex: selectedAudioIndex,
-                                                preferredSubtitleStreamIndex: selectedSubtitleIndex,
+                                                preferredSubtitleStreamIndex: chosenSaved != nil ? nil : selectedSubtitleIndex,
+                                                preferredLocalSubtitlePath: chosenSaved.map { subtitleService.localFileURL(for: $0, itemId: targetEp.Id).path },
+                                                preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
                                                 episodeQueue: episodes
                                             ))
                                         }
@@ -499,10 +542,14 @@ struct MediaDetailView: View {
                         }
                     }
 
-                    // 3. Subtitle Track Selector
-                    if !subtitleStreams.isEmpty {
+                    // 3. Subtitle Track Selector (Includes Saved Online Subtitles + Pre-Playback Online Search!)
+                    let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id)
+                    if !availableSources.isEmpty || !subtitleStreams.isEmpty || !savedSubs.isEmpty {
                         let currentSubTitle: String = {
                             if selectedSubtitleIndex == -1 { return "关闭字幕" }
+                            if let chosenSaved = selectedSavedSubtitle {
+                                return chosenSaved.displayTitle
+                            }
                             if let sIdx = selectedSubtitleIndex,
                                let match = subtitleStreams.first(where: { $0.Index == sIdx }) {
                                 return match.readableTitle
@@ -510,14 +557,20 @@ struct MediaDetailView: View {
                             if let def = subtitleStreams.first(where: { $0.IsDefault == true }) {
                                 return def.readableTitle
                             }
-                            return subtitleStreams.first?.readableTitle ?? ""
+                            if let firstStream = subtitleStreams.first {
+                                return firstStream.readableTitle
+                            }
+                            if let defSaved = savedSubs.first(where: \.isSelectedDefault) ?? savedSubs.first {
+                                return defSaved.displayTitle
+                            }
+                            return "无内封字幕 · 在线搜索"
                         }()
                         let collapsedSubText = Self.tailShorten(currentSubTitle, limit: 28)
 
                         pureValueSelectorCapsule(
-                            icon: "captions.bubble.fill",
+                            icon: selectedSubtitleIndex == -1 ? "captions.bubble" : "captions.bubble.fill",
                             value: collapsedSubText,
-                            maxWidth: 250,
+                            maxWidth: 260,
                             truncationMode: .tail
                         )
                         .appKitPopUpMenu(direction: .below) { builder in
@@ -526,16 +579,55 @@ struct MediaDetailView: View {
                                 checked: selectedSubtitleIndex == -1
                             ) {
                                 selectedSubtitleIndex = -1
+                                selectedSavedSubtitleId = nil
+                                subtitleService.markSelectedSavedSubtitle(id: nil, for: streamTargetItem.Id)
                             }
+
+                            if !savedSubs.isEmpty {
+                                builder.addSeparator()
+                                builder.addHeader("已下载外挂字幕")
+                                for saved in savedSubs {
+                                    let isChosen = (selectedSubtitleIndex != -1) && (
+                                        selectedSavedSubtitleId == saved.id ||
+                                        (selectedSavedSubtitleId == nil && selectedSubtitleIndex == nil && saved.isSelectedDefault)
+                                    )
+                                    builder.addItem(
+                                        title: saved.displayTitle,
+                                        checked: isChosen
+                                    ) {
+                                        selectedSubtitleIndex = nil
+                                        selectedSavedSubtitleId = saved.id
+                                        subtitleService.markSelectedSavedSubtitle(id: saved.id, for: streamTargetItem.Id)
+                                    }
+                                }
+                            }
+
+                            if !subtitleStreams.isEmpty {
+                                builder.addSeparator()
+                                builder.addHeader("片源内封/服务端字幕")
+                                for sub in subtitleStreams {
+                                    let isEffective = (selectedSavedSubtitleId == nil) && (
+                                        (selectedSubtitleIndex == sub.Index) ||
+                                        (selectedSubtitleIndex == nil && savedSubs.isEmpty && (sub.IsDefault == true || sub.Index == subtitleStreams.first?.Index))
+                                    )
+                                    builder.addItem(
+                                        title: sub.readableTitle,
+                                        checked: isEffective
+                                    ) {
+                                        selectedSavedSubtitleId = nil
+                                        selectedSubtitleIndex = sub.Index
+                                        subtitleService.markSelectedSavedSubtitle(id: nil, for: streamTargetItem.Id)
+                                    }
+                                }
+                            }
+
                             builder.addSeparator()
-                            for sub in subtitleStreams {
-                                let isEffective = (selectedSubtitleIndex == sub.Index) ||
-                                    (selectedSubtitleIndex == nil && (sub.IsDefault == true || sub.Index == subtitleStreams.first?.Index))
-                                builder.addItem(
-                                    title: sub.readableTitle,
-                                    checked: isEffective
-                                ) {
-                                    selectedSubtitleIndex = sub.Index
+                            builder.addItem(
+                                title: "在线搜索字幕...",
+                                symbolName: "magnifyingglass"
+                            ) {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    showOnlineSubtitleSheet = true
                                 }
                             }
                         }
@@ -755,12 +847,28 @@ struct MediaDetailView: View {
 
     // MARK: - Helpers
 
+    private var selectedSavedSubtitle: SavedLocalSubtitle? {
+        let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id)
+        guard selectedSubtitleIndex != -1, !savedSubs.isEmpty else { return nil }
+        if let wantedId = selectedSavedSubtitleId,
+           let match = savedSubs.first(where: { $0.id == wantedId }) {
+            return match
+        }
+        if selectedSubtitleIndex == nil, let def = savedSubs.first(where: \.isSelectedDefault) {
+            return def
+        }
+        return nil
+    }
+
     private func launchPlayback(fromBeginning: Bool) {
+        let chosenSaved = selectedSavedSubtitle
         onPlay(PlaybackLaunchRequest(
             item: item,
             mediaSourceId: activeMediaSource?.Id,
             preferredAudioStreamIndex: selectedAudioIndex,
-            preferredSubtitleStreamIndex: selectedSubtitleIndex,
+            preferredSubtitleStreamIndex: chosenSaved != nil ? nil : selectedSubtitleIndex,
+            preferredLocalSubtitlePath: chosenSaved.map { subtitleService.localFileURL(for: $0, itemId: item.Id).path },
+            preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
             startFromBeginning: fromBeginning,
             episodeQueue: episodes
         ))
@@ -777,8 +885,15 @@ struct MediaDetailView: View {
         let streams = src.MediaStreams ?? []
         selectedAudioIndex = streams.first(where: { $0.Type == "Audio" && $0.IsDefault == true })?.Index
             ?? streams.first(where: { $0.Type == "Audio" })?.Index
-        selectedSubtitleIndex = streams.first(where: { $0.Type == "Subtitle" && $0.IsDefault == true })?.Index
-            ?? streams.first(where: { $0.Type == "Subtitle" })?.Index
+        let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id)
+        if let defSaved = savedSubs.first(where: \.isSelectedDefault) {
+            selectedSavedSubtitleId = defSaved.id
+            selectedSubtitleIndex = nil
+        } else {
+            selectedSavedSubtitleId = nil
+            selectedSubtitleIndex = streams.first(where: { $0.Type == "Subtitle" && $0.IsDefault == true })?.Index
+                ?? streams.first(where: { $0.Type == "Subtitle" })?.Index
+        }
     }
 
     private func loadFullDetails() async {

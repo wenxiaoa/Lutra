@@ -70,6 +70,29 @@ extension KeyedDecodingContainer {
         }
         return nil
     }
+
+    func decodeFlexStringMap(_ key: Key) -> [String: String]? {
+        if let strMap = try? decodeIfPresent([String: String].self, forKey: key) {
+            return strMap
+        }
+        guard let nested = try? nestedContainer(keyedBy: FlexDynamicCodingKey.self, forKey: key) else {
+            return nil
+        }
+        var out: [String: String] = [:]
+        for k in nested.allKeys {
+            if let s = nested.decodeFlexString(k), !s.isEmpty {
+                out[k.stringValue] = s
+            }
+        }
+        return out.isEmpty ? nil : out
+    }
+}
+
+private struct FlexDynamicCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
 }
 
 // MARK: - Saved Server Profile (Supports Terminus Primary + Backup Lines)
@@ -197,6 +220,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     let MediaStreams: [EmbyMediaStream]?
     let People: [EmbyPerson]?
     let Chapters: [EmbyChapter]?
+    let ProviderIds: [String: String]?
     let ChildCount: Int?
     let RecursiveItemCount: Int?
 
@@ -207,7 +231,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
         case IndexNumber, IndexNumberEnd, ParentIndexNumber
         case ImageTags, BackdropImageTags, ParentBackdropItemId, ParentBackdropImageTags
         case ParentLogoItemId, ParentLogoImageTag, PrimaryImageAspectRatio
-        case UserData, MediaSources, MediaStreams, People, Chapters, ChildCount, RecursiveItemCount
+        case UserData, MediaSources, MediaStreams, People, Chapters, ProviderIds, ChildCount, RecursiveItemCount
     }
 
     init(from decoder: Decoder) throws {
@@ -251,8 +275,18 @@ struct EmbyItem: Codable, Identifiable, Hashable {
         self.MediaStreams = try? c.decodeIfPresent([EmbyMediaStream].self, forKey: .MediaStreams)
         self.People = try? c.decodeIfPresent([EmbyPerson].self, forKey: .People)
         self.Chapters = try? c.decodeIfPresent([EmbyChapter].self, forKey: .Chapters)
+        self.ProviderIds = c.decodeFlexStringMap(.ProviderIds)
         self.ChildCount = c.decodeFlexInt(.ChildCount)
         self.RecursiveItemCount = c.decodeFlexInt(.RecursiveItemCount)
+    }
+
+    var imdbId: String? {
+        guard let map = ProviderIds else { return nil }
+        for (k, v) in map where k.lowercased() == "imdb" {
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("tt") { return trimmed }
+        }
+        return nil
     }
 
     var id: String { Id }
@@ -819,6 +853,8 @@ struct PlaybackLaunchRequest: Identifiable, Equatable {
     var mediaSourceId: String?
     var preferredAudioStreamIndex: Int?
     var preferredSubtitleStreamIndex: Int? // -1 = Off, nil = Default
+    var preferredLocalSubtitlePath: String? = nil
+    var preferredLocalSubtitleTitle: String? = nil
     var startFromBeginning: Bool = false
     var episodeQueue: [EmbyItem] = []
 
