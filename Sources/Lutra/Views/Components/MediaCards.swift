@@ -432,18 +432,26 @@ struct PosterCardView: View {
 
                         if item.isSeries, let count = item.UserData?.UnplayedItemCount, count > 0 {
                             Text("\(count)")
-                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
                                 .foregroundStyle(.black)
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 2.5)
-                                .background(Color.white.opacity(0.95), in: Capsule())
-                                .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.96), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.black.opacity(0.24), lineWidth: 0.7))
+                                .shadow(color: .black.opacity(0.55), radius: 5, y: 2)
                         } else if item.isPlayed {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 16))
-                                .symbolRenderingMode(.palette)
-                                .foregroundStyle(.black, .white.opacity(0.94))
-                                .shadow(color: .black.opacity(0.4), radius: 4, y: 2)
+                            ZStack {
+                                Circle()
+                                    .fill(Color.black.opacity(0.72))
+                                    .frame(width: 24, height: 24)
+                                    .overlay(
+                                        Circle().strokeBorder(Color.white.opacity(0.46), lineWidth: 0.9)
+                                    )
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .black))
+                                    .foregroundStyle(.white)
+                            }
+                            .shadow(color: .black.opacity(0.55), radius: 5, y: 2)
                         }
                     }
                     Spacer()

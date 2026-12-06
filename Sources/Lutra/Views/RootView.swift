@@ -190,7 +190,33 @@ struct RootView: View {
                     },
                     onOpenItem: { nextItem in
                         withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(.item(nextItem))
+                            // Sibling episode switch replaces current episode slot instead of stacking infinitely
+                            if topDetail.isEpisode && nextItem.isEpisode && topDetail.SeriesId != nil && topDetail.SeriesId == nextItem.SeriesId {
+                                detailStack[detailStack.count - 1] = .item(nextItem)
+                            } else {
+                                detailStack.append(.item(nextItem))
+                            }
+                        }
+                    },
+                    onOpenParentSeries: { seriesId in
+                        if let existingIdx = detailStack.lastIndex(where: {
+                            if case .item(let it) = $0 { return it.Id == seriesId }
+                            return false
+                        }) {
+                            // Series is already in the navigation stack — pop back in 0ms instead of duplicating!
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                if existingIdx + 1 < detailStack.count {
+                                    detailStack.removeSubrange((existingIdx + 1)...)
+                                }
+                            }
+                        } else {
+                            Task {
+                                if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        detailStack.append(.item(series))
+                                    }
+                                }
+                            }
                         }
                     },
                     onOpenPerson: { personRoute in

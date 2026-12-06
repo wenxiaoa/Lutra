@@ -7,6 +7,7 @@ struct MediaDetailView: View {
     @ObservedObject var emby: EmbyService
     let onPlay: (PlaybackLaunchRequest) -> Void
     let onOpenItem: (EmbyItem) -> Void
+    let onOpenParentSeries: ((String) -> Void)?
     let onOpenPerson: ((SelectedPersonRoute) -> Void)?
 
     @ViewState private var item: EmbyItem
@@ -15,6 +16,7 @@ struct MediaDetailView: View {
     @ViewState private var episodes: [EmbyItem] = []
     @ViewState private var similarItems: [EmbyItem] = []
     @ViewState private var isLoadingEpisodes = false
+    @ViewState private var isSeriesLinkHovered = false
 
     // Pre-Playback Selectors (Video Source, Audio, Subtitle)
     @ViewState private var selectedMediaSourceId: String?
@@ -26,12 +28,14 @@ struct MediaDetailView: View {
         emby: EmbyService,
         onPlay: @escaping (PlaybackLaunchRequest) -> Void,
         onOpenItem: @escaping (EmbyItem) -> Void,
+        onOpenParentSeries: ((String) -> Void)? = nil,
         onOpenPerson: ((SelectedPersonRoute) -> Void)? = nil
     ) {
         self.initialItem = item
         self.emby = emby
         self.onPlay = onPlay
         self.onOpenItem = onOpenItem
+        self.onOpenParentSeries = onOpenParentSeries
         self.onOpenPerson = onOpenPerson
         let overlaid = emby.overlayFreshLocalProgress(on: item)
         self._item = ViewState(initialValue: overlaid)
@@ -222,39 +226,57 @@ struct MediaDetailView: View {
 
                 VStack(alignment: .leading, spacing: 13) {
                     if item.isEpisode, let seriesName = item.SeriesName, !seriesName.isEmpty {
-                        Button {
-                            if let seriesId = item.SeriesId {
-                                Task {
-                                    if let series = await emby.fetchItemDetail(itemId: seriesId) {
-                                        onOpenItem(series)
+                        HStack(alignment: .center, spacing: 10) {
+                            // Dedicated Series Link Capsule (strictly navigates/pops to TV Series overview)
+                            Button {
+                                guard let seriesId = item.SeriesId else { return }
+                                if let onOpenParentSeries {
+                                    onOpenParentSeries(seriesId)
+                                } else {
+                                    Task {
+                                        if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                            onOpenItem(series)
+                                        }
                                     }
                                 }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "tv")
-                                Text(seriesName)
-                                if let code = item.episodeCode, !code.isEmpty {
-                                    Text("·")
-                                    Text(code)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "tv")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(seriesName)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.68))
                                 }
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(isSeriesLinkHovered ? 1.0 : 0.94))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.black.opacity(isSeriesLinkHovered ? 0.62 : 0.46))
+                                        .overlay(
+                                            Capsule().strokeBorder(
+                                                Color.white.opacity(isSeriesLinkHovered ? 0.42 : 0.24),
+                                                lineWidth: 0.8
+                                            )
+                                        )
+                                )
+                                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
                             }
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.96))
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(Color.black.opacity(0.46))
-                                    .overlay(
-                                        Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
-                                    )
-                            )
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                            .buttonStyle(.plain)
+                            .onHover { isSeriesLinkHovered = $0 }
+                            .help("查看《\(seriesName)》剧集主页")
+
+                            // Static Current Episode Coordinate Label (Decoupled from Series button — non-clickable!)
+                            if let code = item.episodeCode, !code.isEmpty {
+                                Text(code)
+                                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .shadow(color: .black.opacity(0.55), radius: 6, y: 2)
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
 
                     if !item.isEpisode, let logoURL = emby.logoURL(for: item, maxWidth: 760) {
@@ -669,6 +691,20 @@ struct MediaDetailView: View {
                                     mediaSourceId: ep.MediaSources?.first?.Id,
                                     episodeQueue: episodes
                                 ))
+                            },
+                            onTogglePlayed: {
+                                Task {
+                                    let target = !ep.isPlayed
+                                    if await emby.setPlayed(itemId: ep.Id, played: target) {
+                                        let sid = item.isSeries ? item.Id : (item.SeriesId ?? "")
+                                        if !sid.isEmpty {
+                                            self.episodes = await emby.fetchEpisodes(seriesId: sid, seasonId: selectedSeasonId)
+                                        }
+                                        if item.Id == ep.Id, let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+                                            self.item = refreshed
+                                        }
+                                    }
+                                }
                             }
                         )
                     }
@@ -793,11 +829,16 @@ private struct EpisodeCardRow: View {
     @ObservedObject var emby: EmbyService
     let onOpenEpisodeDetail: () -> Void
     let onPlayDirect: () -> Void
+    var onTogglePlayed: (() -> Void)? = nil
 
     @ViewState private var isHovered = false
 
     private let thumbWidth: CGFloat = 210
     private let thumbHeight: CGFloat = 118
+
+    private var shouldDimAsWatched: Bool {
+        episode.isPlayed && !isCurrentViewing && !isHovered
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
@@ -812,7 +853,32 @@ private struct EpisodeCardRow: View {
                         }
                 }
                 .frame(width: thumbWidth, height: thumbHeight)
+                .opacity(shouldDimAsWatched ? 0.78 : 1.0)
                 .clipped()
+
+                // Top-Right High-Contrast Watched Checkmark Badge on Thumbnail
+                if episode.isPlayed {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            ZStack {
+                                Circle()
+                                    .fill(Color.black.opacity(0.72))
+                                    .frame(width: 24, height: 24)
+                                    .overlay(
+                                        Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9)
+                                    )
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .black))
+                                    .foregroundStyle(.white)
+                            }
+                            .shadow(color: .black.opacity(0.55), radius: 5, y: 2)
+                        }
+                        Spacer()
+                    }
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
 
                 // Dedicated Vector-Crisp Play Button pinned to bottom-right of the 210×118 thumbnail
                 Button(action: onPlayDirect) {
@@ -860,18 +926,22 @@ private struct EpisodeCardRow: View {
                     .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
             )
 
-            // Adaptive Text Column: Fills 100% of remaining horizontal row width when window widens!
+            // Adaptive Text Column: Watched items gently de-emphasize so the next unwatched episode pops instantly!
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
                     if let idx = episode.IndexNumber {
                         Text("第 \(idx) 集")
                             .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                            .foregroundStyle(isCurrentViewing ? .white : .white.opacity(0.65))
+                            .foregroundStyle(
+                                isCurrentViewing
+                                    ? .white
+                                    : .white.opacity(shouldDimAsWatched ? 0.46 : 0.68)
+                            )
                     }
 
                     Text(episode.Name)
                         .font(.system(size: 15.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.96))
+                        .foregroundStyle(.white.opacity(shouldDimAsWatched ? 0.64 : 0.96))
                         .lineLimit(1)
 
                     if isCurrentViewing {
@@ -879,15 +949,30 @@ private struct EpisodeCardRow: View {
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 7.5)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.94), in: Capsule())
+                            .padding(.vertical, 2.5)
+                            .background(Color.white.opacity(0.95), in: Capsule())
                     }
 
                     if episode.isPlayed {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13))
-                            .symbolRenderingMode(.palette)
-                            .foregroundStyle(.black, .white.opacity(0.90))
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .black))
+                            Text("已看")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundStyle(isCurrentViewing ? .white.opacity(0.92) : .black)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background {
+                            if isCurrentViewing {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.15))
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.36), lineWidth: 0.8))
+                            } else {
+                                Capsule()
+                                    .fill(Color.white.opacity(isHovered ? 0.95 : 0.82))
+                            }
+                        }
                     }
 
                     Spacer(minLength: 12)
@@ -895,14 +980,14 @@ private struct EpisodeCardRow: View {
                     if !episode.durationText.isEmpty {
                         Text(episode.durationText)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.5))
+                            .foregroundStyle(.white.opacity(shouldDimAsWatched ? 0.40 : 0.52))
                     }
                 }
 
                 if let overview = episode.Overview, !overview.isEmpty {
                     Text(overview)
                         .font(.system(size: 13.5))
-                        .foregroundStyle(.white.opacity(0.66))
+                        .foregroundStyle(.white.opacity(shouldDimAsWatched ? 0.44 : 0.66))
                         .lineSpacing(3)
                         .lineLimit(3)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -914,6 +999,7 @@ private struct EpisodeCardRow: View {
                             MediaBadgePill(text: badge)
                         }
                     }
+                    .opacity(shouldDimAsWatched ? 0.72 : 1.0)
                     .padding(.top, 1)
                 }
             }
@@ -935,6 +1021,25 @@ private struct EpisodeCardRow: View {
         .onTapGesture(perform: onOpenEpisodeDetail)
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.16), value: isHovered)
+        .contextMenu {
+            Button(action: onPlayDirect) {
+                Label(episode.resumeSeconds > 15 ? "继续播放本集" : "立即播放本集", systemImage: "play.fill")
+            }
+            if !isCurrentViewing {
+                Button(action: onOpenEpisodeDetail) {
+                    Label("查看本集详情", systemImage: "info.circle")
+                }
+            }
+            if let onTogglePlayed {
+                Divider()
+                Button(action: onTogglePlayed) {
+                    Label(
+                        episode.isPlayed ? "标记为未观看" : "标记为已观看",
+                        systemImage: episode.isPlayed ? "eye.slash" : "checkmark.circle"
+                    )
+                }
+            }
+        }
     }
 }
 
