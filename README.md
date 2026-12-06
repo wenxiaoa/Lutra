@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.0-white?style=flat-square" alt="v1.1.0" />
+    <img src="https://img.shields.io/badge/Version-v1.1.1-white?style=flat-square" alt="v1.1.1" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
@@ -25,8 +25,8 @@
 - **无侧边栏全画布沉浸架构**：居中悬浮顶部液态玻璃胶囊导航栏（`首页 · 搜索 · 个人收藏 · 设置`），完美融合 macOS 窗口红黄绿交通灯与全屏无界视口。
 - **本地 SWR 瞬时快照秒开（Stale-While-Revalidate）**：冷启动 **15 毫秒内瞬时呈现完整海报墙与继续观看进度**，后台静默并发刷新最新入库内容，彻底告别首屏骨架等待。
 - **无限循环双指滑动海报巨幕（Hero Showcase）**：触控板双指顺滑翻页，支持透明片名 Logo、景深遮罩与双层像素裁切对比度进度按钮。
-- **演职人员作品集穿透 & 自动定位当前集**：点击详情页任意导演或演员头像即可一键浏览其馆藏全部电影与剧集；从继续观看进入长篇剧集单集详情时自动平滑滚动定位至当前集卡片。
-- **零延迟自动聚焦搜索与历史胶囊**：进入搜索页自动弹出输入光标，空状态提供单色液态玻璃“最近搜索”快捷胶囊。
+- **演职人员作品集穿透**：点击详情页任意导演或演员头像即可一键浏览其馆藏全部电影与剧集。
+- **零跳动搜索与分组式个人收藏**：搜索框全局居中锁定零位移，进入自动弹出输入光标并附带最近搜索胶囊；个人收藏默认按「电影 · 剧集 · 剧集单集」分栏分组清晰呈现。
 
 ### 2. 16-bit 浮点 HDR/EDR 全格式原画直连（Direct Play First）
 - **16-bit Float EDR / HDR 高动态范围硬解管线**：底层采用 `RGBA16Float` + `extendedSRGB` + `wantsExtendedDynamicRangeContent` 桥接渲染管线，支持 `MKV / MP4 / MOV / AVI / TS / WebM`、4K HEVC 10-bit、**Dolby Vision / HDR10 / HLG** 原生高光直出与零暗部色带（Zero Banding），同时完整兼容 TrueHD / DTS-HD 多声道音轨。
@@ -68,7 +68,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.0-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.1-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -116,7 +116,8 @@ Lutra/
 
 ## 版本演进 · Changelog
 
-- **[v1.1.0](../../releases/tag/v1.1.0)**：全面架构升级版——新增 macOS Keychain 硬件凭证加密、ATS 局域网精细策略与 302 鉴权隔离、16-bit Float EDR/HDR 零警告渲染桥接、0.05s 本地 SWR 秒开缓存、AirPods 与物理媒体键控制中心集成、全桌面置顶小窗（PiP）与双指滚轮调音量、演职人员作品集穿透、搜索自动聚焦与历史胶囊、`⌘+Q` 退出防丢进度及断流无感自动重连。
+- **[v1.1.1](../../releases/tag/v1.1.1)**：交互与视觉精细打磨版——重构原生 AppKit `NSMenu` 播放与全局下拉菜单（彻底解决播放时多级子菜单闪退与模糊问题）、消除 `GlassEffectContainer` 邻近胶囊边缘虚化、重构按「电影 / 剧集」自动分组的个人收藏页、锁定搜索与筛选栏零位移几何布局，并移除冗余页面标题与单集自动滚动。
+- **[v1.1.0](../../releases/tag/v1.1.0)**：全面架构升级版——新增 macOS Keychain 硬件凭证加密、ATS 局域网精细策略与 302 鉴权隔离、16-bit Float EDR/HDR 零警告渲染桥接、0.05s 本地 SWR 秒开缓存、AirPods 与物理媒体键控制中心集成、全桌面置顶小窗（PiP）与双指滚轮调音量、演职人员作品集穿透、`⌘+Q` 退出防丢进度及断流无感自动重连。
 - **[v1.0.0](../../releases/tag/v1.0.0)**：首个正式发行版——确立海獭液态玻璃视觉体系、无侧边栏顶部胶囊导航、无限循环海报巨幕、同源弹簧动画原生字幕托举、AppKit 坐标级悬停状态机与全自包含动态库打包架构。
 
 ---

@@ -1,6 +1,12 @@
 import SwiftUI
 import AppKit
 
+// MARK: - Zero-Shift Spotlight-Grade Media Search View (Top Nav Tab #2: "搜索")
+// Features:
+// 1. No redundant "搜索" page title (already highlighted in TopLiquidGlassNavBar).
+// 2. Search input capsule is locked at dead-center (width = 620pt, exact top offset) — 0px movement across empty, loading & results states!
+// 3. Results cleanly categorized into 电影 · 剧集 · 匹配单集 sections.
+
 struct SearchView: View {
     @ObservedObject var emby: EmbyService
     @Binding var searchText: String
@@ -15,8 +21,16 @@ struct SearchView: View {
 
     private static let recentStorageKey = "lutra_recent_searches_v1"
 
-    private var moviesAndSeries: [EmbyItem] {
-        results.filter { !$0.isEpisode }
+    private var movieResults: [EmbyItem] {
+        results.filter { $0.isMovie }
+    }
+
+    private var seriesResults: [EmbyItem] {
+        results.filter { $0.isSeries }
+    }
+
+    private var otherNonEpisodeResults: [EmbyItem] {
+        results.filter { !$0.isMovie && !$0.isSeries && !$0.isEpisode }
     }
 
     private var episodeResults: [EmbyItem] {
@@ -25,200 +39,177 @@ struct SearchView: View {
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("搜索")
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(.white)
+            VStack(spacing: 32) {
+                // 1. Locked-Position Centered Search Capsule (Never shifts 1px before/during/after search!)
+                HStack(spacing: 11) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.62))
 
-                    HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.white.opacity(0.65))
-                        AutoFocusedSearchTextField(
-                            placeholder: "搜索电影、剧集、动漫或英文原名...",
-                            text: $searchText,
-                            focusTrigger: focusTriggerToken,
-                            onCommit: {
-                                recordRecentSearchIfValid(searchText)
-                            }
-                        )
-                        .frame(height: 22)
-
-                        if !searchText.isEmpty {
-                            Button {
-                                searchText = ""
-                                results = []
-                                focusTriggerToken &+= 1
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.white.opacity(0.5))
-                            }
-                            .buttonStyle(.plain)
+                    AutoFocusedSearchTextField(
+                        placeholder: "搜索电影、剧集、动漫或英文原名...",
+                        text: $searchText,
+                        focusTrigger: focusTriggerToken,
+                        onCommit: {
+                            recordRecentSearchIfValid(searchText)
+                        },
+                        onEscapeClear: {
+                            searchText = ""
+                            results = []
                         }
+                    )
+                    .frame(height: 22)
+
+                    if isSearching && !searchText.isEmpty {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white.opacity(0.75))
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                    .liquidGlassCapsule()
-                    .frame(maxWidth: 560)
+
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                            results = []
+                            focusTriggerToken &+= 1
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.white.opacity(0.48))
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .frame(maxWidth: 620)
+                .liquidGlassCapsule()
+                .shadow(color: .black.opacity(0.32), radius: 14, y: 5)
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 40)
-                .padding(.top, isWindowFullscreen ? 112 : 98)
+                .padding(.top, isWindowFullscreen ? 104 : 90)
 
-                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    if !recentSearches.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text("最近搜索")
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.88))
+                // 2. Dynamic Search Body (Always full-width container so header never shifts!)
+                let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-                                Spacer()
+                if trimmedQuery.isEmpty {
+                    VStack(alignment: .leading, spacing: 22) {
+                        if !recentSearches.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack {
+                                    Text("最近搜索")
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.75))
 
-                                Button {
-                                    withAnimation(.easeOut(duration: 0.18)) {
-                                        recentSearches.removeAll()
-                                        UserDefaults.standard.removeObject(forKey: Self.recentStorageKey)
-                                    }
-                                } label: {
-                                    Text("清空")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                }
-                                .buttonStyle(.plain)
-                            }
+                                    Spacer()
 
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                LiquidGlassCluster(spacing: 8) {
-                                    HStack(spacing: 8) {
-                                        ForEach(recentSearches, id: \.self) { term in
-                                            HStack(spacing: 6) {
-                                                Button {
-                                                    searchText = term
-                                                } label: {
-                                                    HStack(spacing: 5) {
-                                                        Image(systemName: "clock.arrow.circlepath")
-                                                            .font(.system(size: 11, weight: .medium))
-                                                            .foregroundStyle(.white.opacity(0.55))
-                                                        Text(term)
-                                                            .font(.system(size: 13, weight: .medium))
-                                                            .foregroundStyle(.white.opacity(0.92))
-                                                            .lineLimit(1)
-                                                    }
-                                                }
-                                                .buttonStyle(.plain)
-
-                                                Button {
-                                                    removeRecentSearch(term)
-                                                } label: {
-                                                    Image(systemName: "xmark")
-                                                        .font(.system(size: 9.5, weight: .bold))
-                                                        .foregroundStyle(.white.opacity(0.42))
-                                                        .frame(width: 16, height: 16)
-                                                }
-                                                .buttonStyle(.plain)
-                                            }
-                                            .padding(.leading, 13)
-                                            .padding(.trailing, 9)
-                                            .padding(.vertical, 7.5)
-                                            .liquidGlassCapsule(interactive: true)
+                                    Button {
+                                        withAnimation(.easeOut(duration: 0.18)) {
+                                            recentSearches.removeAll()
+                                            UserDefaults.standard.removeObject(forKey: Self.recentStorageKey)
                                         }
+                                    } label: {
+                                        Text("清空")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(.white.opacity(0.48))
                                     }
+                                    .buttonStyle(.plain)
                                 }
-                                .padding(.vertical, 2)
+
+                                FlowRecentSearchPills(
+                                    terms: recentSearches,
+                                    onSelect: { term in
+                                        searchText = term
+                                    },
+                                    onRemove: { term in
+                                        removeRecentSearch(term)
+                                    }
+                                )
                             }
                         }
-                        .padding(.horizontal, 40)
-                    }
 
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("搜索小贴士（适配 TMDb 刮削库）", systemImage: "sparkles")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.84))
-                        Text("· 若中文译名未搜到，可尝试输入英文/日文原名检索。\n· 剧场版或续作动漫可能归类在母剧集的对应季（Season）下，可直接搜索母剧名称。")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.55))
-                            .lineSpacing(4)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("搜索提示", systemImage: "sparkles")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.78))
+                            Text("支持中文片名或英文 / 日文原名检索；剧场版与番剧续作通常归类在母剧集对应季（Season）下。")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.white.opacity(0.50))
+                                .lineSpacing(3)
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color.white.opacity(0.035))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.8)
+                                )
+                        )
                     }
-                    .padding(18)
-                    .liquidGlassRounded(cornerRadius: 16, clear: true)
+                    .frame(maxWidth: 620, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                     .padding(.horizontal, 40)
-                } else if isSearching {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在检索媒体库...")
+                } else if isSearching && results.isEmpty {
+                    VStack(spacing: 12) {
+                        ProgressView()
                             .tint(.white)
-                        Spacer()
+                        Text("正在检索媒体库...")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.58))
                     }
-                    .padding(.vertical, 80)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 100)
                 } else if results.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 38))
-                            .foregroundStyle(.white.opacity(0.28))
-                        Text("未找到与“\(searchText)”相关的结果")
+                            .foregroundStyle(.white.opacity(0.26))
+                        Text("未找到与“\(trimmedQuery)”相关的结果")
                             .font(.headline)
-                            .foregroundStyle(.white.opacity(0.7))
+                            .foregroundStyle(.white.opacity(0.70))
                         Text("试试英文原名或母剧集名称")
                             .font(.caption)
-                            .foregroundStyle(.white.opacity(0.45))
+                            .foregroundStyle(.white.opacity(0.44))
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 90)
+                    .padding(.vertical, 100)
                 } else {
-                    if !moviesAndSeries.isEmpty {
-                        VStack(alignment: .leading, spacing: 16) {
-                            Text("电影与剧集 (\(moviesAndSeries.count))")
-                                .font(.system(size: 19, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 40)
+                    VStack(alignment: .leading, spacing: 36) {
+                        if !movieResults.isEmpty {
+                            searchPosterSection(title: "电影", icon: "film.fill", items: movieResults)
+                        }
 
-                            LazyVGrid(
-                                columns: [GridItem(.adaptive(minimum: 168, maximum: 196), spacing: 22)],
-                                spacing: 28
-                            ) {
-                                ForEach(moviesAndSeries) { item in
-                                    PosterCardView(
-                                        item: item,
-                                        emby: emby,
-                                        width: 168,
-                                        onSelect: {
-                                            recordRecentSearchIfValid(searchText)
-                                            onOpenItem(item)
-                                        },
-                                        onPlayDirect: {
-                                            recordRecentSearchIfValid(searchText)
-                                            if item.isSeries {
-                                                onOpenItem(item)
-                                            } else {
-                                                onPlayItem(PlaybackLaunchRequest(item: item))
-                                            }
-                                        }
-                                    )
-                                }
+                        if !seriesResults.isEmpty {
+                            searchPosterSection(title: "剧集", icon: "tv.fill", items: seriesResults)
+                        }
+
+                        if !otherNonEpisodeResults.isEmpty {
+                            searchPosterSection(title: "其它作品", icon: "square.stack.3d.up.fill", items: otherNonEpisodeResults)
+                        }
+
+                        if !episodeResults.isEmpty {
+                            MediaShelfSection(title: "匹配单集 (\(episodeResults.count))", items: episodeResults) { ep in
+                                UpNextWideCard(
+                                    item: ep,
+                                    emby: emby,
+                                    onPlay: {
+                                        recordRecentSearchIfValid(searchText)
+                                        onPlayItem(PlaybackLaunchRequest(item: ep))
+                                    },
+                                    onOpenDetail: {
+                                        recordRecentSearchIfValid(searchText)
+                                        onOpenItem(ep)
+                                    }
+                                )
                             }
-                            .padding(.horizontal, 40)
                         }
                     }
-
-                    if !episodeResults.isEmpty {
-                        MediaShelfSection(title: "匹配单集 (\(episodeResults.count))", items: episodeResults) { ep in
-                            UpNextWideCard(
-                                item: ep,
-                                emby: emby,
-                                onPlay: {
-                                    recordRecentSearchIfValid(searchText)
-                                    onPlayItem(PlaybackLaunchRequest(item: ep))
-                                },
-                                onOpenDetail: {
-                                    recordRecentSearchIfValid(searchText)
-                                    onOpenItem(ep)
-                                }
-                            )
-                        }
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(.bottom, 56)
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 64)
         }
         .onAppear {
             loadRecentSearches()
@@ -235,8 +226,7 @@ struct SearchView: View {
                 return
             }
             isSearching = true
-            // 450ms debounce to protect Terminus firewall
-            try? await Task.sleep(nanoseconds: 450_000_000)
+            try? await Task.sleep(nanoseconds: 420_000_000)
             guard !Task.isCancelled else { return }
             let fetched = await emby.search(query: trimmed)
             if !Task.isCancelled {
@@ -246,6 +236,56 @@ struct SearchView: View {
                     recordRecentSearchIfValid(trimmed)
                 }
             }
+        }
+    }
+
+    private func searchPosterSection(title: String, icon: String, items: [EmbyItem]) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+
+                Text(title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.96))
+
+                Text("\(items.count)")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2.5)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+
+                Spacer()
+            }
+            .padding(.horizontal, 40)
+
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 168, maximum: 196), spacing: 22)],
+                spacing: 28
+            ) {
+                ForEach(items) { item in
+                    PosterCardView(
+                        item: item,
+                        emby: emby,
+                        width: 168,
+                        onSelect: {
+                            recordRecentSearchIfValid(searchText)
+                            onOpenItem(item)
+                        },
+                        onPlayDirect: {
+                            recordRecentSearchIfValid(searchText)
+                            if item.isSeries {
+                                onOpenItem(item)
+                            } else {
+                                onPlayItem(PlaybackLaunchRequest(item: item))
+                            }
+                        }
+                    )
+                }
+            }
+            .padding(.horizontal, 40)
         }
     }
 
@@ -274,13 +314,64 @@ struct SearchView: View {
     }
 }
 
-// MARK: - Zero-Latency AppKit Auto-Focused Search TextField (Works Without SwiftUIMacros!)
+private struct FlowRecentSearchPills: View {
+    let terms: [String]
+    let onSelect: (String) -> Void
+    let onRemove: (String) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(terms, id: \.self) { term in
+                    HStack(spacing: 6) {
+                        Button {
+                            onSelect(term)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.52))
+                                Text(term)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            onRemove(term)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.40))
+                                .frame(width: 15, height: 15)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 7)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.06))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                    )
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+}
+
+// MARK: - Zero-Latency AppKit Auto-Focused Search TextField
 
 private struct AutoFocusedSearchTextField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
     let focusTrigger: Int
     let onCommit: () -> Void
+    let onEscapeClear: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -351,6 +442,10 @@ private struct AutoFocusedSearchTextField: NSViewRepresentable {
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
             if commandSelector == #selector(NSResponder.insertNewline(_:)) {
                 parent.onCommit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) && !parent.text.isEmpty {
+                parent.onEscapeClear()
                 return true
             }
             return false

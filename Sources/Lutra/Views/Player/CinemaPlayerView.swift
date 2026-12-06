@@ -708,10 +708,12 @@ struct CinemaPlayerView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
             clock.isMenuOpen = true
+            mpvController.setMenuTrackingActive(true)
             wakeFullHUD()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
             clock.isMenuOpen = false
+            mpvController.setMenuTrackingActive(false)
             clock.lastActiveTime = CFAbsoluteTimeGetCurrent()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
@@ -1250,7 +1252,7 @@ struct CinemaPlayerView: View {
             isPlaying: !paused
         )
 
-        guard seconds > 1, now - clock.lastProgressReport >= 12 else { return }
+        guard !clock.isMenuOpen, seconds > 1, now - clock.lastProgressReport >= 12 else { return }
         clock.lastProgressReport = now
         emby.recordLocalPlaybackProgress(item: item, seconds: seconds, knownDuration: knownDur)
 
@@ -1442,8 +1444,8 @@ struct CinemaPlayerView: View {
         let now = CFAbsoluteTimeGetCurrent()
         clock.lastActiveTime = now
         manuallyHiddenWhilePaused = false
-        NSCursor.setHiddenUntilMouseMoves(false)
         if !showHUD {
+            NSCursor.setHiddenUntilMouseMoves(false)
             clock.hudShownAt = now
             showHUD = true
         }
@@ -1529,7 +1531,8 @@ struct CinemaPlayerView: View {
     private func installKeyboardShortcuts() {
         // Window-wide mouse move monitor catches movement over EVERY SwiftUI button & AppKit NSPopUpButton!
         mouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
-            guard let win = event.window,
+            guard !clock.isMenuOpen,
+                  let win = event.window,
                   win == (clock.canvasNSView?.window ?? NSApplication.shared.keyWindow) else {
                 return event
             }
@@ -1794,7 +1797,7 @@ private struct AppleTVFloatingControlPod: View {
     let bottomMargin: CGFloat
     let isMiniPlayer: Bool
     @ObservedObject var controller: MPVPlayerController
-    @ObservedObject var timeline: MPVTimelineState
+    let timeline: MPVTimelineState // Intentionally NOT @ObservedObject here so Row 1 & Menus never rebuild on 3Hz time ticks!
     let availableSources: [EmbyMediaSource]
     let selectedMediaSourceId: String?
     let fallbackDuration: Double
@@ -1811,19 +1814,8 @@ private struct AppleTVFloatingControlPod: View {
     let onSelectMediaSource: (String) -> Void
     let onPickLocalSubtitle: () -> Void
 
-    @ViewState private var isDragging: Bool = false
-    @ViewState private var dragPreviewSeconds: Double = 0
-
     private var uiScale: CGFloat {
         min(max(podWidth / 640.0, 0.78), 1.14)
-    }
-
-    private var shownPos: Double {
-        isDragging ? dragPreviewSeconds : timeline.currentTime
-    }
-
-    private var shownDur: Double {
-        timeline.duration > 0 ? timeline.duration : fallbackDuration
     }
 
     private var activeSpeed: Double {
@@ -1876,99 +1868,82 @@ private struct AppleTVFloatingControlPod: View {
 
                     Spacer(minLength: 0)
 
-                    // Right Wing: Clean Monochrome Controls (1.0x · Audio&Subtitles · [Episode] · PiP · More)
+                    // Right Wing: Pure Native AppKit NSMenu Controls (Zero Submenu Flicker During Live Playback!)
                     HStack(spacing: podWidth < 470 ? 6 : 9) {
                         let isCustomSpeed = abs(activeSpeed - 1.0) > 0.01
-                        Menu {
-                            ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { spd in
-                                Button {
-                                    onUserInteract()
-                                    controller.setSpeed(spd)
-                                } label: {
-                                    HStack {
-                                        Text(spd == 1.0 ? "1.0x（正常）" : String(format: "%.2gx", spd))
-                                        if abs(activeSpeed - spd) < 0.01 {
-                                            Image(systemName: "checkmark")
+                        Text(String(format: "%.2gx", activeSpeed))
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .foregroundStyle(isCustomSpeed ? .black : .white.opacity(0.88))
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4)
+                            .background(
+                                isCustomSpeed ? Color.white.opacity(0.95) : Color.white.opacity(0.10),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                NativeAppKitMenuHitTarget(tooltip: "播放倍速") { builder in
+                                    for spd in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0] {
+                                        let label = (spd == 1.0) ? "1.0x（正常）" : String(format: "%.2gx", spd)
+                                        builder.addItem(
+                                            title: label,
+                                            checked: abs(activeSpeed - spd) < 0.01
+                                        ) {
+                                            onUserInteract()
+                                            controller.setSpeed(spd)
                                         }
                                     }
                                 }
                             }
-                        } label: {
-                            Text(String(format: "%.2gx", activeSpeed))
-                                .font(.system(size: 12, weight: .bold, design: .rounded))
-                                .foregroundStyle(isCustomSpeed ? .black : .white.opacity(0.88))
-                                .padding(.horizontal, 8.5)
-                                .padding(.vertical, 4)
-                                .background(
-                                    isCustomSpeed ? Color.white.opacity(0.95) : Color.white.opacity(0.10),
-                                    in: Capsule()
-                                )
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("播放倍速")
 
-                        Menu {
-                            Section("音轨") {
-                                if controller.audioTracks.isEmpty {
-                                    Text("默认音轨")
-                                } else {
-                                    ForEach(controller.audioTracks) { track in
-                                        Button {
-                                            onUserInteract()
-                                            controller.selectAudioTrack(id: track.id)
-                                        } label: {
-                                            HStack {
-                                                Text(track.displayLabel)
-                                                if track.isSelected { Image(systemName: "checkmark") }
+                        Image(systemName: controller.selectedSubtitleId > 0 ? "captions.bubble.fill" : "captions.bubble")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(controller.selectedSubtitleId > 0 ? 0.96 : 0.78))
+                            .frame(width: 28, height: 28)
+                            .overlay {
+                                NativeAppKitMenuHitTarget(tooltip: "音轨与字幕") { builder in
+                                    builder.addHeader("音轨")
+                                    if controller.audioTracks.isEmpty {
+                                        builder.addDisabledItem("默认音轨")
+                                    } else {
+                                        for track in controller.audioTracks {
+                                            builder.addItem(
+                                                title: track.displayLabel,
+                                                checked: track.isSelected
+                                            ) {
+                                                onUserInteract()
+                                                controller.selectAudioTrack(id: track.id)
                                             }
                                         }
                                     }
-                                }
-                            }
 
-                            Divider()
-
-                            Section("字幕") {
-                                Button {
-                                    onUserInteract()
-                                    controller.selectSubtitleTrack(id: 0)
-                                } label: {
-                                    HStack {
-                                        Text("关闭")
-                                        if controller.selectedSubtitleId == 0 {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-
-                                ForEach(controller.subtitleTracks) { sub in
-                                    Button {
+                                    builder.addSeparator()
+                                    builder.addHeader("字幕")
+                                    builder.addItem(
+                                        title: "关闭",
+                                        checked: controller.selectedSubtitleId == 0
+                                    ) {
                                         onUserInteract()
-                                        controller.selectSubtitleTrack(id: sub.id)
-                                    } label: {
-                                        HStack {
-                                            Text(sub.displayLabel)
-                                            if sub.isSelected { Image(systemName: "checkmark") }
+                                        controller.selectSubtitleTrack(id: 0)
+                                    }
+                                    for sub in controller.subtitleTracks {
+                                        builder.addItem(
+                                            title: sub.displayLabel,
+                                            checked: sub.isSelected
+                                        ) {
+                                            onUserInteract()
+                                            controller.selectSubtitleTrack(id: sub.id)
                                         }
                                     }
-                                }
-
-                                Divider()
-
-                                Button(action: onPickLocalSubtitle) {
-                                    Label("挂载本地字幕...", systemImage: "plus.circle")
+                                    builder.addSeparator()
+                                    builder.addItem(
+                                        title: "挂载本地字幕...",
+                                        symbolName: "plus.circle"
+                                    ) {
+                                        onUserInteract()
+                                        onPickLocalSubtitle()
+                                    }
                                 }
                             }
-                        } label: {
-                            Image(systemName: controller.selectedSubtitleId > 0 ? "captions.bubble.fill" : "captions.bubble")
-                                .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(controller.selectedSubtitleId > 0 ? 0.96 : 0.78))
-                                .frame(width: 28, height: 28)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("音轨与字幕")
 
                         if hasEpisodeList {
                             Button {
@@ -1998,97 +1973,85 @@ private struct AppleTVFloatingControlPod: View {
                         .buttonStyle(.plain)
                         .help(isMiniPlayer ? "退出置顶小窗 (P)" : "置顶悬浮小窗 (P)")
 
-                        Menu {
-                            if !availableSources.isEmpty {
-                                Menu("视频源") {
-                                    ForEach(availableSources, id: \.Id) { src in
-                                        Button {
-                                            onUserInteract()
-                                            onSelectMediaSource(src.Id)
-                                        } label: {
-                                            HStack {
-                                                Text(src.displayLabel)
-                                                if src.Id == selectedMediaSourceId {
-                                                    Image(systemName: "checkmark")
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.84))
+                            .frame(width: 28, height: 28)
+                            .overlay {
+                                NativeAppKitMenuHitTarget(tooltip: "更多选项") { builder in
+                                    if !availableSources.isEmpty {
+                                        builder.addSubmenu(title: "视频源", symbolName: "film.stack") { sub in
+                                            for src in availableSources {
+                                                sub.addItem(
+                                                    title: src.displayLabel,
+                                                    checked: src.Id == selectedMediaSourceId
+                                                ) {
+                                                    onUserInteract()
+                                                    onSelectMediaSource(src.Id)
+                                                }
+                                            }
+                                        }
+                                        builder.addSeparator()
+                                    }
+
+                                    builder.addSubmenu(title: "字幕外观与同步", symbolName: "captions.bubble") { sub in
+                                        sub.addHeader("字幕字号")
+                                        for (label, scale) in [("紧凑", 0.82), ("标准", 1.0), ("大号", 1.22), ("特大", 1.45)] {
+                                            sub.addItem(
+                                                title: label,
+                                                checked: abs(controller.subtitleScale - scale) < 0.05
+                                            ) {
+                                                onUserInteract()
+                                                controller.setSubtitleScale(scale)
+                                            }
+                                        }
+
+                                        sub.addSeparator()
+                                        sub.addHeader("平时贴底高度")
+                                        for (label, liftPt) in [("贴底默认（推荐）", 0.0), ("微距抬升", 16.0), ("适中偏上", 34.0)] {
+                                            sub.addItem(
+                                                title: label,
+                                                checked: abs(controller.subtitleExtraLiftPt - liftPt) < 1.5
+                                            ) {
+                                                onUserInteract()
+                                                controller.setSubtitleIdleLift(liftPt)
+                                            }
+                                        }
+
+                                        sub.addSeparator()
+                                        sub.addHeader("时间轴微调 (\(String(format: "%+.1fs", controller.subtitleDelay)))")
+                                        sub.addItem(title: "提前 0.5 秒 (-0.5s)") { controller.adjustSubtitleDelay(by: -0.5) }
+                                        sub.addItem(title: "提前 0.1 秒 (-0.1s)") { controller.adjustSubtitleDelay(by: -0.1) }
+                                        sub.addItem(title: "重置同步 (0.0s)") { controller.adjustSubtitleDelay(by: 0) }
+                                        sub.addItem(title: "延后 0.1 秒 (+0.1s)") { controller.adjustSubtitleDelay(by: 0.1) }
+                                        sub.addItem(title: "延后 0.5 秒 (+0.5s)") { controller.adjustSubtitleDelay(by: 0.5) }
+                                    }
+
+                                    if !controller.chapters.isEmpty {
+                                        builder.addSubmenu(title: "章节跳转", symbolName: "list.bullet.indent") { sub in
+                                            for ch in controller.chapters {
+                                                sub.addItem(
+                                                    title: "\(CinemaPlayerView.formatTime(ch.timeSeconds)) · \(ch.title)"
+                                                ) {
+                                                    onUserInteract()
+                                                    controller.seekAbsolute(to: ch.timeSeconds)
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                Divider()
-                            }
 
-                            Menu("字幕外观与同步") {
-                                Section("字号") {
-                                    ForEach([("紧凑", 0.82), ("标准", 1.0), ("大号", 1.22), ("特大", 1.45)], id: \.1) { label, scale in
-                                        Button {
-                                            controller.setSubtitleScale(scale)
-                                        } label: {
-                                            HStack {
-                                                Text(label)
-                                                if abs(controller.subtitleScale - scale) < 0.05 {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                Section("平时贴底高度") {
-                                    ForEach([("贴底默认（推荐）", 0.0), ("微距抬升", 16.0), ("适中偏上", 34.0)], id: \.1) { label, liftPt in
-                                        Button {
-                                            controller.setSubtitleIdleLift(liftPt)
-                                        } label: {
-                                            HStack {
-                                                Text(label)
-                                                if abs(controller.subtitleExtraLiftPt - liftPt) < 1.5 {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                Section("时间轴微调 (\(String(format: "%+.1fs", controller.subtitleDelay)))") {
-                                    Button("提前 0.5 秒 (-0.5s)") { controller.adjustSubtitleDelay(by: -0.5) }
-                                    Button("提前 0.1 秒 (-0.1s)") { controller.adjustSubtitleDelay(by: -0.1) }
-                                    Button("重置同步 (0.0s)") { controller.adjustSubtitleDelay(by: 0) }
-                                    Button("延后 0.1 秒 (+0.1s)") { controller.adjustSubtitleDelay(by: 0.1) }
-                                    Button("延后 0.5 秒 (+0.5s)") { controller.adjustSubtitleDelay(by: 0.5) }
-                                }
-                            }
-
-                            if !controller.chapters.isEmpty {
-                                Menu("章节跳转") {
-                                    ForEach(controller.chapters) { ch in
-                                        Button("\(CinemaPlayerView.formatTime(ch.timeSeconds)) · \(ch.title)") {
-                                            controller.seekAbsolute(to: ch.timeSeconds)
+                                    builder.addSeparator()
+                                    builder.addItem(
+                                        title: showPlaybackStats ? "隐藏右上角播放信息" : "显示右上角播放信息",
+                                        checked: showPlaybackStats
+                                    ) {
+                                        onUserInteract()
+                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                                            showPlaybackStats.toggle()
                                         }
                                     }
                                 }
                             }
-
-                            Divider()
-
-                            Button {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                    showPlaybackStats.toggle()
-                                }
-                            } label: {
-                                HStack {
-                                    Text(showPlaybackStats ? "隐藏播放信息" : "显示播放信息")
-                                    if showPlaybackStats { Image(systemName: "checkmark") }
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.84))
-                                .frame(width: 28, height: 28)
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .help("更多选项")
                     }
                 }
 
@@ -2131,36 +2094,17 @@ private struct AppleTVFloatingControlPod: View {
                 }
             }
 
-            // Row 2: Flush Edge-to-Edge Continuous Scrubber Timeline
-            HStack(spacing: 11) {
-                Text(CinemaPlayerView.formatTime(shownPos))
-                    .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.82))
-                    .fixedSize(horizontal: true, vertical: false)
-
-                AppleTVTimelineScrubber(
-                    currentTime: shownPos,
-                    bufferedTime: timeline.cachedUntilTime,
-                    duration: shownDur,
-                    isDragging: $isDragging,
-                    onDragChanged: { sec in
-                        onScrubberDragActiveChanged(true)
-                        onUserInteract()
-                        dragPreviewSeconds = sec
-                    },
-                    onSeekCommitted: { sec in
-                        onScrubberDragActiveChanged(false)
-                        onUserInteract()
-                        controller.seekAbsolute(to: sec)
-                    }
-                )
-                .frame(maxWidth: .infinity)
-
-                Text("-\(CinemaPlayerView.formatTime(max(shownDur - shownPos, 0)))")
-                    .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.58))
-                    .fixedSize(horizontal: true, vertical: false)
-            }
+            // Row 2: Isolated High-Frequency Timeline Scrubber Subview
+            PodTimelineScrubberRow(
+                uiScale: uiScale,
+                timeline: timeline,
+                fallbackDuration: fallbackDuration,
+                onScrubberDragActiveChanged: onScrubberDragActiveChanged,
+                onUserInteract: onUserInteract,
+                onSeekCommitted: { sec in
+                    controller.seekAbsolute(to: sec)
+                }
+            )
         }
         .padding(.horizontal, round(21 * uiScale))
         .padding(.top, round(13 * uiScale))
@@ -2174,6 +2118,58 @@ private struct AppleTVFloatingControlPod: View {
         }
         .shadow(color: .black.opacity(0.50), radius: 22, y: 8)
         .padding(.bottom, bottomMargin)
+    }
+}
+
+private struct PodTimelineScrubberRow: View {
+    let uiScale: CGFloat
+    @ObservedObject var timeline: MPVTimelineState
+    let fallbackDuration: Double
+    let onScrubberDragActiveChanged: (Bool) -> Void
+    let onUserInteract: () -> Void
+    let onSeekCommitted: (Double) -> Void
+
+    @ViewState private var isDragging: Bool = false
+    @ViewState private var dragPreviewSeconds: Double = 0
+
+    private var shownPos: Double {
+        isDragging ? dragPreviewSeconds : timeline.currentTime
+    }
+
+    private var shownDur: Double {
+        timeline.duration > 0 ? timeline.duration : fallbackDuration
+    }
+
+    var body: some View {
+        HStack(spacing: 11) {
+            Text(CinemaPlayerView.formatTime(shownPos))
+                .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.82))
+                .fixedSize(horizontal: true, vertical: false)
+
+            AppleTVTimelineScrubber(
+                currentTime: shownPos,
+                bufferedTime: timeline.cachedUntilTime,
+                duration: shownDur,
+                isDragging: $isDragging,
+                onDragChanged: { sec in
+                    onScrubberDragActiveChanged(true)
+                    onUserInteract()
+                    dragPreviewSeconds = sec
+                },
+                onSeekCommitted: { sec in
+                    onScrubberDragActiveChanged(false)
+                    onUserInteract()
+                    onSeekCommitted(sec)
+                }
+            )
+            .frame(maxWidth: .infinity)
+
+            Text("-\(CinemaPlayerView.formatTime(max(shownDur - shownPos, 0)))")
+                .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.58))
+                .fixedSize(horizontal: true, vertical: false)
+        }
     }
 }
 

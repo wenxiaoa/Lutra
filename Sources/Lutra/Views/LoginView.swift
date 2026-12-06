@@ -15,7 +15,7 @@ struct LoginView: View {
     @ViewState private var showAdvanced: Bool = false
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             // Ambient Apple TV Cinema Backdrop
             LinearGradient(
                 colors: [
@@ -212,6 +212,11 @@ struct LoginView: View {
                 }
                 .padding(.vertical, 48)
                 .frame(maxWidth: .infinity)
+            }
+
+            if onConnected == nil {
+                WindowTopDragStrip()
+                    .frame(height: 34)
             }
         }
     }

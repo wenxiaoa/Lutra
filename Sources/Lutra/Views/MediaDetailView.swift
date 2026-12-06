@@ -15,7 +15,6 @@ struct MediaDetailView: View {
     @ViewState private var episodes: [EmbyItem] = []
     @ViewState private var similarItems: [EmbyItem] = []
     @ViewState private var isLoadingEpisodes = false
-    @ViewState private var didAutoScrollToEpisode = false
 
     // Pre-Playback Selectors (Video Source, Audio, Subtitle)
     @ViewState private var selectedMediaSourceId: String?
@@ -108,64 +107,51 @@ struct MediaDetailView: View {
     }
 
     var body: some View {
-        ScrollViewReader { scrollProxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 26) {
-                    // 1. Cinematic Full-Bleed Backdrop Header + Percentage-Filled Continue Play Button
-                    headerBanner
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 26) {
+                // 1. Cinematic Full-Bleed Backdrop Header + Percentage-Filled Continue Play Button
+                headerBanner
 
-                    // 2. Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (NO field labels, NO 版本1/字幕数!)
-                    if !availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty {
-                        streamSelectorsBar
-                            .padding(.horizontal, 44)
-                    }
-
-                    // 3. Plot Overview & Pure-Value Metadata Strip (NO field labels!)
-                    overviewAndPureValuesSection
+                // 2. Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (NO field labels, NO 版本1/字幕数!)
+                if !availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty {
+                    streamSelectorsBar
                         .padding(.horizontal, 44)
+                }
 
-                    // 4. TV Series OR Episode's Sibling Episodes Browser
-                    if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
-                        seasonsAndEpisodesSection(scrollProxy: scrollProxy)
-                    }
+                // 3. Plot Overview & Pure-Value Metadata Strip (NO field labels!)
+                overviewAndPureValuesSection
+                    .padding(.horizontal, 44)
 
-                    // 5. Cast & Crew
-                    if let people = item.People, !people.isEmpty {
-                        castSection(people: Array(people.prefix(18)))
-                    }
+                // 4. TV Series OR Episode's Sibling Episodes Browser
+                if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
+                    seasonsAndEpisodesSection
+                }
 
-                    // 6. Similar Recommendations
-                    if !similarItems.isEmpty {
-                        MediaShelfSection(title: "相关推荐", items: similarItems) { sim in
-                            PosterCardView(
-                                item: sim,
-                                emby: emby,
-                                onSelect: { onOpenItem(sim) },
-                                onPlayDirect: {
-                                    if sim.isSeries {
-                                        onOpenItem(sim)
-                                    } else {
-                                        onPlay(PlaybackLaunchRequest(item: sim))
-                                    }
+                // 5. Cast & Crew
+                if let people = item.People, !people.isEmpty {
+                    castSection(people: Array(people.prefix(18)))
+                }
+
+                // 6. Similar Recommendations
+                if !similarItems.isEmpty {
+                    MediaShelfSection(title: "相关推荐", items: similarItems) { sim in
+                        PosterCardView(
+                            item: sim,
+                            emby: emby,
+                            onSelect: { onOpenItem(sim) },
+                            onPlayDirect: {
+                                if sim.isSeries {
+                                    onOpenItem(sim)
+                                } else {
+                                    onPlay(PlaybackLaunchRequest(item: sim))
                                 }
-                            )
-                        }
-                    }
-                }
-                .padding(.bottom, 64)
-            }
-            .onChange(of: episodes.map(\.Id)) { _, _ in
-                guard item.isEpisode, !didAutoScrollToEpisode,
-                      let currentIdx = episodes.firstIndex(where: { $0.Id == item.Id }) else { return }
-                didAutoScrollToEpisode = true
-                if currentIdx >= 3 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        withAnimation(.spring(response: 0.44, dampingFraction: 0.88)) {
-                            scrollProxy.scrollTo("episode-\(item.Id)", anchor: .center)
-                        }
+                            }
+                        )
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.bottom, 64)
         }
         .ignoresSafeArea(edges: .top)
         .task(id: initialItem.Id) {
@@ -256,10 +242,17 @@ struct MediaDetailView: View {
                                     .font(.system(size: 10, weight: .bold))
                             }
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.95))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5.5)
-                            .liquidGlassCapsule(interactive: true)
+                            .foregroundStyle(.white.opacity(0.96))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(Color.black.opacity(0.46))
+                                    .overlay(
+                                        Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.8)
+                                    )
+                            )
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
                         }
                         .buttonStyle(.plain)
                     }
@@ -376,53 +369,35 @@ struct MediaDetailView: View {
                                 }
                             }
 
-                            Button {
-                                Task {
-                                    let target = !item.isPlayed
-                                    if await emby.setPlayed(itemId: item.Id, played: target),
-                                       let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
-                                        self.item = refreshed
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: item.isPlayed ? "checkmark" : "checkmark")
-                                    .font(.system(size: 14.5, weight: .bold))
-                                    .foregroundStyle(item.isPlayed ? .black : .white)
-                                    .frame(width: 42, height: 42)
-                                    .background {
-                                        if item.isPlayed {
-                                            Circle().fill(Color.white.opacity(0.95))
-                                        } else {
-                                            Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                            DetailCircleToggleButton(
+                                icon: "checkmark",
+                                isActive: item.isPlayed,
+                                helpText: item.isPlayed ? "标记为未观看" : "标记为已观看",
+                                action: {
+                                    Task {
+                                        let target = !item.isPlayed
+                                        if await emby.setPlayed(itemId: item.Id, played: target),
+                                           let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+                                            self.item = refreshed
                                         }
                                     }
-                            }
-                            .buttonStyle(.plain)
-                            .help(item.isPlayed ? "标记为未观看" : "标记为已观看")
+                                }
+                            )
 
-                            Button {
-                                Task {
-                                    let target = !item.isFavorite
-                                    if await emby.setFavorite(itemId: item.Id, favorite: target),
-                                       let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
-                                        self.item = refreshed
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: item.isFavorite ? "heart.fill" : "heart")
-                                    .font(.system(size: 15.5, weight: .semibold))
-                                    .foregroundStyle(item.isFavorite ? .black : .white)
-                                    .frame(width: 42, height: 42)
-                                    .background {
-                                        if item.isFavorite {
-                                            Circle().fill(Color.white.opacity(0.95))
-                                        } else {
-                                            Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                            DetailCircleToggleButton(
+                                icon: item.isFavorite ? "heart.fill" : "heart",
+                                isActive: item.isFavorite,
+                                helpText: item.isFavorite ? "取消收藏" : "加入收藏",
+                                action: {
+                                    Task {
+                                        let target = !item.isFavorite
+                                        if await emby.setFavorite(itemId: item.Id, favorite: target),
+                                           let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+                                            self.item = refreshed
                                         }
                                     }
-                            }
-                            .buttonStyle(.plain)
-                            .help(item.isFavorite ? "取消收藏" : "加入收藏")
+                                }
+                            )
                         }
                     }
                     .padding(.top, 4)
@@ -458,30 +433,23 @@ struct MediaDetailView: View {
                             tail: 18
                         )
 
-                        Menu {
-                            ForEach(availableSources, id: \.Id) { src in
-                                Button {
+                        pureValueSelectorCapsule(
+                            icon: "film.stack.fill",
+                            value: collapsedSourceText,
+                            maxWidth: 360,
+                            truncationMode: .middle
+                        )
+                        .appKitPopUpMenu(direction: .below) { builder in
+                            for src in availableSources {
+                                builder.addItem(
+                                    title: src.richValuesSummary(fallbackDate: activeFallbackDate),
+                                    checked: src.Id == activeMediaSource?.Id
+                                ) {
                                     selectedMediaSourceId = src.Id
                                     syncDefaultTracks(for: src)
-                                } label: {
-                                    HStack {
-                                        Text(src.richValuesSummary(fallbackDate: activeFallbackDate))
-                                        if src.Id == activeMediaSource?.Id {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
                                 }
                             }
-                        } label: {
-                            pureValueSelectorCapsule(
-                                icon: "film.stack.fill",
-                                value: collapsedSourceText,
-                                maxWidth: 360,
-                                truncationMode: .middle
-                            )
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
                     }
 
                     // 2. Audio Track Selector: Capped width so Subtitle selector never gets pushed off-screen
@@ -491,29 +459,22 @@ struct MediaDetailView: View {
                             ?? audioStreams.first
                         let collapsedAudioText = Self.tailShorten(currentAudio?.readableTitle ?? "", limit: 28)
 
-                        Menu {
-                            ForEach(audioStreams) { stream in
-                                Button {
+                        pureValueSelectorCapsule(
+                            icon: "speaker.wave.2.fill",
+                            value: collapsedAudioText,
+                            maxWidth: 250,
+                            truncationMode: .tail
+                        )
+                        .appKitPopUpMenu(direction: .below) { builder in
+                            for stream in audioStreams {
+                                builder.addItem(
+                                    title: stream.readableTitle,
+                                    checked: stream.Index == currentAudio?.Index
+                                ) {
                                     selectedAudioIndex = stream.Index
-                                } label: {
-                                    HStack {
-                                        Text(stream.readableTitle)
-                                        if stream.Index == currentAudio?.Index {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
                                 }
                             }
-                        } label: {
-                            pureValueSelectorCapsule(
-                                icon: "speaker.wave.2.fill",
-                                value: collapsedAudioText,
-                                maxWidth: 250,
-                                truncationMode: .tail
-                            )
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
                     }
 
                     // 3. Subtitle Track Selector
@@ -531,40 +492,31 @@ struct MediaDetailView: View {
                         }()
                         let collapsedSubText = Self.tailShorten(currentSubTitle, limit: 28)
 
-                        Menu {
-                            Button {
+                        pureValueSelectorCapsule(
+                            icon: "captions.bubble.fill",
+                            value: collapsedSubText,
+                            maxWidth: 250,
+                            truncationMode: .tail
+                        )
+                        .appKitPopUpMenu(direction: .below) { builder in
+                            builder.addItem(
+                                title: "关闭字幕",
+                                checked: selectedSubtitleIndex == -1
+                            ) {
                                 selectedSubtitleIndex = -1
-                            } label: {
-                                HStack {
-                                    Text("关闭字幕")
-                                    if selectedSubtitleIndex == -1 { Image(systemName: "checkmark") }
-                                }
                             }
-                            Divider()
-                            ForEach(subtitleStreams) { sub in
-                                Button {
+                            builder.addSeparator()
+                            for sub in subtitleStreams {
+                                let isEffective = (selectedSubtitleIndex == sub.Index) ||
+                                    (selectedSubtitleIndex == nil && (sub.IsDefault == true || sub.Index == subtitleStreams.first?.Index))
+                                builder.addItem(
+                                    title: sub.readableTitle,
+                                    checked: isEffective
+                                ) {
                                     selectedSubtitleIndex = sub.Index
-                                } label: {
-                                    HStack {
-                                        Text(sub.readableTitle)
-                                        let isEffective = (selectedSubtitleIndex == sub.Index) ||
-                                            (selectedSubtitleIndex == nil && (sub.IsDefault == true || sub.Index == subtitleStreams.first?.Index))
-                                        if isEffective {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
                                 }
                             }
-                        } label: {
-                            pureValueSelectorCapsule(
-                                icon: "captions.bubble.fill",
-                                value: collapsedSubText,
-                                maxWidth: 250,
-                                truncationMode: .tail
-                            )
                         }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
                     }
                 }
             }
@@ -644,66 +596,44 @@ struct MediaDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Seasons & Episodes Section
+    // MARK: - Seasons & Episodes Section (Vector-Sharp Segmented Season Pills & Crisp Episode Cards)
 
-    private func seasonsAndEpisodesSection(scrollProxy: ScrollViewProxy) -> some View {
+    private var seasonsAndEpisodesSection: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 14) {
+            HStack(alignment: .center, spacing: 16) {
                 Text(item.isEpisode ? "同季分集列表" : "剧集选集")
                     .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.95))
+                    .foregroundStyle(.white.opacity(0.96))
 
                 if seasons.count > 1, let seriesId = item.isSeries ? item.Id : item.SeriesId {
                     ScrollView(.horizontal, showsIndicators: false) {
-                        LiquidGlassCluster(spacing: 8) {
-                            HStack(spacing: 8) {
-                                ForEach(seasons) { season in
-                                    let isSelected = season.Id == selectedSeasonId
-                                    Button {
+                        HStack(spacing: 6) {
+                            ForEach(seasons) { season in
+                                SeasonPillButton(
+                                    title: season.Name,
+                                    isSelected: season.Id == selectedSeasonId,
+                                    action: {
+                                        guard selectedSeasonId != season.Id else { return }
                                         selectedSeasonId = season.Id
                                         Task { await loadEpisodes(seriesId: seriesId, seasonId: season.Id) }
-                                    } label: {
-                                        Text(season.Name)
-                                            .font(.system(size: 13, weight: isSelected ? .bold : .medium))
-                                            .foregroundStyle(isSelected ? .black : .white.opacity(0.88))
-                                            .padding(.horizontal, 15)
-                                            .padding(.vertical, 7)
-                                            .background {
-                                                if isSelected {
-                                                    Capsule().fill(Color.white.opacity(0.95))
-                                                } else {
-                                                    Capsule().fill(Color.clear).liquidGlassCapsule(interactive: true)
-                                                }
-                                            }
                                     }
-                                    .buttonStyle(.plain)
-                                }
+                                )
                             }
                         }
+                        .padding(4)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+                                )
+                        )
+                        .padding(.vertical, 2)
                     }
                 }
 
                 Spacer()
-
-                if item.isEpisode, episodes.contains(where: { $0.Id == item.Id }) {
-                    Button {
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
-                            scrollProxy.scrollTo("episode-\(item.Id)", anchor: .center)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "scope")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("定位当前集")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5.5)
-                        .liquidGlassCapsule(interactive: true)
-                    }
-                    .buttonStyle(.plain)
-                }
 
                 if !episodes.isEmpty {
                     Text("\(episodes.count) 集")
@@ -741,7 +671,6 @@ struct MediaDetailView: View {
                                 ))
                             }
                         )
-                        .id("episode-\(ep.Id)")
                     }
                 }
                 .padding(.horizontal, 44)
@@ -872,9 +801,9 @@ private struct EpisodeCardRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
-            // Strictly fixed 210×118 thumbnail container — never expands when window widens!
+            // Strictly fixed 210×118 Retina-sharp thumbnail container
             ZStack(alignment: .bottomTrailing) {
-                CachedRemoteImage(url: emby.wideCardURL(for: episode, maxWidth: 480), maxPixelSize: 480) {
+                CachedRemoteImage(url: emby.wideCardURL(for: episode, maxWidth: 640), maxPixelSize: 640) {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(Color.white.opacity(0.07))
                         .overlay {
@@ -885,7 +814,7 @@ private struct EpisodeCardRow: View {
                 .frame(width: thumbWidth, height: thumbHeight)
                 .clipped()
 
-                // Dedicated Play Button pinned to bottom-right of the 210×118 thumbnail
+                // Dedicated Vector-Crisp Play Button pinned to bottom-right of the 210×118 thumbnail
                 Button(action: onPlayDirect) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 13, weight: .bold))
@@ -895,7 +824,11 @@ private struct EpisodeCardRow: View {
                             if isHovered {
                                 Circle().fill(Color.white)
                             } else {
-                                Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                                Circle()
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(
+                                        Circle().strokeBorder(Color.white.opacity(0.34), lineWidth: 0.8)
+                                    )
                             }
                         }
                         .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
@@ -987,16 +920,89 @@ private struct EpisodeCardRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(13)
-        .liquidGlassRounded(
-            cornerRadius: 15,
-            interactive: false,
-            tint: isCurrentViewing ? .white.opacity(0.14) : (isHovered ? .white.opacity(0.08) : nil),
-            clear: !isCurrentViewing && !isHovered
+        .background(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(Color.white.opacity(isCurrentViewing ? 0.11 : (isHovered ? 0.068 : 0.028)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(
+                    Color.white.opacity(isCurrentViewing ? 0.34 : (isHovered ? 0.20 : 0.09)),
+                    lineWidth: 0.8
+                )
         )
         .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         .onTapGesture(perform: onOpenEpisodeDetail)
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.16), value: isHovered)
+    }
+}
+
+private struct SeasonPillButton: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    @ViewState private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: isSelected ? .bold : .semibold))
+                .foregroundStyle(
+                    isSelected
+                        ? Color.black
+                        : Color.white.opacity(isHovered ? 1.0 : 0.86)
+                )
+                .padding(.horizontal, 15)
+                .padding(.vertical, 6.5)
+                .background {
+                    if isSelected {
+                        Capsule()
+                            .fill(Color.white.opacity(0.96))
+                            .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
+                    } else if isHovered {
+                        Capsule()
+                            .fill(Color.white.opacity(0.10))
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct DetailCircleToggleButton: View {
+    let icon: String
+    let isActive: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @ViewState private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            if isActive {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.black)
+                    .frame(width: 42, height: 42)
+                    .background(Color.white.opacity(isHovered ? 1.0 : 0.95), in: Circle())
+                    .shadow(color: .black.opacity(0.32), radius: 8, y: 3)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.90))
+                    .frame(width: 42, height: 42)
+                    .liquidGlassCircle(interactive: true)
+            }
+        }
+        .buttonStyle(.plain)
+        .scaleEffect(isHovered ? 1.05 : 1.0)
+        .animation(.spring(response: 0.22, dampingFraction: 0.8), value: isHovered)
+        .onHover { isHovered = $0 }
+        .help(helpText)
     }
 }
 

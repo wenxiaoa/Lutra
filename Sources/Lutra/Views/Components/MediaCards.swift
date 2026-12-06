@@ -83,7 +83,11 @@ struct UpNextWideCard: View {
                                     if isHovered {
                                         Circle().fill(Color.white)
                                     } else {
-                                        Circle().fill(Color.clear).liquidGlassCircle(interactive: true)
+                                        Circle()
+                                            .fill(.ultraThinMaterial)
+                                            .overlay(
+                                                Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.8)
+                                            )
                                     }
                                 }
                                 .shadow(color: .black.opacity(0.45), radius: 8, y: 3)

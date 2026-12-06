@@ -688,6 +688,7 @@ final class MPVPlayerController: ObservableObject {
     private var readyHandle: OpaquePointer?
     private var pendingLoadAction: (() -> Void)?
     private var telemetryCurrentlyVisible: Bool = true
+    private var menuTrackingActive: Bool = false
     private var latestSilentTimePos: Double = 0
     private var latestSilentCachedUntil: Double = 0
     private var latestSilentCacheSpeed: Double = 0
@@ -784,7 +785,18 @@ final class MPVPlayerController: ObservableObject {
     func setTelemetryVisible(_ visible: Bool) {
         guard telemetryCurrentlyVisible != visible else { return }
         telemetryCurrentlyVisible = visible
-        if visible {
+        if visible && !menuTrackingActive {
+            if latestSilentTimePos > 0 { timeline.currentTime = latestSilentTimePos }
+            if latestSilentCachedUntil > 0 { timeline.cachedUntilTime = latestSilentCachedUntil }
+            timeline.cacheSpeedBytesPerSec = latestSilentCacheSpeed
+        }
+    }
+
+    /// Freezes all @Published timeline updates while any NSMenu / submenu is open so menus never rebuild mid-hover
+    func setMenuTrackingActive(_ active: Bool) {
+        guard menuTrackingActive != active else { return }
+        menuTrackingActive = active
+        if !active && telemetryCurrentlyVisible {
             if latestSilentTimePos > 0 { timeline.currentTime = latestSilentTimePos }
             if latestSilentCachedUntil > 0 { timeline.cachedUntilTime = latestSilentCachedUntil }
             timeline.cacheSpeedBytesPerSec = latestSilentCacheSpeed
@@ -908,7 +920,7 @@ final class MPVPlayerController: ObservableObject {
         case .timePos(let pos):
             if pos.isFinite && pos >= 0 {
                 latestSilentTimePos = pos
-                if telemetryCurrentlyVisible || isBuffering {
+                if (telemetryCurrentlyVisible || isBuffering) && !menuTrackingActive {
                     self.timeline.currentTime = pos
                 }
                 if pos > 0.1 && !hasFirstFrame {
@@ -917,20 +929,20 @@ final class MPVPlayerController: ObservableObject {
                 onPeriodicProgressTick?(pos, !isPlaying)
             }
         case .duration(let dur):
-            if dur.isFinite && dur > 0 && abs(self.timeline.duration - dur) > 0.1 {
+            if dur.isFinite && dur > 0 && abs(self.timeline.duration - dur) > 0.1 && !menuTrackingActive {
                 self.timeline.duration = dur
             }
         case .cachedUntil(let end):
             if end.isFinite && end >= 0 {
                 latestSilentCachedUntil = end
-                if (telemetryCurrentlyVisible || isBuffering) && abs(self.timeline.cachedUntilTime - end) > 0.5 {
+                if (telemetryCurrentlyVisible || isBuffering) && !menuTrackingActive && abs(self.timeline.cachedUntilTime - end) > 0.5 {
                     self.timeline.cachedUntilTime = end
                 }
             }
         case .cacheSpeed(let bps):
             let clampedBps = max(bps, 0)
             latestSilentCacheSpeed = clampedBps
-            if telemetryCurrentlyVisible || isBuffering {
+            if (telemetryCurrentlyVisible || isBuffering) && !menuTrackingActive {
                 self.timeline.cacheSpeedBytesPerSec = clampedBps
             }
         case .videoSummary(let codec, let hwdec, let w, let h, let dynamicRange):

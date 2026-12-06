@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="Lutra"
-VERSION="${LUTRA_VERSION:-1.1.0}"
-BUILD_NUM="${LUTRA_BUILD:-2}"
+VERSION="${LUTRA_VERSION:-1.1.1}"
+BUILD_NUM="${LUTRA_BUILD:-3}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"

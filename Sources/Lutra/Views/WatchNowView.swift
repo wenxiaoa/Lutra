@@ -219,6 +219,7 @@ struct WatchNowView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 56)
         }
         .ignoresSafeArea(edges: .top)

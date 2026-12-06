@@ -33,43 +33,7 @@ struct SettingsView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 24) {
-                    // Page Title
-                    HStack(alignment: .center) {
-                        Text("设置")
-                            .font(.system(size: 30, weight: .bold))
-                            .foregroundStyle(.white)
-
-                        Spacer()
-
-                        Button {
-                            guard !isRefreshing else { return }
-                            isRefreshing = true
-                            Task {
-                                await emby.fetchHomeContent(force: true)
-                                isRefreshing = false
-                            }
-                        } label: {
-                            HStack(spacing: 7) {
-                                if isRefreshing {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                        .tint(.white)
-                                } else {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                }
-                                Text(isRefreshing ? "正在同步..." : "刷新媒体库")
-                                    .font(.system(size: 13, weight: .semibold))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8.5)
-                            .liquidGlassCapsule(interactive: true)
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // 1. Current Server & Account Card
+                    // 1. Current Server & Account Card (No redundant "设置" heading — directly starts cleanly below top nav!)
                     if let prof = emby.activeProfile {
                         VStack(alignment: .leading, spacing: 16) {
                             HStack(spacing: 14) {
@@ -112,6 +76,33 @@ struct SettingsView: View {
                                 }
 
                                 Spacer()
+
+                                Button {
+                                    guard !isRefreshing else { return }
+                                    isRefreshing = true
+                                    Task {
+                                        await emby.fetchHomeContent(force: true)
+                                        isRefreshing = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if isRefreshing {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .tint(.white)
+                                        } else {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                        }
+                                        Text(isRefreshing ? "正在同步..." : "刷新媒体库")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7.5)
+                                    .liquidGlassCapsule(interactive: true)
+                                }
+                                .buttonStyle(.plain)
 
                                 Button {
                                     emby.logout()
@@ -512,7 +503,7 @@ struct SettingsView: View {
                             Text("Lutra")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                            Text("Version 1.1.0  ·  Native Liquid Glass Cinema")
+                            Text("Version 1.1.1  ·  Native Liquid Glass Cinema")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.45))
                         }
@@ -526,7 +517,7 @@ struct SettingsView: View {
                 .frame(maxWidth: 780)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 40)
-                .padding(.top, isWindowFullscreen ? 112 : 98)
+                .padding(.top, isWindowFullscreen ? 104 : 90)
                 .padding(.bottom, 64)
             }
         }

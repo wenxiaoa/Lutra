@@ -57,9 +57,11 @@ final class EmbyService: ObservableObject {
     @Published var isAuthenticating = false
     @Published var errorMessage: String?
 
-    // Zero-latency local playback progress cache + library customization revision counter
+    // Zero-latency local playback progress cache + library/favorites customization revision counters
     @Published var localPlaybackSnapshots: [String: (seconds: Double, duration: Double, updatedAt: Date)] = [:]
     @Published var libraryPrefsRevision: Int = 0
+    @Published var favoritesRevision: Int = 0
+    @Published var cachedFavoriteItems: [EmbyItem] = []
 
     // Graceful Cmd+Q termination hook for active playback session
     struct ActivePlaybackSessionHook {
@@ -535,6 +537,7 @@ final class EmbyService: ObservableObject {
         latestMovies = []
         latestShows = []
         librarySections = []
+        cachedFavoriteItems = []
         UserDefaults.standard.removeObject(forKey: "emby_active_profile_id")
     }
 
@@ -1008,8 +1011,42 @@ final class EmbyService: ObservableObject {
         req.httpMethod = favorite ? "POST" : "DELETE"
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         guard let (_, res) = try? await session.data(for: req),
-              let http = res as? HTTPURLResponse else { return false }
-        return (200...299).contains(http.statusCode)
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else { return false }
+        if !favorite {
+            cachedFavoriteItems.removeAll { $0.Id == itemId }
+        }
+        favoritesRevision &+= 1
+        return true
+    }
+
+    func fetchAllFavorites(
+        sortBy: String = "DateCreated,SortName",
+        sortOrder: String = "Descending",
+        watchedFilter: Bool? = nil
+    ) async -> [EmbyItem] {
+        var filters = ["IsFavorite"]
+        if let watchedFilter {
+            filters.append(watchedFilter ? "IsPlayed" : "IsUnplayed")
+        }
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
+            URLQueryItem(name: "Filters", value: filters.joined(separator: ",")),
+            URLQueryItem(name: "SortBy", value: sortBy),
+            URLQueryItem(name: "SortOrder", value: sortOrder),
+            URLQueryItem(name: "Limit", value: "300"),
+            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
+            URLQueryItem(name: "Fields", value: standardItemFields)
+        ]
+        let q = comps.percentEncodedQuery ?? ""
+        let fetched = await fetchItems(path: "/Users/\(userId)/Items?\(q)")
+            .map { overlayFreshLocalProgress(on: $0) }
+        if watchedFilter == nil && sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
+            self.cachedFavoriteItems = fetched
+        }
+        return fetched
     }
 
     /// Removes an item from "继续观看" immediately and syncs HideFromResume with Emby server

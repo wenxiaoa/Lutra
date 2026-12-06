@@ -1,20 +1,16 @@
 import SwiftUI
 import AppKit
 
-// MARK: - Native macOS Liquid Glass Design System (macOS 26+ Hardware Glass + Fallback)
+// MARK: - Native macOS Liquid Glass Design System (macOS 26+ Hardware Glass + Crisp Edges)
+// Note: Intentionally avoids `GlassEffectContainer(spacing:)` around sibling buttons because
+// `GlassEffectContainer`'s SDF metaball pass blurs/melts adjacent capsules when gap <= spacing!
 
 struct LiquidGlassCluster<Content: View>: View {
     var spacing: CGFloat = 10
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
+        content()
     }
 }
 
@@ -292,6 +288,160 @@ struct WindowTopDragStrip: NSViewRepresentable {
             } else {
                 window?.performDrag(with: event)
             }
+        }
+    }
+}
+
+// MARK: - Native AppKit NSMenu PopUp Trigger (Zero NSPopUpButtonCell Bitmap Blur & Zero Submenu Flicker!)
+
+@MainActor
+final class AppKitMenuBuilder {
+    let menu = NSMenu()
+    private let dispatcher: AppKitMenuActionDispatcher
+
+    init(dispatcher: AppKitMenuActionDispatcher) {
+        self.dispatcher = dispatcher
+        self.menu.autoenablesItems = false
+    }
+
+    func addHeader(_ title: String) {
+        if #available(macOS 14.0, *) {
+            menu.addItem(.sectionHeader(title: title))
+        } else {
+            addDisabledItem(title)
+        }
+    }
+
+    func addDisabledItem(_ title: String) {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        menu.addItem(item)
+    }
+
+    func addSeparator() {
+        menu.addItem(.separator())
+    }
+
+    func addItem(
+        title: String,
+        checked: Bool = false,
+        symbolName: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        let item = dispatcher.makeItem(title: title, action: action)
+        item.state = checked ? .on : .off
+        if let symbolName, let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+            item.image = img
+        }
+        menu.addItem(item)
+    }
+
+    func addSubmenu(
+        title: String,
+        symbolName: String? = nil,
+        populate: (AppKitMenuBuilder) -> Void
+    ) {
+        let parentItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        if let symbolName, let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+            parentItem.image = img
+        }
+        let childBuilder = AppKitMenuBuilder(dispatcher: dispatcher)
+        populate(childBuilder)
+        parentItem.submenu = childBuilder.menu
+        menu.addItem(parentItem)
+    }
+}
+
+@MainActor
+final class AppKitMenuActionDispatcher: NSObject {
+    private var actions: [Int: () -> Void] = [:]
+    private var nextTag: Int = 1
+
+    func makeItem(title: String, action: @escaping () -> Void) -> NSMenuItem {
+        let tag = nextTag
+        nextTag += 1
+        actions[tag] = action
+        let item = NSMenuItem(title: title, action: #selector(handleMenuItem(_:)), keyEquivalent: "")
+        item.target = self
+        item.tag = tag
+        item.isEnabled = true
+        return item
+    }
+
+    @objc private func handleMenuItem(_ sender: NSMenuItem) {
+        actions[sender.tag]?()
+    }
+}
+
+enum PopUpMenuDirection {
+    case above
+    case below
+}
+
+struct NativeAppKitMenuHitTarget: NSViewRepresentable {
+    var tooltip: String = ""
+    var direction: PopUpMenuDirection = .above
+    var isEnabled: Bool = true
+    let buildMenu: (AppKitMenuBuilder) -> Void
+
+    func makeNSView(context: Context) -> MenuHitNSView {
+        let v = MenuHitNSView()
+        v.toolTip = tooltip.isEmpty ? nil : tooltip
+        v.direction = direction
+        v.isEnabled = isEnabled
+        v.buildMenu = buildMenu
+        return v
+    }
+
+    func updateNSView(_ nsView: MenuHitNSView, context: Context) {
+        nsView.toolTip = tooltip.isEmpty ? nil : tooltip
+        nsView.direction = direction
+        nsView.isEnabled = isEnabled
+        nsView.buildMenu = buildMenu
+    }
+
+    final class MenuHitNSView: NSView {
+        var direction: PopUpMenuDirection = .above
+        var isEnabled: Bool = true
+        var buildMenu: ((AppKitMenuBuilder) -> Void)?
+        private var retainedDispatcher: AppKitMenuActionDispatcher?
+
+        override func mouseDown(with event: NSEvent) {
+            guard isEnabled, let buildMenu else { return }
+            let dispatcher = AppKitMenuActionDispatcher()
+            self.retainedDispatcher = dispatcher
+            let builder = AppKitMenuBuilder(dispatcher: dispatcher)
+            buildMenu(builder)
+            builder.menu.appearance = NSAppearance(named: .darkAqua)
+
+            let anchor: NSPoint = {
+                switch direction {
+                case .above:
+                    return NSPoint(x: 0, y: bounds.height + 8)
+                case .below:
+                    return NSPoint(x: 0, y: -6)
+                }
+            }()
+            builder.menu.popUp(positioning: nil, at: anchor, in: self)
+            self.retainedDispatcher = nil
+        }
+    }
+}
+
+extension View {
+    func appKitPopUpMenu(
+        tooltip: String = "",
+        direction: PopUpMenuDirection = .below,
+        isEnabled: Bool = true,
+        buildMenu: @escaping (AppKitMenuBuilder) -> Void
+    ) -> some View {
+        self.overlay {
+            NativeAppKitMenuHitTarget(
+                tooltip: tooltip,
+                direction: direction,
+                isEnabled: isEnabled,
+                buildMenu: buildMenu
+            )
         }
     }
 }

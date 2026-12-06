@@ -66,123 +66,135 @@ struct LibraryGridView: View {
 
     private let pageSize = 36
 
+    private var headerSubtitleText: String {
+        if let subtitle, !subtitle.isEmpty {
+            if isLoading && items.isEmpty {
+                return "\(subtitle)  ·  正在同步..."
+            }
+            return totalCount > 0 ? "\(subtitle)  ·  共 \(totalCount) 部作品" : subtitle
+        }
+        if isLoading && items.isEmpty {
+            return "正在统计作品..."
+        }
+        return totalCount > 0 ? "共 \(totalCount) 部作品" : "暂无匹配作品"
+    }
+
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 20) {
-                // Header & Infuse-style Filter Toolbar
+            VStack(alignment: .leading, spacing: 24) {
+                // Locked-Geometry Header & Filter Toolbar (0px shift before, during, or after loading!)
                 HStack(alignment: .center, spacing: 14) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(title)
-                            .font(.system(size: 30, weight: .bold))
+                            .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(.white)
-                        if let subtitle, !subtitle.isEmpty {
-                            Text(totalCount > 0 ? "\(subtitle)  ·  共 \(totalCount) 部作品" : subtitle)
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.55))
-                        } else if totalCount > 0 {
-                            Text("共 \(totalCount) 部作品")
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
+                            .lineLimit(1)
+
+                        Text(headerSubtitleText)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.52))
+                            .lineLimit(1)
                     }
+                    .frame(minHeight: 54, alignment: .leading)
 
-                    Spacer()
+                    Spacer(minLength: 16)
 
-                    LiquidGlassCluster(spacing: 10) {
-                        HStack(spacing: 10) {
-                            // Watched Status Filter Pills
-                            HStack(spacing: 4) {
-                                ForEach(WatchedStatusFilter.allCases) { wf in
-                                    let active = (watchedFilter == wf)
-                                    Button {
-                                        watchedFilter = wf
-                                    } label: {
-                                        Text(wf.rawValue)
-                                            .font(.system(size: 12, weight: active ? .bold : .medium))
-                                            .foregroundStyle(active ? .black : .white.opacity(0.84))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6)
-                                            .background(active ? Color.white.opacity(0.95) : Color.clear, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(3.5)
-                            .liquidGlassCapsule()
-
-                            // Genre Dropdown (if available)
-                            if !genres.isEmpty {
-                                Menu {
-                                    Button {
-                                        selectedGenre = ""
-                                    } label: {
-                                        HStack {
-                                            Text("全部类型")
-                                            if selectedGenre.isEmpty { Image(systemName: "checkmark") }
-                                        }
-                                    }
-                                    Divider()
-                                    ForEach(genres, id: \.self) { g in
-                                        Button {
-                                            selectedGenre = g
-                                        } label: {
-                                            HStack {
-                                                Text(g)
-                                                if selectedGenre == g { Image(systemName: "checkmark") }
-                                            }
-                                        }
-                                    }
+                    HStack(spacing: 10) {
+                        // Watched Status Filter Pills
+                        HStack(spacing: 4) {
+                            ForEach(WatchedStatusFilter.allCases) { wf in
+                                let active = (watchedFilter == wf)
+                                Button {
+                                    watchedFilter = wf
                                 } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "tag")
-                                            .font(.system(size: 11))
-                                        Text(selectedGenre.isEmpty ? "全部类型" : selectedGenre)
-                                            .font(.system(size: 12.5, weight: .medium))
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9, weight: .bold))
-                                    }
-                                    .foregroundStyle(.white.opacity(0.92))
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 7.5)
-                                    .liquidGlassCapsule(interactive: true)
+                                    Text(wf.rawValue)
+                                        .font(.system(size: 12, weight: active ? .bold : .medium))
+                                        .foregroundStyle(active ? .black : .white.opacity(0.84))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6.5)
+                                        .background(active ? Color.white.opacity(0.95) : Color.clear, in: Capsule())
                                 }
-                                .menuStyle(.borderlessButton)
-                                .fixedSize()
+                                .buttonStyle(.plain)
                             }
+                        }
+                        .padding(3.5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                        )
 
-                            // Sort Menu
-                            Menu {
-                                ForEach(LibrarySortOption.allCases) { opt in
-                                    Button {
-                                        sortOption = opt
-                                    } label: {
-                                        HStack {
-                                            Text(opt.label)
-                                            if sortOption == opt { Image(systemName: "checkmark") }
+                        // Genre Dropdown (Constant slot when browsing a library so toolbar width never jumps!)
+                        if personId == nil {
+                            HStack(spacing: 5) {
+                                Image(systemName: "tag")
+                                    .font(.system(size: 11))
+                                Text(selectedGenre.isEmpty ? "全部类型" : selectedGenre)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            .foregroundStyle(.white.opacity(genres.isEmpty ? 0.45 : 0.92))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.06))
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                            )
+                            .appKitPopUpMenu(direction: .below, isEnabled: !genres.isEmpty) { builder in
+                                builder.addItem(
+                                    title: "全部类型",
+                                    checked: selectedGenre.isEmpty
+                                ) {
+                                    selectedGenre = ""
+                                }
+                                if !genres.isEmpty {
+                                    builder.addSeparator()
+                                    for g in genres {
+                                        builder.addItem(
+                                            title: g,
+                                            checked: selectedGenre == g
+                                        ) {
+                                            selectedGenre = g
                                         }
                                     }
                                 }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "arrow.up.arrow.down")
-                                        .font(.system(size: 11))
-                                    Text(sortOption.label)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 9, weight: .bold))
-                                }
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 7.5)
-                                .liquidGlassCapsule(interactive: true)
                             }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
+                        }
+
+                        // Sort Menu
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 11))
+                            Text(sortOption.label)
+                                .font(.system(size: 12.5, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                        )
+                        .appKitPopUpMenu(direction: .below) { builder in
+                            for opt in LibrarySortOption.allCases {
+                                builder.addItem(
+                                    title: opt.label,
+                                    checked: sortOption == opt
+                                ) {
+                                    sortOption = opt
+                                }
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity)
                 .padding(.horizontal, 40)
-                .padding(.top, isWindowFullscreen ? 112 : 98)
+                .padding(.top, isWindowFullscreen ? 104 : 90)
 
                 if isLoading && items.isEmpty {
                     VStack(spacing: 14) {
@@ -247,6 +259,7 @@ struct LibraryGridView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 56)
         }
         .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")") {

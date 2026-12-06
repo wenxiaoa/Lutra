@@ -281,10 +281,7 @@ struct RootView: View {
                     }
                 )
             case .favorites:
-                LibraryGridView(
-                    title: "个人收藏",
-                    includeItemTypes: "Movie,Series",
-                    isFavoriteOnly: true,
+                FavoritesView(
                     isWindowFullscreen: isWindowFullscreen,
                     emby: emby,
                     onOpenItem: { item in
