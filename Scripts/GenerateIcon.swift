@@ -1,8 +1,9 @@
 import AppKit
 import CoreGraphics
+import SwiftUI
 
-// Generates Lutra 1.0's native macOS 26 Solarium Liquid Glass Otter .iconset (16x16 up to 1024x1024)
-// with true alpha-transparent outer corners, Dock drop shadow, and 45-degree specular glass rim.
+// Generates Lutra's native macOS 26 continuous-squircle .iconset (16x16 up to 1024x1024)
+// with true alpha-transparent outer corners, native macOS Dock soft shadow, and crisp edge definition.
 let args = CommandLine.arguments
 guard args.count > 1 else {
     fputs("Usage: GenerateIcon <output.iconset> [masterArtworkPath]\n", stderr)
@@ -10,25 +11,13 @@ guard args.count > 1 else {
 }
 
 let iconsetPath = args[1]
-let masterPath = args.count > 2 ? args[2] : "Resources/LutraMasterArtwork.jpg"
+let masterPath = args.count > 2 ? args[2] : "Resources/LutraMasterIcon.png"
 
 guard let masterNSImage = NSImage(contentsOfFile: masterPath),
       let masterCG = masterNSImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
     fputs("Error: Could not load master icon artwork at \(masterPath)\n", stderr)
     exit(1)
 }
-
-let srcW = CGFloat(masterCG.width)
-let srcH = CGFloat(masterCG.height)
-let cropInset: CGFloat = 0.04
-let croppedArtwork = masterCG.cropping(
-    to: CGRect(
-        x: round(srcW * cropInset),
-        y: round(srcH * cropInset),
-        width: round(srcW * (1.0 - cropInset * 2.0)),
-        height: round(srcH * (1.0 - cropInset * 2.0))
-    )
-) ?? masterCG
 
 try FileManager.default.createDirectory(atPath: iconsetPath, withIntermediateDirectories: true)
 
@@ -55,57 +44,29 @@ func renderIcon(pixelSize: Int) -> Data? {
     ctx.setAllowsAntialiasing(true)
     ctx.setShouldAntialias(true)
 
-    // macOS standard squircle inset (81% body, 9.5% transparent padding for shadow)
-    let pad = s * 0.095
+    // macOS standard squircle footprint (~80.5% body, 9.75% transparent padding for Dock shadow)
+    let pad = s * 0.0975
     let dstRect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
-    let radius = dstRect.width * 0.225
-    let squircle = CGPath(roundedRect: dstRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    let radius = dstRect.width * 0.228
+    let squircle = RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: dstRect).cgPath
 
-    // Native macOS Dock drop shadow
+    // Native macOS Dock soft drop shadow with matching cool-alabaster backing (zero dark fringe)
     ctx.saveGState()
     ctx.setShadow(
-        offset: CGSize(width: 0, height: -s * 0.022),
-        blur: s * 0.045,
-        color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.55)
+        offset: CGSize(width: 0, height: -s * 0.018),
+        blur: s * 0.036,
+        color: CGColor(red: 0.06, green: 0.08, blue: 0.14, alpha: 0.26)
     )
-    ctx.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.06, alpha: 1.0))
+    ctx.setFillColor(CGColor(red: 223.0 / 255.0, green: 225.0 / 255.0, blue: 230.0 / 255.0, alpha: 1.0))
     ctx.addPath(squircle)
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Draw Lutra Liquid Glass Otter emblem inside clipped squircle
+    // Draw Lutra master emblem inside continuous squircle clip
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.clip()
-    ctx.draw(croppedArtwork, in: dstRect)
-    ctx.restoreGState()
-
-    // Solarium 45-degree specular glass rim highlight
-    let rimWidth = max(s * 0.0075, 1.0)
-    let rimRect = dstRect.insetBy(dx: rimWidth * 0.5, dy: rimWidth * 0.5)
-    let rimPath = CGPath(roundedRect: rimRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
-    ctx.saveGState()
-    ctx.addPath(rimPath)
-    ctx.setLineWidth(rimWidth)
-    ctx.replacePathWithStrokedPath()
-    ctx.clip()
-    let cs = CGColorSpaceCreateDeviceRGB()
-    if let rimGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [
-            CGColor(red: 1, green: 1, blue: 1, alpha: 0.40),
-            CGColor(red: 1, green: 1, blue: 1, alpha: 0.09),
-            CGColor(red: 1, green: 1, blue: 1, alpha: 0.24)
-        ] as CFArray,
-        locations: [0.0, 0.55, 1.0]
-    ) {
-        ctx.drawLinearGradient(
-            rimGrad,
-            start: CGPoint(x: dstRect.minX, y: dstRect.maxY),
-            end: CGPoint(x: dstRect.maxX, y: dstRect.minY),
-            options: []
-        )
-    }
+    ctx.draw(masterCG, in: dstRect)
     ctx.restoreGState()
 
     NSGraphicsContext.restoreGraphicsState()

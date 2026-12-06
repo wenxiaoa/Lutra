@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="Lutra"
-VERSION="${LUTRA_VERSION:-1.1.3}"
-BUILD_NUM="${LUTRA_BUILD:-5}"
+VERSION="${LUTRA_VERSION:-1.1.4}"
+BUILD_NUM="${LUTRA_BUILD:-6}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -25,9 +25,9 @@ chmod +x "${MACOS_DIR}/${APP_NAME}"
 echo "==> 3/6 Bundling self-contained libmpv Frameworks closure..."
 python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}"
 
-echo "==> 4/6 Generating native Lutra Liquid Glass AppIcon.icns..."
+echo "==> 4/6 Generating native Lutra AppIcon.icns..."
 ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
-swift Scripts/GenerateIcon.swift "${ICONSET_TMP}" "Resources/LutraMasterArtwork.jpg"
+swift Scripts/GenerateIcon.swift "${ICONSET_TMP}" "Resources/LutraMasterIcon.png"
 iconutil -c icns "${ICONSET_TMP}" -o "${RESOURCES_DIR}/AppIcon.icns"
 rm -rf "$(dirname "${ICONSET_TMP}")"
 
