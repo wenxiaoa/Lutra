@@ -1,12 +1,121 @@
 import Foundation
 
-// MARK: - Lightweight Native WebVTT / SRT / ASS / SSA Subtitle Parser (For AVPlayer Fallback Overlay)
+// MARK: - AST-Grade ASS / SSA / SRT / WebVTT Semantic Sanitizer & Parser
 
 struct SubtitleCue: Identifiable {
     let id = UUID()
     let startTime: Double
     let endTime: Double
     let text: String
+    var isTopAnnotation: Bool = false
+}
+
+enum SubtitleSemanticSanitizer {
+    /// Processes live `libmpv` `sub-text-ass` (raw ASS events with tags intact) and/or `sub-text`
+    /// for `极简重排` mode and `.srt / .vtt` tracks:
+    /// 1. Eliminates 100% of `\p1...\p0` vector drawing blocks and raw vector coordinate paths (`m 195 227 l 228...`).
+    /// 2. Separates `\an7 / \an8 / \an9` (top-positioned notes/lyrics) from bottom dialogue.
+    /// 3. Strips malformed unclosed half-tags (e.g. `shad1}台词`) often found in hybrid crowd `.srt` files.
+    static func sanitizeLivePayload(rawAss: String, rawPlain: String) -> (bottomLines: [String], topLines: [String]) {
+        let source = !rawAss.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? rawAss : rawPlain
+        guard !source.isEmpty else { return ([], []) }
+
+        let normalized = source
+            .replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        var bottom: [String] = []
+        var top: [String] = []
+
+        for eventLine in normalized.components(separatedBy: "\n") {
+            let trimmedEvent = eventLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedEvent.isEmpty else { continue }
+
+            // Drop entire event if it turns on ASS vector drawing mode (\p1 .. \p9) without text after \p0
+            let withoutDrawingBlocks = stripVectorDrawingSegments(from: trimmedEvent)
+            guard !withoutDrawingBlocks.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+
+            let isTop = isTopPositionedTag(in: withoutDrawingBlocks)
+
+            // Expand explicit ASS line breaks (\N, \n) into individual visual lines
+            let expanded = withoutDrawingBlocks
+                .replacingOccurrences(of: "\\N", with: "\n")
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\h", with: " ")
+
+            for subLine in expanded.components(separatedBy: "\n") {
+                let cleaned = cleanInlineTags(subLine)
+                guard !cleaned.isEmpty, !looksLikeRawVectorCoordinates(cleaned) else { continue }
+
+                if isTop {
+                    if !top.contains(cleaned) {
+                        top.append(cleaned)
+                    }
+                } else {
+                    if !bottom.contains(cleaned) {
+                        bottom.append(cleaned)
+                    }
+                }
+            }
+        }
+
+        return (Array(bottom.prefix(3)), Array(top.prefix(2)))
+    }
+
+    /// Removes `{\p1}...{\p0}` (or `{\p1}...` to end of line) ASS vector drawing path commands
+    static func stripVectorDrawingSegments(from line: String) -> String {
+        // Match any override block containing \p1..\p9 up to {\p0} or end of string
+        var working = line.replacingOccurrences(
+            of: "\\{[^}]*\\\\p[1-9][^}]*\\}[\\s\\S]*?(\\{[^}]*\\\\p0[^}]*\\}|$)",
+            with: "",
+            options: .regularExpression
+        )
+        // Also strip full-alpha invisible background mask boxes (e.g. \alpha&H9F& or \1a&HFF& with spaces/blocks)
+        if working.contains("\\p1") || working.contains("\\p2") || working.contains("\\p4") {
+            return ""
+        }
+        working = working.trimmingCharacters(in: .whitespacesAndNewlines)
+        return working
+    }
+
+    static func isTopPositionedTag(in line: String) -> Bool {
+        // ASS numpad top alignments: \an7 (top-left), \an8 (top-center), \an9 (top-right)
+        // Legacy SSA top alignments: \a5, \a6, \a7
+        return line.range(of: "\\\\an[789](?![0-9])|\\\\a[567](?![0-9])", options: .regularExpression) != nil
+    }
+
+    static func cleanInlineTags(_ line: String) -> String {
+        var s = line
+            // Standard complete `{...}` ASS override blocks
+            .replacingOccurrences(of: "\\{[^{}]*\\}", with: "", options: .regularExpression)
+            // Nested `{...}` fallback pass
+            .replacingOccurrences(of: "\\{[^}]*\\}", with: "", options: .regularExpression)
+            // Malformed unclosed leading half-tag from truncated crowd SRTs (e.g. `shad1}你打不倒我的`)
+            .replacingOccurrences(of: "^[A-Za-z0-9\\\\&,\\.\\(\\)\\-_!]+\\}", with: "", options: .regularExpression)
+            // Unclosed trailing `{...` at end of truncated line
+            .replacingOccurrences(of: "\\{[A-Za-z0-9\\\\&,\\.\\(\\)\\-_!]+$", with: "", options: .regularExpression)
+            // HTML / WebVTT tags (`<i>`, `<b>`, `<font color=...>`)
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Ignore pure full-block mask glyphs sometimes used as ASS backing bars (`█`, `■`)
+        if !s.isEmpty && s.allSatisfy({ $0 == "█" || $0 == "■" || $0 == "▀" || $0 == "▄" || $0.isWhitespace }) {
+            s = ""
+        }
+        return s
+    }
+
+    /// Guards against raw ASS vector paths (`m 195 227 l 228 227 b 316 121...`) when `sub-text` already stripped `{\p1}`
+    static func looksLikeRawVectorCoordinates(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 10 else { return false }
+        guard trimmed.hasPrefix("m ") || trimmed.hasPrefix("m-") else { return false }
+        let allowed = CharacterSet(charactersIn: "mlbsnpcMLBSNPC0123456789.- ")
+        guard trimmed.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        let tokens = trimmed.split(separator: " ")
+        return tokens.count >= 5
+    }
 }
 
 enum SubtitleParser {
@@ -39,13 +148,26 @@ enum SubtitleParser {
                   let start = parseTimestamp(parts[0]),
                   let end = parseTimestamp(parts[1]) else { continue }
 
-            let textLines = lines.suffix(from: arrowIdx + 1)
-            let cleanedText = cleanMarkup(textLines.joined(separator: "\n"))
-            if !cleanedText.isEmpty {
-                cues.append(SubtitleCue(startTime: start, endTime: end, text: cleanedText))
+            let rawPayload = lines.suffix(from: arrowIdx + 1).joined(separator: "\n")
+            let sanitized = SubtitleSemanticSanitizer.sanitizeLivePayload(rawAss: rawPayload, rawPlain: rawPayload)
+            let bottomJoined = sanitized.bottomLines.joined(separator: "\n")
+            if !bottomJoined.isEmpty {
+                cues.append(SubtitleCue(startTime: start, endTime: end, text: bottomJoined, isTopAnnotation: false))
+            } else if !sanitized.topLines.isEmpty {
+                cues.append(SubtitleCue(startTime: start, endTime: end, text: sanitized.topLines.joined(separator: "\n"), isTopAnnotation: true))
             }
         }
         return cues
+    }
+
+    /// Lightweight coverage check to detect incomplete/fragmented crowd subtitles (e.g. starting at 50:56 of a 58m episode)
+    static func inspectTimelineCoverage(_ content: String) -> (cueCount: Int, firstStartSeconds: Double?, lastEndSeconds: Double?) {
+        let cues = parse(content)
+        guard !cues.isEmpty else { return (0, nil, nil) }
+        let sorted = cues.sorted { $0.startTime < $1.startTime }
+        let minStart = sorted.first?.startTime
+        let maxEnd = sorted.map(\.endTime).max()
+        return (cues.count, minStart, maxEnd)
     }
 
     private static func parseASS(_ content: String) -> [SubtitleCue] {
@@ -82,22 +204,24 @@ enum SubtitleParser {
                   let end = parseTimestamp(parts[endIdx]) else { continue }
 
             let rawText = parts[textIdx]
-                .replacingOccurrences(of: "\\N", with: "\n")
-                .replacingOccurrences(of: "\\n", with: "\n")
-                .replacingOccurrences(of: "\\h", with: " ")
-            let cleaned = cleanMarkup(rawText)
-            if !cleaned.isEmpty {
-                cues.append(SubtitleCue(startTime: start, endTime: end, text: cleaned))
+            let sanitized = SubtitleSemanticSanitizer.sanitizeLivePayload(rawAss: rawText, rawPlain: rawText)
+            if !sanitized.bottomLines.isEmpty {
+                cues.append(SubtitleCue(
+                    startTime: start,
+                    endTime: end,
+                    text: sanitized.bottomLines.joined(separator: "\n"),
+                    isTopAnnotation: false
+                ))
+            } else if !sanitized.topLines.isEmpty {
+                cues.append(SubtitleCue(
+                    startTime: start,
+                    endTime: end,
+                    text: sanitized.topLines.joined(separator: "\n"),
+                    isTopAnnotation: true
+                ))
             }
         }
         return cues.sorted { $0.startTime < $1.startTime }
-    }
-
-    private static func cleanMarkup(_ text: String) -> String {
-        text
-            .replacingOccurrences(of: "\\{[^}]*\\}", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func parseTimestamp(_ raw: String) -> Double? {

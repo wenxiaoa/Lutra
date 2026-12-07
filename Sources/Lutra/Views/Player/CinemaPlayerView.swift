@@ -548,9 +548,18 @@ struct CinemaPlayerView: View {
                     .frame(width: vw, height: vh)
                 }
 
-                // 6B. Native SwiftUI Subtitle Layer (Synchronously Lifted by Control Pod on the Exact Same Curve!)
+                // 6B. Native SwiftUI Dual-Slot Subtitle Layer (Top Annotations + Synchronously Lifted Bottom Dialogue)
                 if streamError == nil && mpvController.playerError == nil {
                     VStack(spacing: 0) {
+                        AppleTVTopAnnotationSubtitleOverlay(
+                            subtitleState: mpvController.subtitleState,
+                            scale: mpvController.subtitleScale,
+                            viewportHeight: vh
+                        )
+                        .padding(.horizontal, max(round(vw * 0.12), 64))
+                        .padding(.top, isCompactMini ? 16 : (showHUD ? (isWindowFullscreen ? 104 : 92) : (isWindowFullscreen ? 42 : 32)))
+                        .animation(.easeOut(duration: 0.28), value: showHUD)
+
                         Spacer(minLength: 0)
 
                         AppleTVSubtitleOverlay(
@@ -577,8 +586,9 @@ struct CinemaPlayerView: View {
                             rawSourceFileName: activeSourceFileName,
                             targetDurationSeconds: mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds,
                             emby: emby,
-                            panelWidth: min(max(vw * 0.34, 360), 420),
-                            maxPanelHeight: max(min(vh - measuredPodTotalHeight - 140, 520), 280),
+                            mpvController: useAVPlayerMode ? nil : mpvController,
+                            panelWidth: min(max(vw * 0.34, 368), 424),
+                            maxPanelHeight: max(min(vh - measuredPodTotalHeight - 132, 540), 300),
                             onSubtitleDownloaded: { saved, localURL, utf8Content in
                                 applyDownloadedSubtitle(saved: saved, localURL: localURL, utf8Content: utf8Content)
                             },
@@ -1476,13 +1486,8 @@ struct CinemaPlayerView: View {
                 lang: saved.langCode
             )
         }
+        NSApplication.shared.keyWindow?.makeFirstResponder(nil)
         triggerSubtitleLoadedToast("已加载：\(saved.displayTitle)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            NSApplication.shared.keyWindow?.makeFirstResponder(nil)
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
-                showSubtitleSearchDrawer = false
-            }
-        }
     }
 
     private func triggerSubtitleLoadedToast(_ message: String) {
@@ -1734,6 +1739,26 @@ struct CinemaPlayerView: View {
                     } else {
                         openOnlineSubtitleDrawer()
                     }
+                    return nil
+                }
+                return event
+
+            case 6: // Z (Subtitle Sync Earlier: -0.1s, or Shift+Z = -0.5s)
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if !useAVPlayerMode && mods.subtracting(.shift).isEmpty {
+                    let step = mods.contains(.shift) ? -0.5 : -0.1
+                    mpvController.adjustSubtitleDelay(by: step)
+                    triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpvController.subtitleDelay))
+                    return nil
+                }
+                return event
+
+            case 7: // X (Subtitle Sync Later: +0.1s, or Shift+X = +0.5s)
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if !useAVPlayerMode && mods.subtracting(.shift).isEmpty {
+                    let step = mods.contains(.shift) ? 0.5 : 0.1
+                    mpvController.adjustSubtitleDelay(by: step)
+                    triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpvController.subtitleDelay))
                     return nil
                 }
                 return event
@@ -2173,6 +2198,18 @@ private struct AppleTVFloatingControlPod: View {
                                             onOpenOnlineSubtitleSearch()
                                         }
                                         sub.addSeparator()
+                                        sub.addHeader("ASS 样式")
+                                        for mode in ASSRenderMode.allCases {
+                                            sub.addItem(
+                                                title: mode.menuTitle,
+                                                checked: controller.assRenderMode == mode
+                                            ) {
+                                                onUserInteract()
+                                                controller.setASSRenderMode(mode)
+                                            }
+                                        }
+
+                                        sub.addSeparator()
                                         sub.addHeader("字幕字号")
                                         for (label, scale) in [("紧凑", 0.82), ("标准", 1.0), ("大号", 1.22), ("特大", 1.45)] {
                                             sub.addItem(
@@ -2186,7 +2223,7 @@ private struct AppleTVFloatingControlPod: View {
 
                                         sub.addSeparator()
                                         sub.addHeader("平时贴底高度")
-                                        for (label, liftPt) in [("贴底默认（推荐）", 0.0), ("微距抬升", 16.0), ("适中偏上", 34.0)] {
+                                        for (label, liftPt) in [("贴底默认", 0.0), ("微距抬升", 16.0), ("适中偏上", 34.0)] {
                                             sub.addItem(
                                                 title: label,
                                                 checked: abs(controller.subtitleExtraLiftPt - liftPt) < 1.5
@@ -2351,7 +2388,36 @@ private struct PodTimelineScrubberRow: View {
     }
 }
 
-// MARK: - Native SwiftUI Cinema Subtitle Renderer (Bilingual Hierarchy + Synchronized Control-Pod Lift)
+// MARK: - Native SwiftUI Cinema Subtitle Renderers (Top Annotation Slot + Bilingual Bottom Dialogue)
+
+private struct AppleTVTopAnnotationSubtitleOverlay: View {
+    @ObservedObject var subtitleState: MPVSubtitleState
+    let scale: Double
+    let viewportHeight: CGFloat
+
+    private var fontSize: CGFloat {
+        let minSize: CGFloat = viewportHeight < 420 ? 12.5 : 16.0
+        let base = min(max(viewportHeight * 0.023, minSize), 25.0)
+        return round(base * CGFloat(scale) * 2.0) / 2.0
+    }
+
+    var body: some View {
+        if !subtitleState.usesNativeRenderer && !subtitleState.topLines.isEmpty {
+            VStack(spacing: 3) {
+                ForEach(Array(subtitleState.topLines.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.system(size: fontSize, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .multilineTextAlignment(.center)
+                        .shadow(color: .black.opacity(0.95), radius: 1.1, x: 0, y: 0.7)
+                        .shadow(color: .black.opacity(0.85), radius: 2.5, x: 0, y: 1.2)
+                        .shadow(color: .black.opacity(0.55), radius: 6.0, x: 0, y: 2.0)
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+}
 
 private struct AppleTVSubtitleOverlay: View {
     @ObservedObject var subtitleState: MPVSubtitleState
@@ -2359,30 +2425,14 @@ private struct AppleTVSubtitleOverlay: View {
     let scale: Double
     let viewportHeight: CGFloat
 
-    private var rawSubtitle: String {
-        if let av = avFallbackText, !av.isEmpty {
-            return av
-        }
-        return subtitleState.activeText
-    }
-
     private var parsedLines: [String] {
-        guard !rawSubtitle.isEmpty else { return [] }
-        // Strip any residual ASS override tags `{...}` and normalize line breaks
-        let stripped = rawSubtitle
-            .replacingOccurrences(of: "\\{[^{}]*\\}", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\\N", with: "\n")
-            .replacingOccurrences(of: "\\n", with: "\n")
-
-        var result: [String] = []
-        for rawLine in stripped.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if result.last != trimmed {
-                result.append(trimmed)
-            }
+        if let av = avFallbackText, !av.isEmpty {
+            return SubtitleSemanticSanitizer.sanitizeLivePayload(rawAss: av, rawPlain: av).bottomLines
         }
-        return Array(result.prefix(4))
+        if subtitleState.usesNativeRenderer {
+            return []
+        }
+        return subtitleState.bottomLines
     }
 
     private var primaryFontSize: CGFloat {
@@ -2429,7 +2479,7 @@ private struct AppleTVSubtitleOverlay: View {
                     }
                 }
                 .padding(.vertical, 2)
-                .animation(nil, value: rawSubtitle)
+                .animation(nil, value: lines)
             }
         }
         .frame(maxWidth: .infinity)

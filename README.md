@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.5-white?style=flat-square" alt="v1.1.5" />
+    <img src="https://img.shields.io/badge/Version-v1.1.6-white?style=flat-square" alt="v1.1.6" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
@@ -34,7 +34,7 @@
 - **可选 Apple 原生 `AVPlayer` 内核**：一键切换系统原生播放管线，支持隔空播放（AirPlay）。
 
 ### 3. 影院级播放交互、置顶小窗（PiP）与系统生态深度联动
-- **同源动画字幕平滑托举**：文本字幕（`.srt / .ass / .ssa / .vtt`）由独立隔离的原生 SwiftUI 组件接管渲染，自动识别**中英双语主次字号层级**并叠加多层光学描边柔光阴影；平时稳贴最底部，唤起控件时随底部悬浮控制舱沿同一条弹簧曲线 **0ms 误差同步平滑托举**，蓝光原盘 `PGS` 图形字幕自动无缝回退底层渲染。
+- **双擎智能字幕渲染（ASS 原版特效 + 极简重排自动记忆）**：`.ass / .ssa` 特效字幕默认启用 `libmpv (libass)` 原版矢量特效直出（完美呈现字幕组台标、贴字定位与双语排版，内置 macOS 苹方字体保底），并支持一键切换为 **`极简重排`**（AST 级剥离 `\p1` 矢量绘图代码与残损标签、分离 `\an8` 顶部注释并联动底部控制舱弹簧平滑托举），自动全局记忆上一次选择的模式。
 - **内置多源免配置在线搜字幕（Online Subtitle Search）**：支持在播放页（快捷键 `S` 或字幕菜单）与影片详情页一键并发检索**云端智能片源库、OpenSubtitles 全球库、Emby 服务端远程插件及可选伪射手网（Assrt）源**；自动完成片长吻合度排序、ZIP 解包及 `GB18030 / Big5 / UTF-16 -> UTF-8` 零乱码转码，并按影片自动持久化记忆已挂载字幕。
 - **全桌面置顶悬浮小窗（Always-on-Top Mini Player）**：播放页支持一键（或按 `P` 键）缩入右下角 `16:9` 无边框全桌面置顶小窗，支持跨桌面空间一边追剧一边写代码或回消息。
 - **macOS 原生媒体中心联动**：完整接入 `MPNowPlayingInfoCenter` 与 `MPRemoteCommandCenter`——原生支持 **AirPods 捏合/摘下耳机控制**、Mac 键盘顶排物理媒体键（`F7 / F8 / F9` 切集）以及系统控制中心封面与进度条拖拽。
@@ -59,6 +59,7 @@
 | 触控板双指上下滑动 / `↑` `↓` | 平滑无级调节播放器音量（最高 `130%` 增益，附悬浮音量胶囊提示） |
 | `P` | 进入 / 退出全桌面置顶悬浮小窗（Mini Player PiP） |
 | `S` | 播放页打开 / 关闭「在线搜索字幕」悬浮面板 |
+| `Z` / `X`（加 `Shift` 步进 `0.5s`） | 实时微调字幕时间轴同步（`-0.1s` / `+0.1s`） |
 | `F` / 双击画面 | 进入 / 退出 macOS 原生全屏 |
 | `Esc` | 退出小窗 / 退出全屏 / 保存进度并返回详情页 |
 | `F7` / `F8` / `F9` / AirPods | 快退 / 播放暂停 / 直接跳至下一集 |
@@ -70,7 +71,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.5-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.6-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -89,7 +90,7 @@ git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.1.5-arm64.dmg`。
+编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.1.6-arm64.dmg`。
 
 ---
 
@@ -118,6 +119,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
+- **[v1.1.6](../../releases/tag/v1.1.6)**：双擎字幕兼容性全面升级——`.ass / .ssa` 默认启用 `原版特效`（`libass` 原生渲染 + 苹方字体映射），支持一键切换 `极简重排`（AST 级剥离 `\p1` 矢量绘图坐标与残损半截标签、分离 `\an8` 顶部注释）并全局自动记忆上次使用的模式；新增暂停态 0ms 刷新、残缺分段字幕智能降权提示及面板内免关菜单时间轴微调（快捷键 `Z / X`）。
 - **[v1.1.5](../../releases/tag/v1.1.5)**：新增多源免配置「在线搜索字幕」能力——支持播放页（快捷键 `S` / 字幕菜单）与详情页并发检索云端智能字幕库、OpenSubtitles、Emby 远程字幕及可选伪射手网（Assrt）源，支持时长吻合标记、ZIP 自动解包、`GB18030/Big5/UTF-16` 自动转码 UTF-8 与按影片持久化记忆。
 - **[v1.1.4](../../releases/tag/v1.1.4)**：焕新极简亮色播放标识图标（Minimalist Alabaster Play Icon），适配全分辨率 Retina `.icns` 与连续曲率圆角（Continuous Squircle）。
 - **[v1.1.3](../../releases/tag/v1.1.3)**：Apple TV 原生「未看圆点」减法美学定稿版——已看完分集与海报彻底留白零打勾干扰，仅在未看分集集号前点缀精致亮白圆点（`● 第 X 集`），同时解耦单集详情顶部剧集跳转与集号标签并实现智能防套娃回退。

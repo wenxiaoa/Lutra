@@ -9,8 +9,9 @@ struct OnlineSubtitleSearchPanel: View {
     let rawSourceFileName: String?
     let targetDurationSeconds: Double
     @ObservedObject var emby: EmbyService
+    var mpvController: MPVPlayerController? = nil
     var panelWidth: CGFloat = 396
-    var maxPanelHeight: CGFloat = 500
+    var maxPanelHeight: CGFloat = 520
     let onSubtitleDownloaded: (_ saved: SavedLocalSubtitle, _ localURL: URL, _ utf8Content: String) -> Void
     let onClose: () -> Void
 
@@ -23,6 +24,7 @@ struct OnlineSubtitleSearchPanel: View {
     @ViewState private var downloadingId: String? = nil
     @ViewState private var activeDownloadedId: String? = nil
     @ViewState private var errorBanner: String? = nil
+    @ViewState private var warningBanner: String? = nil
     @ViewState private var showAssrtTokenBar: Bool = false
     @ViewState private var assrtTokenDraft: String = ""
 
@@ -31,7 +33,7 @@ struct OnlineSubtitleSearchPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 10) {
             // 1. Header Row
             HStack(spacing: 8) {
                 Image(systemName: "captions.bubble.fill")
@@ -205,10 +207,21 @@ struct OnlineSubtitleSearchPanel: View {
                         .font(.system(size: 11.5))
                     Text(err)
                         .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(Color(red: 1.0, green: 0.65, blue: 0.62))
+                .padding(.horizontal, 16)
+            } else if let warn = warningBanner {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 11.5))
+                    Text(warn)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(Color(red: 0.98, green: 0.84, blue: 0.48))
                 .padding(.horizontal, 16)
             }
 
@@ -228,7 +241,7 @@ struct OnlineSubtitleSearchPanel: View {
                         .foregroundStyle(.white.opacity(0.65))
                     Spacer(minLength: 24)
                 }
-                .frame(maxWidth: .infinity, minHeight: 190)
+                .frame(maxWidth: .infinity, minHeight: 180)
             } else if filteredResults.isEmpty {
                 VStack(spacing: 8) {
                     Spacer(minLength: 24)
@@ -243,7 +256,7 @@ struct OnlineSubtitleSearchPanel: View {
                         .foregroundStyle(.white.opacity(0.48))
                     Spacer(minLength: 24)
                 }
-                .frame(maxWidth: .infinity, minHeight: 190)
+                .frame(maxWidth: .infinity, minHeight: 180)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 6) {
@@ -259,8 +272,15 @@ struct OnlineSubtitleSearchPanel: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, mpvController == nil ? 14 : 4)
                 }
+            }
+
+            // 5. In-Player Live ASS Style & Timeline Sync Calibration Bar
+            if let controller = mpvController {
+                InPlayerSubtitleQuickControlsFooter(controller: controller)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
             }
         }
         .frame(width: panelWidth)
@@ -276,6 +296,7 @@ struct OnlineSubtitleSearchPanel: View {
 
     private func performSearch(useCustomText: Bool) async {
         errorBanner = nil
+        warningBanner = nil
         isSearching = true
         let fetched = await subtitleService.searchSubtitles(
             for: item,
@@ -290,6 +311,7 @@ struct OnlineSubtitleSearchPanel: View {
 
     private func selectAndDownload(_ candidate: OnlineSubtitleCandidate) async {
         errorBanner = nil
+        warningBanner = nil
         downloadingId = candidate.id
         defer { downloadingId = nil }
 
@@ -297,13 +319,101 @@ struct OnlineSubtitleSearchPanel: View {
             let result = try await subtitleService.downloadAndSaveSubtitle(
                 candidate: candidate,
                 for: item,
+                targetDurationSeconds: targetDurationSeconds,
                 emby: emby
             )
             activeDownloadedId = candidate.id
+            warningBanner = result.qualityWarning
             onSubtitleDownloaded(result.saved, result.localURL, result.utf8Content)
         } catch {
             errorBanner = error.localizedDescription
         }
+    }
+}
+
+private struct InPlayerSubtitleQuickControlsFooter: View {
+    @ObservedObject var controller: MPVPlayerController
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Divider().opacity(0.16)
+
+            // Row A: ASS Render Mode (Persisted Globally)
+            HStack(spacing: 8) {
+                Text("ASS 样式")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.58))
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 3) {
+                    ForEach(ASSRenderMode.allCases) { mode in
+                        let active = (controller.assRenderMode == mode)
+                        Button {
+                            controller.setASSRenderMode(mode)
+                        } label: {
+                            Text(mode.menuTitle)
+                                .font(.system(size: 11, weight: active ? .bold : .medium))
+                                .foregroundStyle(active ? .black : .white.opacity(0.80))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule().fill(active ? Color.white.opacity(0.95) : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Capsule().fill(Color.white.opacity(0.09)))
+            }
+
+            // Row B: Non-Closing Timeline Sync Stepper
+            HStack(spacing: 6) {
+                Text("时间同步")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.58))
+
+                Spacer(minLength: 4)
+
+                syncStepButton("-0.5s") { controller.adjustSubtitleDelay(by: -0.5) }
+                syncStepButton("-0.1s") { controller.adjustSubtitleDelay(by: -0.1) }
+
+                Button {
+                    controller.adjustSubtitleDelay(by: 0)
+                } label: {
+                    let hasOffset = abs(controller.subtitleDelay) >= 0.05
+                    Text(String(format: "%+.1fs", controller.subtitleDelay))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(hasOffset ? .black : .white.opacity(0.75))
+                        .frame(minWidth: 46)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule().fill(hasOffset ? Color.white.opacity(0.94) : Color.white.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("点击重置同步为 0.0s（快捷键 Z / X）")
+
+                syncStepButton("+0.1s") { controller.adjustSubtitleDelay(by: 0.1) }
+                syncStepButton("+0.5s") { controller.adjustSubtitleDelay(by: 0.5) }
+            }
+        }
+    }
+
+    private func syncStepButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.86))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.09))
+                )
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -349,8 +459,18 @@ private struct OnlineSubtitleCandidateRow: View {
                                     .fill(Color.white.opacity(0.11))
                             )
 
-                        // Runtime Match Pill
-                        if candidate.isDurationMatch {
+                        // Runtime Match OR Suspected Fragment Pill
+                        if candidate.isSuspectedFragment {
+                            Text("疑似片段")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.98, green: 0.82, blue: 0.46))
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Color(red: 0.85, green: 0.62, blue: 0.16).opacity(0.22))
+                                )
+                        } else if candidate.isDurationMatch {
                             Text("时长吻合")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(Color(red: 0.65, green: 0.96, blue: 0.78))

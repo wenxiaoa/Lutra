@@ -28,6 +28,7 @@ struct OnlineSubtitleCandidate: Identifiable, Hashable {
     let formatExt: String          // "ass", "srt", "ssa", "vtt"
     let durationSeconds: Double?   // Optional runtime from provider
     let isDurationMatch: Bool      // Within ±28s of target media runtime
+    let isSuspectedFragment: Bool  // Filename suggests a split translation part (e.g. -AVS9 / part2 / 分段)
     let relevanceScore: Int
     let delivery: DeliveryKind
 
@@ -294,6 +295,10 @@ final class OnlineSubtitleService: ObservableObject {
                            cleanTitle.localizedCaseInsensitiveContains(expectedSE) {
                             score += 18
                         }
+                        let suspectedFrag = Self.looksLikeSplitFragmentFilename(cleanTitle)
+                        if suspectedFrag {
+                            score -= 40
+                        }
 
                         let uniqueKey = "xl-\(entry.cid ?? dlURL)"
                         out.append(OnlineSubtitleCandidate(
@@ -304,7 +309,8 @@ final class OnlineSubtitleService: ObservableObject {
                             langCode: langCode,
                             formatExt: ext,
                             durationSeconds: durSec,
-                            isDurationMatch: isDurMatch,
+                            isDurationMatch: isDurMatch && !suspectedFrag,
+                            isSuspectedFragment: suspectedFrag,
                             relevanceScore: score,
                             delivery: .directURL(dlURL)
                         ))
@@ -424,6 +430,7 @@ final class OnlineSubtitleService: ObservableObject {
                 formatExt: ext,
                 durationSeconds: nil,
                 isDurationMatch: false,
+                isSuspectedFragment: false,
                 relevanceScore: score,
                 delivery: .directURL(dlURL)
             ))
@@ -538,6 +545,7 @@ final class OnlineSubtitleService: ObservableObject {
                 formatExt: ext,
                 durationSeconds: nil,
                 isDurationMatch: false,
+                isSuspectedFragment: false,
                 relevanceScore: score,
                 delivery: .assrtSubId(subId)
             ))
@@ -573,6 +581,7 @@ final class OnlineSubtitleService: ObservableObject {
                 formatExt: ext,
                 durationSeconds: nil,
                 isDurationMatch: r.IsHashMatch == true,
+                isSuspectedFragment: false,
                 relevanceScore: score,
                 delivery: .embyServerRemote(subtitleId: r.Id)
             ))
@@ -585,8 +594,9 @@ final class OnlineSubtitleService: ObservableObject {
     func downloadAndSaveSubtitle(
         candidate: OnlineSubtitleCandidate,
         for item: EmbyItem,
+        targetDurationSeconds: Double = 0,
         emby: EmbyService
-    ) async throws -> (saved: SavedLocalSubtitle, localURL: URL, utf8Content: String) {
+    ) async throws -> (saved: SavedLocalSubtitle, localURL: URL, utf8Content: String, qualityWarning: String?) {
         switch candidate.delivery {
         case .directURL(let urlString):
             guard let url = URL(string: urlString) else {
@@ -597,7 +607,8 @@ final class OnlineSubtitleService: ObservableObject {
                 rawBytes,
                 ext: suggestedExt,
                 candidate: candidate,
-                itemId: item.Id
+                itemId: item.Id,
+                targetDurationSeconds: targetDurationSeconds
             )
 
         case .assrtSubId(let subId):
@@ -629,12 +640,12 @@ final class OnlineSubtitleService: ObservableObject {
                let directURL = URL(string: directStr) {
                 let ext = Self.normalizedFormat(URL(fileURLWithPath: bestEntry.f ?? "").pathExtension)
                 let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: directURL, fallbackExt: ext)
-                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id)
+                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, targetDurationSeconds: targetDurationSeconds)
             }
 
             if let archiveStr = subDetail?.url, let archiveURL = URL(string: archiveStr) {
                 let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: archiveURL, fallbackExt: candidate.formatExt)
-                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id)
+                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, targetDurationSeconds: targetDurationSeconds)
             }
             throw NSError(domain: "LutraSubtitle", code: -4, userInfo: [NSLocalizedDescriptionKey: "未找到可下载的字幕文件链接"])
 
@@ -654,7 +665,7 @@ final class OnlineSubtitleService: ObservableObject {
                 if let sub = targetSub,
                    let streamURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
                     let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: streamURL, fallbackExt: candidate.formatExt)
-                    return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id)
+                    return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, targetDurationSeconds: targetDurationSeconds)
                 }
             }
             throw NSError(domain: "LutraSubtitle", code: -6, userInfo: [NSLocalizedDescriptionKey: "服务端已保存字幕，但未能读取字幕流"])
@@ -687,12 +698,30 @@ final class OnlineSubtitleService: ObservableObject {
         _ rawData: Data,
         ext: String,
         candidate: OnlineSubtitleCandidate,
-        itemId: String
-    ) throws -> (saved: SavedLocalSubtitle, localURL: URL, utf8Content: String) {
+        itemId: String,
+        targetDurationSeconds: Double
+    ) throws -> (saved: SavedLocalSubtitle, localURL: URL, utf8Content: String, qualityWarning: String?) {
         guard let utf8String = Self.decodeSubtitleBytesToUTF8(rawData),
               !utf8String.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw NSError(domain: "LutraSubtitle", code: -8, userInfo: [NSLocalizedDescriptionKey: "无法解析字幕文本编码"])
         }
+
+        // Non-blocking quality inspection to flag incomplete crowd fragments (e.g. starting at 50:56)
+        let coverage = SubtitleParser.inspectTimelineCoverage(utf8String)
+        let warning: String? = {
+            if coverage.cueCount == 0 {
+                return "该字幕未检出有效时间轴对白，建议换选其他条目"
+            }
+            if targetDurationSeconds > 300,
+               let firstSec = coverage.firstStartSeconds,
+               firstSec > targetDurationSeconds * 0.35,
+               coverage.cueCount < 160 {
+                let m = Int(firstSec) / 60
+                let s = Int(firstSec) % 60
+                return String(format: "提示：该字幕首句始于 %02d:%02d（共 %d 句），疑似残缺分段稿", m, s, coverage.cueCount)
+            }
+            return nil
+        }()
 
         // Detect actual format from content so .ass disguised as .srt gets proper ASS handling in libmpv!
         let actualExt: String = {
@@ -735,7 +764,7 @@ final class OnlineSubtitleService: ObservableObject {
         saveManifest(list, for: itemId)
         revision &+= 1
 
-        return (entry, fileURL, utf8String)
+        return (entry, fileURL, utf8String, warning)
     }
 
     // MARK: - Saved Subtitles Lookup & Selection Persistence
@@ -926,22 +955,38 @@ final class OnlineSubtitleService: ObservableObject {
     }
 
     private nonisolated static func classifyThunderLanguage(languages: [String], title: String) -> (String, String) {
-        let joined = (languages.joined(separator: " ") + " " + title).lowercased()
+        let langPart = languages.joined(separator: " ").lowercased()
+        let joined = (langPart + " " + title).lowercased()
         if joined.contains("双语") || joined.contains("中英") || joined.contains("chs&eng") || joined.contains("cht&eng") ||
+            joined.contains("yyets") || joined.contains("人人") ||
             (joined.contains("简") && joined.contains("英")) || (joined.contains("繁") && joined.contains("英")) {
             return ("双语", "chi")
         }
         if joined.contains("繁") || joined.contains("cht") || joined.contains("big5") || joined.contains("正體") {
             return ("繁体", "zht")
         }
-        if joined.contains("简") || joined.contains("chs") || joined.contains("gb") || joined.contains("中文") || joined.contains("中字") {
+        if joined.contains("简") || joined.contains("chs") || joined.contains("chinese") || joined.contains("chi") ||
+            joined.contains("中文") || joined.contains("中字") {
             return ("简体", "chi")
         }
         if joined.contains("英") || joined.contains("eng") {
             return ("英文", "eng")
         }
-        // Thunder's subtitle database is overwhelmingly Chinese when untagged
+        // If provider language tags are empty and filename is purely ASCII release tags without CJK characters, avoid false "中文" label
+        let hasCJK = title.unicodeScalars.contains { ($0.value >= 0x4E00 && $0.value <= 0x9FFF) }
+        if langPart.isEmpty && !hasCJK {
+            return ("英文", "eng")
+        }
         return ("中文", "chi")
+    }
+
+    private nonisolated static func looksLikeSplitFragmentFilename(_ title: String) -> Bool {
+        // Crowd split tasks often end with group+segment digit like `-AVS9`, `-LOL3`, `part2`, `分段`
+        if title.contains("分段") { return true }
+        return title.range(
+            of: "(?i)(?:-(?:AVS|SVA|DIMENSION|LOL|KILLERS|FLEET)\\d{1,2}|[._\\- ]part\\s*\\d{1,2})$",
+            options: .regularExpression
+        ) != nil
     }
 
     private nonisolated static func classifyISOLanguage(_ iso: String, title: String) -> (String, String) {

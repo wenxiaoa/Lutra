@@ -3,7 +3,23 @@ import AppKit
 import QuartzCore
 import CMPV
 
-// MARK: - Discovered Track & Chapter Models
+// MARK: - Persistent ASS Render Mode & Discovered Track Models
+
+enum ASSRenderMode: String, CaseIterable, Identifiable {
+    case nativeEffects = "native"   // 默认：原版特效 (libass)
+    case minimalRestyle = "restyle" // 可选：极简重排 (SwiftUI)
+
+    static let storageKey = "lutra_ass_render_mode"
+
+    var id: String { rawValue }
+
+    var menuTitle: String {
+        switch self {
+        case .nativeEffects: return "原版特效"
+        case .minimalRestyle: return "极简重排"
+        }
+    }
+}
 
 struct MPVTrackItem: Identifiable, Hashable {
     let id: Int          // mpv track id (aid / sid)
@@ -11,7 +27,22 @@ struct MPVTrackItem: Identifiable, Hashable {
     let title: String
     let lang: String
     let codec: String
+    let externalFilename: String
     let isSelected: Bool
+
+    var isGraphicalBitmap: Bool {
+        let c = codec.lowercased()
+        return c.contains("pgs") || c.contains("dvd") || c.contains("dvb") || c.contains("vobsub") || c.contains("xsub")
+    }
+
+    var isASSTrack: Bool {
+        let c = codec.lowercased()
+        if c == "ass" || c == "ssa" { return true }
+        let ext = (externalFilename as NSString).pathExtension.lowercased()
+        if ext == "ass" || ext == "ssa" { return true }
+        let upperTitle = title.uppercased()
+        return upperTitle.contains("(ASS)") || upperTitle.contains("(SSA)")
+    }
 
     var displayLabel: String {
         var parts: [String] = []
@@ -51,8 +82,9 @@ final class MPVTimelineState: ObservableObject {
 
 @MainActor
 final class MPVSubtitleState: ObservableObject {
-    @Published var activeText: String = ""
-    @Published var isGraphicalBitmapTrack: Bool = false
+    @Published var bottomLines: [String] = []
+    @Published var topLines: [String] = []
+    @Published var usesNativeRenderer: Bool = false
 }
 
 // MARK: - SwiftUI Representable Wrapper
@@ -174,7 +206,7 @@ private final class MPVAsyncEngine {
         case videoSummary(codec: String?, hwdec: String?, width: Int?, height: Int?, dynamicRange: String?)
         case tracks([MPVTrackItem], [MPVTrackItem], Int)
         case chapters([MPVChapterItem])
-        case subtitleText(String)
+        case subtitlePayload(plain: String, ass: String)
         case fileLoaded
         case eofReached
         case error(String)
@@ -186,6 +218,8 @@ private final class MPVAsyncEngine {
     private var cachedHeight: Int = 0
     private var cachedGamma: String = ""
     private var cachedPrimaries: String = ""
+    private var cachedSubPlain: String = ""
+    private var cachedSubAss: String = ""
     private var cachedPausedForCache: Bool = false
     private var cachedPaused: Bool = false
     private var hasFileLoaded: Bool = false
@@ -217,12 +251,14 @@ private final class MPVAsyncEngine {
         setOption(handle, "sub-auto", "fuzzy")
         setOption(handle, "sub-codepage", "auto")
 
-        // Native SwiftUI Subtitle Pipeline:
-        // Keep sub-visibility=no for all text subtitles (SRT/ASS/VTT) so libmpv decodes & strips ASS tags
-        // into `sub-text` with 0% OpenGL rasterization overhead while SwiftUI renders & lifts subtitles in sync with the HUD!
-        // Only enable sub-visibility=yes automatically if the selected subtitle track is a bitmap PGS/DVD image track.
+        // Hybrid Dual-Engine Subtitle Pipeline:
+        // - PGS/DVD bitmap tracks & .ass/.ssa tracks (in default "原版特效" mode) render natively via libass at full Retina resolution
+        //   with Apple PingFang SC CoreText fallback for Windows fonts.
+        // - .srt/.vtt tracks & .ass/.ssa tracks (in "极简重排" mode) use AST-sanitized SwiftUI rendering with Control-Pod lift.
+        setOption(handle, "sub-font", "PingFang SC")
+        setOption(handle, "sub-ass-override", "scale")
         setOption(handle, "sub-visibility", "no")
-        setOption(handle, "sub-pos", "88")
+        setOption(handle, "sub-pos", "100")
 
         // Proxy readahead cache + automatic transient network drop reconnect
         setOption(handle, "cache", "yes")
@@ -265,6 +301,7 @@ private final class MPVAsyncEngine {
         mpv_observe_property(handle, 15, "sub-text", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 16, "video-params/gamma", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 17, "video-params/primaries", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 18, "sub-text-ass", MPV_FORMAT_STRING)
 
         let retainedSelf = Unmanaged.passUnretained(self).toOpaque()
         mpv_set_wakeup_callback(handle, { ctx in
@@ -328,6 +365,29 @@ private final class MPVAsyncEngine {
             guard let self, let handle = self.mpv, !self.isShuttingDown else { return }
             self.commandAsync(handle, args)
         }
+    }
+
+    func refreshSubtitleSnapshot() {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isShuttingDown else { return }
+            self.queryAndEmitCurrentSubtitleOnQueue(handle)
+        }
+    }
+
+    private func queryAndEmitCurrentSubtitleOnQueue(_ handle: OpaquePointer) {
+        var plain = ""
+        if let cStr = mpv_get_property_string(handle, "sub-text") {
+            plain = String(cString: cStr)
+            mpv_free(cStr)
+        }
+        var ass = ""
+        if let cStr = mpv_get_property_string(handle, "sub-text-ass") {
+            ass = String(cString: cStr)
+            mpv_free(cStr)
+        }
+        cachedSubPlain = plain
+        cachedSubAss = ass
+        emit(.subtitlePayload(plain: plain, ass: ass))
     }
 
     func shutdown() {
@@ -508,6 +568,7 @@ private final class MPVAsyncEngine {
                         title: (tr["title"] as? String) ?? "",
                         lang: (tr["lang"] as? String) ?? "",
                         codec: (tr["codec"] as? String) ?? "",
+                        externalFilename: (tr["external-filename"] as? String) ?? "",
                         isSelected: (tr["selected"] as? Bool) ?? false
                     )
                     if type == "audio" {
@@ -518,6 +579,9 @@ private final class MPVAsyncEngine {
                     }
                 }
                 emit(.tracks(audios, subs, activeSid))
+                if let handle = mpv {
+                    queryAndEmitCurrentSubtitleOnQueue(handle)
+                }
             }
 
         case "chapter-list":
@@ -536,10 +600,20 @@ private final class MPVAsyncEngine {
         case "sub-text":
             if prop.format == MPV_FORMAT_STRING,
                let cStrPtr = prop.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
-                emit(.subtitleText(String(cString: cStrPtr)))
+                cachedSubPlain = String(cString: cStrPtr)
             } else {
-                emit(.subtitleText(""))
+                cachedSubPlain = ""
             }
+            emit(.subtitlePayload(plain: cachedSubPlain, ass: cachedSubAss))
+
+        case "sub-text-ass":
+            if prop.format == MPV_FORMAT_STRING,
+               let cStrPtr = prop.data?.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee {
+                cachedSubAss = String(cString: cStrPtr)
+            } else {
+                cachedSubAss = ""
+            }
+            emit(.subtitlePayload(plain: cachedSubPlain, ass: cachedSubAss))
 
         default:
             break
@@ -669,6 +743,7 @@ final class MPVPlayerController: ObservableObject {
     @Published var playbackSpeed: Double = 1.0
     @Published var subtitleScale: Double = 1.0
     @Published var subtitleDelay: Double = 0.0
+    @Published var assRenderMode: ASSRenderMode = .nativeEffects
     /// Optional extra upward offset (in points) when controls are hidden (0 = crisp Apple TV bottom 24pt default)
     @Published var subtitleExtraLiftPt: Double = 0.0
     @Published var isCropToFill: Bool = false
@@ -692,15 +767,19 @@ final class MPVPlayerController: ObservableObject {
     private var latestSilentTimePos: Double = 0
     private var latestSilentCachedUntil: Double = 0
     private var latestSilentCacheSpeed: Double = 0
+    private var latestRawSubPlain: String = ""
+    private var latestRawSubAss: String = ""
     private var isShutDown = false
 
     init() {
         let savedVol = UserDefaults.standard.object(forKey: "emby_player_volume") as? Double ?? 100.0
         let savedScale = UserDefaults.standard.object(forKey: "emby_sub_scale") as? Double ?? 1.0
         let savedIdleLift = UserDefaults.standard.object(forKey: "emby_sub_idle_lift_pt") as? Double ?? 0.0
+        let savedASSModeRaw = UserDefaults.standard.string(forKey: ASSRenderMode.storageKey) ?? ASSRenderMode.nativeEffects.rawValue
         self.volume = min(max(savedVol, 0), 130)
         self.subtitleScale = min(max(savedScale, 0.5), 2.5)
         self.subtitleExtraLiftPt = min(max(savedIdleLift, 0), 60)
+        self.assRenderMode = ASSRenderMode(rawValue: savedASSModeRaw) ?? .nativeEffects
 
         engine.onReadyForRenderContext = { [weak self] handle in
             Task { @MainActor in
@@ -751,7 +830,10 @@ final class MPVPlayerController: ObservableObject {
         hasFirstFrame = false
         didReachEOF = false
         playerError = nil
-        subtitleState.activeText = ""
+        latestRawSubPlain = ""
+        latestRawSubAss = ""
+        subtitleState.bottomLines = []
+        subtitleState.topLines = []
 
         let action = { [weak self] in
             guard let self, !self.isShutDown else { return }
@@ -854,9 +936,25 @@ final class MPVPlayerController: ObservableObject {
     }
 
     func adjustSubtitleDelay(by delta: Double) {
-        let next = (delta == 0) ? 0.0 : (subtitleDelay + delta)
+        let next = (delta == 0) ? 0.0 : round((subtitleDelay + delta) * 100.0) / 100.0
         subtitleDelay = next
         engine.setProperty("sub-delay", String(format: "%.2f", next))
+        engine.refreshSubtitleSnapshot()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            self?.engine.refreshSubtitleSnapshot()
+            self?.attachedBridge?.markForceRedraw()
+        }
+    }
+
+    func setASSRenderMode(_ mode: ASSRenderMode) {
+        guard assRenderMode != mode else { return }
+        assRenderMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: ASSRenderMode.storageKey)
+        syncSubtitleRenderPipeline()
+        engine.refreshSubtitleSnapshot()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            self?.attachedBridge?.markForceRedraw()
+        }
     }
 
     func toggleCropToFill() {
@@ -872,36 +970,95 @@ final class MPVPlayerController: ObservableObject {
     }
 
     func selectSubtitleTrack(id: Int) {
+        latestRawSubPlain = ""
+        latestRawSubAss = ""
+        subtitleState.bottomLines = []
+        subtitleState.topLines = []
+
         if id <= 0 {
             selectedSubtitleId = 0
-            subtitleState.activeText = ""
-            subtitleState.isGraphicalBitmapTrack = false
+            subtitleState.usesNativeRenderer = false
             engine.setProperty("sub-visibility", "no")
             engine.setProperty("sid", "no")
         } else {
             selectedSubtitleId = id
-            let activeTrack = subtitleTracks.first(where: { $0.id == id })
-            let isBitmap = Self.isGraphicalSubtitleCodec(activeTrack?.codec ?? "")
-            subtitleState.isGraphicalBitmapTrack = isBitmap
-            if isBitmap { subtitleState.activeText = "" }
-            engine.setProperty("sub-visibility", isBitmap ? "yes" : "no")
             engine.setProperty("sid", "\(id)")
+            syncSubtitleRenderPipeline()
+            engine.refreshSubtitleSnapshot()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            self?.engine.refreshSubtitleSnapshot()
             self?.attachedBridge?.markForceRedraw()
         }
     }
 
-    private static func isGraphicalSubtitleCodec(_ codec: String) -> Bool {
-        let c = codec.lowercased()
-        return c.contains("pgs") || c.contains("dvd") || c.contains("dvb") || c.contains("vobsub") || c.contains("xsub")
-    }
-
     func addExternalSubtitle(fileOrURL: String, title: String? = nil, lang: String? = nil) {
+        latestRawSubPlain = ""
+        latestRawSubAss = ""
+        subtitleState.bottomLines = []
+        subtitleState.topLines = []
+
+        let ext = (fileOrURL as NSString).pathExtension.lowercased()
+        let isASSFile = (ext == "ass" || ext == "ssa")
+        let preUseNative = isASSFile && (assRenderMode == .nativeEffects)
+        subtitleState.usesNativeRenderer = preUseNative
+        engine.setProperty("sub-visibility", preUseNative ? "yes" : "no")
+
         if let title, !title.isEmpty {
             engine.command(["sub-add", fileOrURL, "select", title, lang ?? "chi"])
         } else {
             engine.command(["sub-add", fileOrURL, "select"])
+        }
+
+        // Force paused-frame refresh once libmpv finishes indexing the newly added subtitle file
+        for delay in [0.06, 0.18] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, !self.isShutDown else { return }
+                self.engine.refreshSubtitleSnapshot()
+                self.attachedBridge?.markForceRedraw()
+            }
+        }
+    }
+
+    private func syncSubtitleRenderPipeline() {
+        guard selectedSubtitleId > 0 else {
+            if subtitleState.usesNativeRenderer {
+                subtitleState.usesNativeRenderer = false
+            }
+            if !subtitleState.bottomLines.isEmpty { subtitleState.bottomLines = [] }
+            if !subtitleState.topLines.isEmpty { subtitleState.topLines = [] }
+            engine.setProperty("sub-visibility", "no")
+            return
+        }
+
+        let activeTrack = subtitleTracks.first(where: { $0.id == selectedSubtitleId })
+        let shouldUseNative: Bool = {
+            guard let activeTrack else { return subtitleState.usesNativeRenderer }
+            if activeTrack.isGraphicalBitmap { return true }
+            if activeTrack.isASSTrack && assRenderMode == .nativeEffects { return true }
+            return false
+        }()
+
+        subtitleState.usesNativeRenderer = shouldUseNative
+        engine.setProperty("sub-visibility", shouldUseNative ? "yes" : "no")
+        recomputeSanitizedSwiftUILines()
+    }
+
+    private func recomputeSanitizedSwiftUILines() {
+        if selectedSubtitleId == 0 || subtitleState.usesNativeRenderer {
+            if !subtitleState.bottomLines.isEmpty { subtitleState.bottomLines = [] }
+            if !subtitleState.topLines.isEmpty { subtitleState.topLines = [] }
+            return
+        }
+        let sanitized = SubtitleSemanticSanitizer.sanitizeLivePayload(
+            rawAss: latestRawSubAss,
+            rawPlain: latestRawSubPlain
+        )
+        if subtitleState.bottomLines != sanitized.bottomLines {
+            subtitleState.bottomLines = sanitized.bottomLines
+        }
+        if subtitleState.topLines != sanitized.topLines {
+            subtitleState.topLines = sanitized.topLines
         }
     }
 
@@ -966,24 +1123,16 @@ final class MPVPlayerController: ObservableObject {
             if self.audioTracks != audios { self.audioTracks = audios }
             if self.subtitleTracks != subs { self.subtitleTracks = subs }
             if self.selectedSubtitleId != sid { self.selectedSubtitleId = sid }
-            let activeSub = subs.first(where: { $0.id == sid })
-            let isBitmap = (sid > 0) && Self.isGraphicalSubtitleCodec(activeSub?.codec ?? "")
-            if self.subtitleState.isGraphicalBitmapTrack != isBitmap {
-                self.subtitleState.isGraphicalBitmapTrack = isBitmap
-                if isBitmap { self.subtitleState.activeText = "" }
-                self.engine.setProperty("sub-visibility", isBitmap ? "yes" : "no")
-            }
-            if sid == 0 && !self.subtitleState.activeText.isEmpty {
-                self.subtitleState.activeText = ""
-            }
+            self.syncSubtitleRenderPipeline()
+            self.attachedBridge?.markForceRedraw()
         case .chapters(let chs):
             if self.chapters != chs { self.chapters = chs }
-        case .subtitleText(let raw):
-            let cleaned = (self.selectedSubtitleId == 0 || self.subtitleState.isGraphicalBitmapTrack) ? "" : raw
-            if self.subtitleState.activeText != cleaned {
-                self.subtitleState.activeText = cleaned
-            }
+        case .subtitlePayload(let plain, let ass):
+            self.latestRawSubPlain = plain
+            self.latestRawSubAss = ass
+            self.recomputeSanitizedSwiftUILines()
         case .fileLoaded:
+            self.syncSubtitleRenderPipeline()
             self.engine.setProperty("volume", String(format: "%.0f", self.volume))
             self.engine.setProperty("sub-scale", String(format: "%.2f", self.subtitleScale))
             if abs(self.playbackSpeed - 1.0) > 0.01 {
