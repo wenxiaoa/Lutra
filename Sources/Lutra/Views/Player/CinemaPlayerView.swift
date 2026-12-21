@@ -2010,6 +2010,15 @@ private struct AppleTVFloatingControlPod: View {
         controller.playbackSpeed
     }
 
+    private static func formatSpeed(_ spd: Double) -> String {
+        let rounded = round(spd * 100.0) / 100.0
+        let centi = Int(round(rounded * 100.0))
+        if centi % 10 == 0 {
+            return String(format: "%.1fx", rounded)
+        }
+        return String(format: "%.2fx", rounded)
+    }
+
     private var speakerIconName: String {
         if controller.volume <= 1 { return "speaker.slash.fill" }
         if controller.volume < 45 { return "speaker.wave.1.fill" }
@@ -2059,7 +2068,7 @@ private struct AppleTVFloatingControlPod: View {
                     // Right Wing: Pure Native AppKit NSMenu Controls (Zero Submenu Flicker During Live Playback!)
                     HStack(spacing: podWidth < 470 ? 6 : 9) {
                         let isCustomSpeed = abs(activeSpeed - 1.0) > 0.01
-                        Text(String(format: "%.2gx", activeSpeed))
+                        Text(Self.formatSpeed(activeSpeed))
                             .font(.system(size: 12, weight: .bold, design: .rounded))
                             .foregroundStyle(isCustomSpeed ? .black : .white.opacity(0.88))
                             .padding(.horizontal, 8.5)
@@ -2071,11 +2080,8 @@ private struct AppleTVFloatingControlPod: View {
                             .overlay {
                                 NativeAppKitMenuHitTarget(tooltip: "播放倍速") { builder in
                                     for spd in [2.0, 1.75, 1.5, 1.25, 1.0] {
-                                        let label = (spd.truncatingRemainder(dividingBy: 1.0) == 0)
-                                            ? String(format: "%.1fx", spd)
-                                            : String(format: "%.2gx", spd)
                                         builder.addItem(
-                                            title: label,
+                                            title: Self.formatSpeed(spd),
                                             checked: abs(activeSpeed - spd) < 0.01
                                         ) {
                                             onUserInteract()

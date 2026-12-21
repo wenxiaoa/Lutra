@@ -414,12 +414,16 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
             buildMenu(builder)
             builder.menu.appearance = NSAppearance(named: .darkAqua)
 
+            let menuSize = builder.menu.size
             let anchor: NSPoint = {
                 switch direction {
                 case .above:
-                    return NSPoint(x: 0, y: bounds.height + 8)
+                    let xOffset = round((bounds.width - menuSize.width) * 0.5)
+                    let yOffset = isFlipped ? -(menuSize.height + 10) : (bounds.height + menuSize.height + 10)
+                    return NSPoint(x: xOffset, y: yOffset)
                 case .below:
-                    return NSPoint(x: 0, y: -6)
+                    let yOffset = isFlipped ? (bounds.height + 6) : -6
+                    return NSPoint(x: 0, y: yOffset)
                 }
             }()
             builder.menu.popUp(positioning: nil, at: anchor, in: self)
