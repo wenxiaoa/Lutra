@@ -2070,8 +2070,10 @@ private struct AppleTVFloatingControlPod: View {
                             )
                             .overlay {
                                 NativeAppKitMenuHitTarget(tooltip: "播放倍速") { builder in
-                                    for spd in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0] {
-                                        let label = (spd == 1.0) ? "1.0x（正常）" : String(format: "%.2gx", spd)
+                                    for spd in [2.0, 1.75, 1.5, 1.25, 1.0] {
+                                        let label = (spd.truncatingRemainder(dividingBy: 1.0) == 0)
+                                            ? String(format: "%.1fx", spd)
+                                            : String(format: "%.2gx", spd)
                                         builder.addItem(
                                             title: label,
                                             checked: abs(activeSpeed - spd) < 0.01

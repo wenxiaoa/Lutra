@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.6-white?style=flat-square" alt="v1.1.6" />
+    <img src="https://img.shields.io/badge/Version-v1.1.7-white?style=flat-square" alt="v1.1.7" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
@@ -71,7 +71,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.6-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.7-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -90,7 +90,7 @@ git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.1.6-arm64.dmg`。
+编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.1.7-arm64.dmg`。
 
 ---
 
@@ -119,6 +119,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
+- **[v1.1.7](../../releases/tag/v1.1.7)**：精简播放倍速菜单——移除低速档位，仅保留正向加速档并按 `2.0x -> 1.75x -> 1.5x -> 1.25x -> 1.0x` 自上而下排列，贴合底部上弹菜单肌肉记忆。
 - **[v1.1.6](../../releases/tag/v1.1.6)**：双擎字幕兼容性全面升级——`.ass / .ssa` 默认启用 `原版特效`（`libass` 原生渲染 + 苹方字体映射），支持一键切换 `极简重排`（AST 级剥离 `\p1` 矢量绘图坐标与残损半截标签、分离 `\an8` 顶部注释）并全局自动记忆上次使用的模式；新增暂停态 0ms 刷新、残缺分段字幕智能降权提示及面板内免关菜单时间轴微调（快捷键 `Z / X`）。
 - **[v1.1.5](../../releases/tag/v1.1.5)**：新增多源免配置「在线搜索字幕」能力——支持播放页（快捷键 `S` / 字幕菜单）与详情页并发检索云端智能字幕库、OpenSubtitles、Emby 远程字幕及可选伪射手网（Assrt）源，支持时长吻合标记、ZIP 自动解包、`GB18030/Big5/UTF-16` 自动转码 UTF-8 与按影片持久化记忆。
 - **[v1.1.4](../../releases/tag/v1.1.4)**：焕新极简亮色播放标识图标（Minimalist Alabaster Play Icon），适配全分辨率 Retina `.icns` 与连续曲率圆角（Continuous Squircle）。
