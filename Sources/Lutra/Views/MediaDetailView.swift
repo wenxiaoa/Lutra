@@ -14,8 +14,10 @@ struct MediaDetailView: View {
     @ViewState private var seasons: [EmbyItem] = []
     @ViewState private var selectedSeasonId: String?
     @ViewState private var episodes: [EmbyItem] = []
+    @ViewState private var collectionItems: [EmbyItem] = []
     @ViewState private var similarItems: [EmbyItem] = []
     @ViewState private var isLoadingEpisodes = false
+    @ViewState private var isLoadingCollection = false
     @ViewState private var isSeriesLinkHovered = false
 
     // Pre-Playback Selectors (Video Source, Audio, Subtitle & Saved Online Subtitles)
@@ -87,6 +89,18 @@ struct MediaDetailView: View {
         return episodes.first
     }
 
+    private var primaryPlayableCollectionItem: EmbyItem? {
+        guard item.isBoxSet else { return nil }
+        let playableMovies = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
+        if let inProgress = playableMovies.first(where: { $0.resumeSeconds > 15 && !$0.isPlayed }) {
+            return inProgress
+        }
+        if let nextUnplayed = playableMovies.first(where: { !$0.isPlayed }) {
+            return nextUnplayed
+        }
+        return playableMovies.first
+    }
+
     private var activeFallbackDate: String? {
         streamTargetItem.formattedDateAdded ?? item.formattedDateAdded
     }
@@ -120,7 +134,7 @@ struct MediaDetailView: View {
                 headerBanner
 
                 // 2. Pure-Value Liquid Glass Video Source, Audio & Subtitle Selectors (NO field labels, NO 版本1/字幕数!)
-                if !availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty {
+                if !item.isBoxSet && (!availableSources.isEmpty || !audioStreams.isEmpty || !subtitleStreams.isEmpty) {
                     streamSelectorsBar
                         .padding(.horizontal, 44)
                 }
@@ -129,8 +143,10 @@ struct MediaDetailView: View {
                 overviewAndPureValuesSection
                     .padding(.horizontal, 44)
 
-                // 4. TV Series OR Episode's Sibling Episodes Browser
-                if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
+                // 4. TV Series / Sibling Episodes OR BoxSet Collection Movies Browser
+                if item.isBoxSet {
+                    collectionItemsSection
+                } else if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
                     seasonsAndEpisodesSection
                 }
 
@@ -168,6 +184,9 @@ struct MediaDetailView: View {
             self.item = emby.overlayFreshLocalProgress(on: self.item)
             if !self.episodes.isEmpty {
                 self.episodes = self.episodes.map { emby.overlayFreshLocalProgress(on: $0) }
+            }
+            if !self.collectionItems.isEmpty {
+                self.collectionItems = self.collectionItems.map { emby.overlayFreshLocalProgress(on: $0) }
             }
         }
         .onChange(of: primaryPlayableEpisode?.Id) { _, _ in
@@ -372,6 +391,10 @@ struct MediaDetailView: View {
                             .liquidGlassCapsule(clear: true)
                         }
 
+                        if item.isBoxSet && !collectionItems.isEmpty {
+                            MediaBadgePill(text: "合集 · 共 \(collectionItems.count) 部")
+                        }
+
                         ForEach(streamTargetItem.mediaBadges(for: activeMediaSource), id: \.self) { badge in
                             MediaBadgePill(text: badge)
                         }
@@ -380,7 +403,31 @@ struct MediaDetailView: View {
                     // Primary Action Buttons with Percentage-Filled Progress Bar!
                     LiquidGlassCluster(spacing: 12) {
                         HStack(spacing: 12) {
-                            if item.isSeries {
+                            if item.isBoxSet {
+                                if let targetMovie = primaryPlayableCollectionItem {
+                                    let hasResume = targetMovie.resumeSeconds > 15
+                                    let pctText = Int(round(targetMovie.progressRatio * 100))
+                                    let playableQueue = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
+                                    LiquidGlassProgressPlayButton(
+                                        title: hasResume
+                                            ? "继续播放《\(targetMovie.Name)》· \(pctText)%"
+                                            : "顺序播放 ·《\(targetMovie.Name)》",
+                                        progress: hasResume ? targetMovie.progressRatio : 0,
+                                        action: {
+                                            onPlay(PlaybackLaunchRequest(
+                                                item: targetMovie,
+                                                episodeQueue: playableQueue
+                                            ))
+                                        }
+                                    )
+                                } else if let firstChild = collectionItems.first {
+                                    LiquidGlassProgressPlayButton(
+                                        title: "查看《\(firstChild.Name)》",
+                                        progress: 0,
+                                        action: { onOpenItem(firstChild) }
+                                    )
+                                }
+                            } else if item.isSeries {
                                 if let targetEp = primaryPlayableEpisode {
                                     let hasResume = targetEp.resumeSeconds > 15
                                     let pctText = Int(round(targetEp.progressRatio * 100))
@@ -710,6 +757,63 @@ struct MediaDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // MARK: - BoxSet Movie Collection Section
+
+    private var collectionItemsSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("合集收录作品")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.96))
+
+                Spacer()
+
+                if !collectionItems.isEmpty {
+                    Text("共 \(collectionItems.count) 部 · 按上映年份排序")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+            }
+            .padding(.horizontal, 44)
+
+            if isLoadingCollection && collectionItems.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView("加载合集作品...")
+                        .tint(.white)
+                    Spacer()
+                }
+                .padding(.vertical, 36)
+            } else if !collectionItems.isEmpty {
+                let playableQueue = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 168, maximum: 196), spacing: 22)],
+                    spacing: 28
+                ) {
+                    ForEach(collectionItems) { child in
+                        PosterCardView(
+                            item: child,
+                            emby: emby,
+                            width: 168,
+                            onSelect: { onOpenItem(child) },
+                            onPlayDirect: {
+                                if child.isSeries || child.isBoxSet {
+                                    onOpenItem(child)
+                                } else {
+                                    onPlay(PlaybackLaunchRequest(
+                                        item: child,
+                                        episodeQueue: playableQueue
+                                    ))
+                                }
+                            }
+                        )
+                    }
+                }
+                .padding(.horizontal, 44)
+            }
+        }
+    }
+
     // MARK: - Seasons & Episodes Section (Vector-Sharp Segmented Season Pills & Crisp Episode Cards)
 
     private var seasonsAndEpisodesSection: some View {
@@ -921,6 +1025,10 @@ struct MediaDetailView: View {
             let targetSeason = item.SeasonId ?? fetchedSeasons.first?.Id
             self.selectedSeasonId = targetSeason
             await loadEpisodes(seriesId: seriesId, seasonId: targetSeason)
+        } else if item.isBoxSet {
+            isLoadingCollection = true
+            self.collectionItems = await emby.fetchCollectionItems(boxSetId: item.Id)
+            isLoadingCollection = false
         }
 
         let simTargetId = (item.isEpisode ? item.SeriesId : item.Id) ?? item.Id

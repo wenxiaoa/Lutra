@@ -854,6 +854,9 @@ final class MPVPlayerController: ObservableObject {
             if abs(self.playbackSpeed - 1.0) > 0.01 {
                 self.engine.setProperty("speed", String(format: "%.2f", self.playbackSpeed))
             }
+            if abs(self.subtitleDelay) >= 0.01 {
+                self.engine.setProperty("sub-delay", String(format: "%.2f", self.subtitleDelay))
+            }
         }
 
         if readyHandle != nil {
@@ -933,6 +936,12 @@ final class MPVPlayerController: ObservableObject {
                 self?.attachedBridge?.markForceRedraw()
             }
         }
+    }
+
+    func setSubtitleDelay(_ exactSeconds: Double) {
+        let clamped = round(exactSeconds * 100.0) / 100.0
+        subtitleDelay = clamped
+        engine.setProperty("sub-delay", String(format: "%.2f", clamped))
     }
 
     func adjustSubtitleDelay(by delta: Double) {
@@ -1137,6 +1146,9 @@ final class MPVPlayerController: ObservableObject {
             self.engine.setProperty("sub-scale", String(format: "%.2f", self.subtitleScale))
             if abs(self.playbackSpeed - 1.0) > 0.01 {
                 self.engine.setProperty("speed", String(format: "%.2f", self.playbackSpeed))
+            }
+            if abs(self.subtitleDelay) >= 0.01 {
+                self.engine.setProperty("sub-delay", String(format: "%.2f", self.subtitleDelay))
             }
         case .eofReached:
             self.didReachEOF = true

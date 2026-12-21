@@ -13,6 +13,7 @@ struct RootView: View {
     @ViewState private var showAddServerSheet: Bool = false
     @ViewState private var isWindowFullscreen: Bool = false
     @ViewState private var didPerformColdLaunchSync: Bool = false
+    @ViewState private var mouseBackMonitor: Any? = nil
 
     private var canNavigateBack: Bool {
         !detailStack.isEmpty || openedLibrary != nil
@@ -26,37 +27,11 @@ struct RootView: View {
 
             if !emby.isLoggedIn {
                 LoginView(emby: emby)
-            } else if let request = activePlayback {
-                // Fullscreen-clean & Mini-Player PiP capable Cinema Player
-                CinemaPlayerView(
-                    request: request,
-                    emby: emby,
-                    isMiniPlayerBinding: $isMiniPlayerActive,
-                    onClose: {
-                        isMiniPlayerActive = false
-                        detailStack = detailStack.map { route in
-                            switch route {
-                            case .item(let it):
-                                return .item(emby.overlayFreshLocalProgress(on: it))
-                            case .person(let p):
-                                return .person(p)
-                            }
-                        }
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activePlayback = nil
-                        }
-                    },
-                    onSwitchEpisode: { nextReq in
-                        activePlayback = nextReq
-                    }
-                )
-                .id(request.id)
-                .ignoresSafeArea()
-                .transition(.opacity)
             } else {
+                // Keep browse hierarchy mounted underneath CinemaPlayerView so scroll positions in
+                // WatchNowView, LibraryGridView, FavoritesView, SearchView & MediaDetailView survive 100% intact!
                 ZStack(alignment: .top) {
-                    // Main Full-Bleed Content Canvas (No Sidebar!)
-                    mainContentCanvas
+                    layeredBrowseCanvas
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     // Top subtle vignette so Liquid Glass nav bar stays legible over bright backdrops
@@ -91,7 +66,7 @@ struct RootView: View {
                             Spacer(minLength: 0)
                         }
 
-                        if canNavigateBack {
+                        if canNavigateBack && activePlayback == nil {
                             HStack {
                                 Button(action: navigateBackOneLevel) {
                                     HStack(spacing: 5) {
@@ -108,6 +83,7 @@ struct RootView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .keyboardShortcut(.escape, modifiers: [])
+                                .help("返回上一级 (Esc / ⌘[)")
 
                                 Spacer()
                             }
@@ -118,6 +94,38 @@ struct RootView: View {
                     .padding(.top, isWindowFullscreen ? 48 : 34)
                 }
                 .ignoresSafeArea()
+                .opacity(activePlayback == nil ? 1.0 : 0.0)
+                .allowsHitTesting(activePlayback == nil)
+                .accessibilityHidden(activePlayback != nil)
+
+                if let request = activePlayback {
+                    // Fullscreen-clean & Mini-Player PiP capable Cinema Player
+                    CinemaPlayerView(
+                        request: request,
+                        emby: emby,
+                        isMiniPlayerBinding: $isMiniPlayerActive,
+                        onClose: {
+                            isMiniPlayerActive = false
+                            detailStack = detailStack.map { route in
+                                switch route {
+                                case .item(let it):
+                                    return .item(emby.overlayFreshLocalProgress(on: it))
+                                case .person(let p):
+                                    return .person(p)
+                                }
+                            }
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                activePlayback = nil
+                            }
+                        },
+                        onSwitchEpisode: { nextReq in
+                            activePlayback = nextReq
+                        }
+                    )
+                    .id(request.id)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+                }
             }
         }
         .frame(
@@ -128,6 +136,13 @@ struct RootView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             isWindowFullscreen = NSApplication.shared.keyWindow?.styleMask.contains(.fullScreen) == true
+            installMouseBackMonitorIfNeeded()
+        }
+        .onDisappear {
+            if let monitor = mouseBackMonitor {
+                NSEvent.removeMonitor(monitor)
+                mouseBackMonitor = nil
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
             isWindowFullscreen = true
@@ -142,6 +157,11 @@ struct RootView: View {
                     openedLibrary = nil
                     selectedTab = .search
                 }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .embyNavigateBack)) { _ in
+            if activePlayback == nil && emby.isLoggedIn && canNavigateBack {
+                navigateBackOneLevel()
             }
         }
         .sheet(isPresented: $showAddServerSheet) {
@@ -173,163 +193,167 @@ struct RootView: View {
         }
     }
 
-    // MARK: - Main Content Stack
+    // MARK: - Non-Destructive Layered Browse Stack (Preserves 100% of Scroll Positions on Back Navigation!)
 
-    @ViewBuilder
-    private var mainContentCanvas: some View {
-        if let topRoute = detailStack.last {
-            switch topRoute {
-            case .item(let topDetail):
-                MediaDetailView(
-                    item: topDetail,
-                    emby: emby,
-                    onPlay: { req in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activePlayback = req
-                        }
-                    },
-                    onOpenItem: { nextItem in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            // Sibling episode switch replaces current episode slot instead of stacking infinitely
-                            if topDetail.isEpisode && nextItem.isEpisode && topDetail.SeriesId != nil && topDetail.SeriesId == nextItem.SeriesId {
-                                detailStack[detailStack.count - 1] = .item(nextItem)
-                            } else {
-                                detailStack.append(.item(nextItem))
-                            }
-                        }
-                    },
-                    onOpenParentSeries: { seriesId in
-                        if let existingIdx = detailStack.lastIndex(where: {
-                            if case .item(let it) = $0 { return it.Id == seriesId }
-                            return false
-                        }) {
-                            // Series is already in the navigation stack — pop back in 0ms instead of duplicating!
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                if existingIdx + 1 < detailStack.count {
-                                    detailStack.removeSubrange((existingIdx + 1)...)
-                                }
-                            }
-                        } else {
-                            Task {
-                                if let series = await emby.fetchItemDetail(itemId: seriesId) {
-                                    withAnimation(.easeInOut(duration: 0.22)) {
-                                        detailStack.append(.item(series))
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    onOpenPerson: { personRoute in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(.person(personRoute))
-                        }
-                    }
-                )
-                .id("detail-\(topDetail.Id)")
-                .transition(.opacity)
+    private var layeredBrowseCanvas: some View {
+        let isAtRootTab = (openedLibrary == nil && detailStack.isEmpty)
+        let isAtLibraryTop = (openedLibrary != nil && detailStack.isEmpty)
 
-            case .person(let personRoute):
+        return ZStack {
+            // Layer 1: Active Top-Nav Tab View
+            tabRootView
+                .opacity(isAtRootTab ? 1.0 : 0.0)
+                .allowsHitTesting(isAtRootTab)
+                .accessibilityHidden(!isAtRootTab)
+
+            // Layer 2: Opened Library Grid (Stays alive while inspecting details so Back restores exact scroll offset in 0ms!)
+            if let lib = openedLibrary {
                 LibraryGridView(
-                    title: personRoute.name,
-                    subtitle: personRoute.role.map { "\($0) · 馆藏作品" } ?? "馆藏参演与执导作品",
-                    includeItemTypes: "Movie,Series",
-                    personId: personRoute.id,
+                    title: lib.Name,
+                    parentId: lib.Id,
                     isWindowFullscreen: isWindowFullscreen,
                     emby: emby,
                     onOpenItem: { item in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(.item(item))
-                        }
+                        pushDetailItem(item)
                     },
                     onPlayItem: { req in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activePlayback = req
-                        }
+                        startPlayback(req)
                     }
                 )
-                .id("person-\(personRoute.id)")
+                .id("lib-\(lib.Id)")
+                .background(Color(red: 0.04, green: 0.04, blue: 0.06).ignoresSafeArea())
+                .opacity(isAtLibraryTop ? 1.0 : 0.0)
+                .allowsHitTesting(isAtLibraryTop)
+                .accessibilityHidden(!isAtLibraryTop)
                 .transition(.opacity)
             }
-        } else if let lib = openedLibrary {
-            LibraryGridView(
-                title: lib.Name,
-                parentId: lib.Id,
-                isWindowFullscreen: isWindowFullscreen,
+
+            // Layer 3: Pushed Detail & Filmography Routes (Each route retains its own scroll position!)
+            ForEach(Array(detailStack.enumerated()), id: \.element.id) { idx, route in
+                let isTopRoute = (idx == detailStack.count - 1)
+                detailRouteView(route)
+                    .background(Color(red: 0.04, green: 0.04, blue: 0.06).ignoresSafeArea())
+                    .opacity(isTopRoute ? 1.0 : 0.0)
+                    .allowsHitTesting(isTopRoute)
+                    .accessibilityHidden(!isTopRoute)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tabRootView: some View {
+        switch selectedTab {
+        case .home:
+            WatchNowView(
                 emby: emby,
-                onOpenItem: { item in
+                onOpenItem: { item in pushDetailItem(item) },
+                onPlayItem: { req in startPlayback(req) },
+                onOpenLibrary: { lib in
                     withAnimation(.easeInOut(duration: 0.22)) {
-                        detailStack.append(.item(item))
-                    }
-                },
-                onPlayItem: { req in
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        activePlayback = req
+                        openedLibrary = lib
                     }
                 }
             )
-            .id("lib-\(lib.Id)")
-            .transition(.opacity)
-        } else {
-            switch selectedTab {
-            case .home:
-                WatchNowView(
-                    emby: emby,
-                    onOpenItem: { item in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(.item(item))
-                        }
-                    },
-                    onPlayItem: { req in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activePlayback = req
-                        }
-                    },
-                    onOpenLibrary: { lib in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            openedLibrary = lib
-                        }
-                    }
-                )
-            case .search:
-                SearchView(
-                    emby: emby,
-                    searchText: $searchText,
-                    isWindowFullscreen: isWindowFullscreen,
-                    onOpenItem: { item in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(.item(item))
-                        }
-                    },
-                    onPlayItem: { req in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activePlayback = req
-                        }
-                    }
-                )
-            case .favorites:
-                FavoritesView(
-                    isWindowFullscreen: isWindowFullscreen,
-                    emby: emby,
-                    onOpenItem: { item in
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            detailStack.append(.item(item))
-                        }
-                    },
-                    onPlayItem: { req in
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activePlayback = req
+        case .search:
+            SearchView(
+                emby: emby,
+                searchText: $searchText,
+                isWindowFullscreen: isWindowFullscreen,
+                onOpenItem: { item in pushDetailItem(item) },
+                onPlayItem: { req in startPlayback(req) }
+            )
+        case .favorites:
+            FavoritesView(
+                isWindowFullscreen: isWindowFullscreen,
+                emby: emby,
+                onOpenItem: { item in pushDetailItem(item) },
+                onPlayItem: { req in startPlayback(req) }
+            )
+        case .settings:
+            SettingsView(
+                emby: emby,
+                isWindowFullscreen: isWindowFullscreen,
+                onAddNewServer: {
+                    showAddServerSheet = true
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func detailRouteView(_ route: DetailNavigationRoute) -> some View {
+        switch route {
+        case .item(let detailItem):
+            MediaDetailView(
+                item: detailItem,
+                emby: emby,
+                onPlay: { req in
+                    startPlayback(req)
+                },
+                onOpenItem: { nextItem in
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        // Sibling episode switch replaces current episode slot instead of stacking infinitely
+                        if detailItem.isEpisode && nextItem.isEpisode && detailItem.SeriesId != nil && detailItem.SeriesId == nextItem.SeriesId,
+                           !detailStack.isEmpty {
+                            detailStack[detailStack.count - 1] = .item(nextItem)
+                        } else {
+                            detailStack.append(.item(nextItem))
                         }
                     }
-                )
-            case .settings:
-                SettingsView(
-                    emby: emby,
-                    isWindowFullscreen: isWindowFullscreen,
-                    onAddNewServer: {
-                        showAddServerSheet = true
+                },
+                onOpenParentSeries: { seriesId in
+                    if let existingIdx = detailStack.lastIndex(where: {
+                        if case .item(let it) = $0 { return it.Id == seriesId }
+                        return false
+                    }) {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            if existingIdx + 1 < detailStack.count {
+                                detailStack.removeSubrange((existingIdx + 1)...)
+                            }
+                        }
+                    } else {
+                        Task {
+                            if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    detailStack.append(.item(series))
+                                }
+                            }
+                        }
                     }
-                )
-            }
+                },
+                onOpenPerson: { personRoute in
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        detailStack.append(.person(personRoute))
+                    }
+                }
+            )
+            .id("detail-\(detailItem.Id)")
+
+        case .person(let personRoute):
+            LibraryGridView(
+                title: personRoute.name,
+                subtitle: personRoute.role.map { "\($0) · 馆藏作品" } ?? "馆藏参演与执导作品",
+                includeItemTypes: "Movie,Series",
+                personId: personRoute.id,
+                isWindowFullscreen: isWindowFullscreen,
+                emby: emby,
+                onOpenItem: { item in pushDetailItem(item) },
+                onPlayItem: { req in startPlayback(req) }
+            )
+            .id("person-\(personRoute.id)")
+        }
+    }
+
+    private func pushDetailItem(_ item: EmbyItem) {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            detailStack.append(.item(item))
+        }
+    }
+
+    private func startPlayback(_ req: PlaybackLaunchRequest) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            activePlayback = req
         }
     }
 
@@ -340,6 +364,18 @@ struct RootView: View {
             } else if openedLibrary != nil {
                 openedLibrary = nil
             }
+        }
+    }
+
+    private func installMouseBackMonitorIfNeeded() {
+        guard mouseBackMonitor == nil else { return }
+        mouseBackMonitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { event in
+            // Button 3 = standard hardware Mouse Back side button on macOS
+            if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn && canNavigateBack {
+                navigateBackOneLevel()
+                return nil
+            }
+            return event
         }
     }
 }

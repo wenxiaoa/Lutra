@@ -200,6 +200,8 @@ struct CinemaPlayerView: View {
     let onSwitchEpisode: (PlaybackLaunchRequest) -> Void
 
     @StateObject private var mpvController = MPVPlayerController()
+    @StateObject private var trickplay = TrickplayController()
+    @ObservedObject private var seriesMemory = SeriesPlaybackMemoryStore.shared
     @ViewState private var avPlayer: AVPlayer?
     @ViewState private var avTimeObserver: Any?
     @ViewState private var avRate: Double = 1.0
@@ -225,8 +227,10 @@ struct CinemaPlayerView: View {
 
     @ViewState private var activeIntroEndSeconds: Double? = nil
     @ViewState private var dismissedIntroSkip: Bool = false
+    @ViewState private var didAutoSkipIntroThisEpisode: Bool = false
     @ViewState private var showUpNextPill: Bool = false
     @ViewState private var dismissedUpNextPrompt: Bool = false
+    @ViewState private var resolvedEpisodeQueue: [EmbyItem] = []
 
     @ViewState private var showEpisodeDrawer: Bool = false
     @ViewState private var showSubtitleSearchDrawer: Bool = false
@@ -263,17 +267,22 @@ struct CinemaPlayerView: View {
         useAVPlayerMode ? avIsPlaying : mpvController.isPlaying
     }
 
+    private var effectiveEpisodeQueue: [EmbyItem] {
+        !resolvedEpisodeQueue.isEmpty ? resolvedEpisodeQueue : request.episodeQueue
+    }
+
     private var hasEpisodeList: Bool {
-        request.episodeQueue.count > 1
+        effectiveEpisodeQueue.count > 1
     }
 
     private var nextEpisodeInQueue: EmbyItem? {
-        guard !request.episodeQueue.isEmpty,
-              let idx = request.episodeQueue.firstIndex(where: { $0.Id == request.item.Id }),
-              idx + 1 < request.episodeQueue.count else {
+        let queue = effectiveEpisodeQueue
+        guard !queue.isEmpty,
+              let idx = queue.firstIndex(where: { $0.Id == request.item.Id }),
+              idx + 1 < queue.count else {
             return nil
         }
-        return request.episodeQueue[idx + 1]
+        return queue[idx + 1]
     }
 
     private var appleTVEpisodeSubtitle: String {
@@ -297,8 +306,33 @@ struct CinemaPlayerView: View {
         return availableSources.first?.rawFileName ?? item.Name
     }
 
-    /// Detects real Intro / Opening chapter bounds from Emby or embedded MKV chapters
+    /// Detects Intro / Opening bounds via per-series custom override, Emby 4.8+ MarkerType, or chapter title matching
     private var introChapterBounds: (start: Double, end: Double)? {
+        if item.isEpisode,
+           let customEnd = seriesMemory.profile(for: item.SeriesId)?.customIntroEndSeconds,
+           customEnd >= 10 {
+            return (0, customEnd)
+        }
+
+        if let embyChs = item.Chapters, !embyChs.isEmpty {
+            var markerIntroStart: Double? = nil
+            var markerIntroEnd: Double? = nil
+            for ch in embyChs {
+                let mt = (ch.MarkerType ?? "").lowercased()
+                if mt == "introstart" {
+                    markerIntroStart = ch.startSeconds
+                } else if mt == "introend" {
+                    markerIntroEnd = ch.startSeconds
+                }
+            }
+            if let end = markerIntroEnd {
+                let start = markerIntroStart ?? 0
+                if end > start + 5 && end - start <= 260 {
+                    return (start, end)
+                }
+            }
+        }
+
         if !mpvController.chapters.isEmpty {
             let chs = mpvController.chapters
             for (i, ch) in chs.enumerated() {
@@ -306,7 +340,7 @@ struct CinemaPlayerView: View {
                 if lower.contains("intro") || lower.contains("opening") || lower == "op" || lower.contains("片头") {
                     let start = ch.timeSeconds
                     let end = (i + 1 < chs.count) ? chs[i + 1].timeSeconds : (start + 85)
-                    if end > start + 12 && end - start <= 160 {
+                    if end > start + 12 && end - start <= 200 {
                         return (start, end)
                     }
                 }
@@ -316,20 +350,49 @@ struct CinemaPlayerView: View {
             for (i, ch) in embyChs.enumerated() {
                 let lower = (ch.Name ?? "").lowercased()
                 if lower.contains("intro") || lower.contains("opening") || lower == "op" || lower.contains("片头") {
-                    let start = Double(ch.StartPositionTicks ?? 0) / 10_000_000.0
-                    let end: Double = {
-                        if i + 1 < embyChs.count, let nextTicks = embyChs[i + 1].StartPositionTicks {
-                            return Double(nextTicks) / 10_000_000.0
-                        }
-                        return start + 85
-                    }()
-                    if end > start + 12 && end - start <= 160 {
+                    let start = ch.startSeconds
+                    let end: Double = (i + 1 < embyChs.count) ? embyChs[i + 1].startSeconds : (start + 85)
+                    if end > start + 12 && end - start <= 200 {
                         return (start, end)
                     }
                 }
             }
         }
         return nil
+    }
+
+    /// Detects Credits / Outro start timestamp for surfacing the "Next Episode" prompt early during ending credits
+    private func resolvedOutroStartSeconds(totalDuration: Double) -> Double {
+        guard totalDuration > 180 else { return max(totalDuration - 20, 0) }
+
+        if item.isEpisode,
+           let customLead = seriesMemory.profile(for: item.SeriesId)?.customOutroLeadSeconds,
+           customLead >= 10, customLead < totalDuration * 0.45 {
+            return totalDuration - customLead
+        }
+
+        if let embyChs = item.Chapters {
+            if let creditsMarker = embyChs.first(where: { ($0.MarkerType ?? "").lowercased() == "creditsstart" }),
+               creditsMarker.startSeconds > totalDuration * 0.55,
+               creditsMarker.startSeconds < totalDuration - 5 {
+                return creditsMarker.startSeconds
+            }
+            for ch in embyChs where ch.startSeconds > totalDuration * 0.62 && ch.startSeconds < totalDuration - 5 {
+                let lower = (ch.Name ?? "").lowercased()
+                if lower.contains("credits") || lower.contains("ending") || lower.contains("outro") || lower == "ed" || lower.contains("片尾") || lower.contains("预告") {
+                    return ch.startSeconds
+                }
+            }
+        }
+
+        for ch in mpvController.chapters where ch.timeSeconds > totalDuration * 0.62 && ch.timeSeconds < totalDuration - 5 {
+            let lower = ch.title.lowercased()
+            if lower.contains("credits") || lower.contains("ending") || lower.contains("outro") || lower == "ed" || lower.contains("片尾") || lower.contains("预告") {
+                return ch.timeSeconds
+            }
+        }
+
+        return totalDuration - 20.0
     }
 
     var body: some View {
@@ -614,7 +677,7 @@ struct CinemaPlayerView: View {
                     HStack {
                         Spacer()
                         EpisodeQuickDrawer(
-                            episodes: request.episodeQueue,
+                            episodes: effectiveEpisodeQueue,
                             currentEpisodeId: item.Id,
                             emby: emby,
                             onSelectEpisode: { chosenEp in
@@ -665,9 +728,12 @@ struct CinemaPlayerView: View {
                             isMiniPlayer: isMiniPlayerBinding,
                             controller: mpvController,
                             timeline: mpvController.timeline,
+                            trickplay: trickplay,
                             availableSources: availableSources,
                             selectedMediaSourceId: selectedMediaSourceId ?? resolvedStream?.mediaSource?.Id,
                             fallbackDuration: item.durationSeconds,
+                            seriesId: item.isEpisode ? item.SeriesId : nil,
+                            seriesProfile: item.isEpisode ? seriesMemory.profile(for: item.SeriesId) : nil,
                             hasEpisodeList: hasEpisodeList,
                             showEpisodeDrawer: $showEpisodeDrawer,
                             showPlaybackStats: $showPlaybackStats,
@@ -691,7 +757,8 @@ struct CinemaPlayerView: View {
                                 Task { await prepareAndStartPlayback(preserveCurrentPosition: true) }
                             },
                             onOpenOnlineSubtitleSearch: { openOnlineSubtitleDrawer() },
-                            onPickLocalSubtitle: { pickLocalSubtitleFile() }
+                            onPickLocalSubtitle: { pickLocalSubtitleFile() },
+                            onShowSubtitleToast: { msg in triggerSubtitleLoadedToast(msg) }
                         )
                         .onGeometryChange(for: CGFloat.self) { proxy in
                             proxy.size.height
@@ -717,6 +784,14 @@ struct CinemaPlayerView: View {
             }
             .onChange(of: showEpisodeDrawer) { _, open in
                 if open { showSubtitleSearchDrawer = false }
+            }
+            .onChange(of: mpvController.chapters) { _, newChs in
+                trickplay.updateChapters(item: item, mpvChapters: newChs, emby: emby)
+            }
+            .onChange(of: mpvController.subtitleDelay) { _, newDelay in
+                if item.isEpisode, let sid = item.SeriesId {
+                    seriesMemory.update(for: sid) { $0.subtitleDelaySeconds = newDelay }
+                }
             }
         }
         .ignoresSafeArea()
@@ -794,9 +869,15 @@ struct CinemaPlayerView: View {
             useAVPlayerMode = (emby.enginePreference == .nativeAVKit)
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
 
-            if let inheritedSpd = request.inheritedSpeed, abs(inheritedSpd - 1.0) > 0.01 {
-                avRate = inheritedSpd
-                mpvController.setSpeed(inheritedSpd)
+            let rememberedSeriesProfile = request.item.isEpisode ? seriesMemory.profile(for: request.item.SeriesId) : nil
+            if let initialSpd = request.inheritedSpeed ?? rememberedSeriesProfile?.preferredSpeed,
+               abs(initialSpd - 1.0) > 0.01 {
+                avRate = initialSpd
+                mpvController.setSpeed(initialSpd)
+            }
+            if let rememberedDelay = rememberedSeriesProfile?.subtitleDelaySeconds,
+               abs(rememberedDelay) >= 0.05 {
+                mpvController.setSubtitleDelay(rememberedDelay)
             }
 
             mpvController.onPeriodicProgressTick = { pos, paused in
@@ -804,6 +885,7 @@ struct CinemaPlayerView: View {
             }
 
             installKeyboardShortcuts()
+            Task { await hydrateEpisodeQueueIfNeeded() }
             await prepareAndStartPlayback()
             await autoHideLoop()
         }
@@ -1068,6 +1150,14 @@ struct CinemaPlayerView: View {
             self.selectedMediaSourceId = resolved.mediaSource?.Id
         }
         isResolvingStream = false
+        didAutoSkipIntroThisEpisode = false
+
+        trickplay.configure(
+            item: item,
+            mediaSourceId: resolved.mediaSource?.Id,
+            mpvChapters: mpvController.chapters,
+            emby: emby
+        )
 
         if useAVPlayerMode {
             mpvController.setPaused(true)
@@ -1078,21 +1168,25 @@ struct CinemaPlayerView: View {
             let audioStreams = allStreams.filter { $0.Type == "Audio" }
             let embeddedSubStreams = allStreams.filter { $0.Type == "Subtitle" && $0.IsExternal != true }
             let externalSubStreams = allStreams.filter { $0.Type == "Subtitle" && $0.IsExternal == true }
+            let rememberedSeries = item.isEpisode ? seriesMemory.profile(for: item.SeriesId) : nil
+            let effectiveAudioLang = request.inheritedAudioLang ?? rememberedSeries?.preferredAudioLang
+            let effectiveSubLang = request.inheritedSubLang ?? rememberedSeries?.preferredSubLang
 
             let preferredAudioOrd: Int? = {
                 if let wantedIdx = request.preferredAudioStreamIndex,
                    let pos = audioStreams.firstIndex(where: { $0.Index == wantedIdx }) {
                     return pos + 1
                 }
-                if let inheritedLang = request.inheritedAudioLang, !inheritedLang.isEmpty,
-                   let pos = audioStreams.firstIndex(where: { ($0.Language ?? "").localizedCaseInsensitiveContains(inheritedLang) }) {
+                if let lang = effectiveAudioLang, !lang.isEmpty,
+                   let pos = audioStreams.firstIndex(where: { ($0.Language ?? "").localizedCaseInsensitiveContains(lang) }) {
                     return pos + 1
                 }
                 return nil
             }()
 
+            let rememberedSubOff = request.inheritedSubDisabled || (rememberedSeries?.isSubDisabled == true)
             let effectiveSubOff = (request.preferredSubtitleStreamIndex == -1) ||
-                (request.preferredSubtitleStreamIndex == nil && request.preferredLocalSubtitlePath == nil && request.inheritedSubDisabled)
+                (request.preferredSubtitleStreamIndex == nil && request.preferredLocalSubtitlePath == nil && rememberedSubOff)
 
             let savedOnlineSubs = OnlineSubtitleService.shared.savedSubtitles(for: item.Id)
             let prechosenLocalPath = request.preferredLocalSubtitlePath
@@ -1125,7 +1219,7 @@ struct CinemaPlayerView: View {
                             if let wanted = request.preferredSubtitleStreamIndex {
                                 return wanted == sub.Index
                             }
-                            if let subLang = request.inheritedSubLang, !subLang.isEmpty {
+                            if let subLang = effectiveSubLang, !subLang.isEmpty {
                                 return (sub.Language ?? "").localizedCaseInsensitiveContains(subLang) && i == 0
                             }
                             return embeddedSubStreams.isEmpty && i == 0
@@ -1147,7 +1241,7 @@ struct CinemaPlayerView: View {
                    let pos = embeddedSubStreams.firstIndex(where: { $0.Index == wantedIdx }) {
                     return pos + 1
                 }
-                if let subLang = request.inheritedSubLang, !subLang.isEmpty,
+                if let subLang = effectiveSubLang, !subLang.isEmpty,
                    let pos = embeddedSubStreams.firstIndex(where: { ($0.Language ?? "").localizedCaseInsensitiveContains(subLang) }) {
                     return pos + 1
                 }
@@ -1313,9 +1407,51 @@ struct CinemaPlayerView: View {
         }
     }
 
+    /// Automatically populates same-season episode list when playback was launched directly from Home / Search / Favorites!
+    private func hydrateEpisodeQueueIfNeeded() async {
+        guard request.episodeQueue.isEmpty, request.item.isEpisode else { return }
+        var targetItem = fullDetailItem ?? request.item
+        if targetItem.SeriesId == nil {
+            if let det = await emby.fetchItemDetail(itemId: targetItem.Id) {
+                self.fullDetailItem = det
+                targetItem = det
+            }
+        }
+        guard let seriesId = targetItem.SeriesId, !seriesId.isEmpty else { return }
+        let fetched = await emby.fetchEpisodes(seriesId: seriesId, seasonId: targetItem.SeasonId)
+        let filtered: [EmbyItem] = {
+            if targetItem.SeasonId == nil, let sNum = targetItem.ParentIndexNumber {
+                let matchingSeason = fetched.filter { $0.ParentIndexNumber == sNum }
+                if !matchingSeason.isEmpty { return matchingSeason }
+            }
+            return fetched
+        }()
+        if filtered.count > 1 {
+            withAnimation(.easeOut(duration: 0.2)) {
+                self.resolvedEpisodeQueue = filtered
+            }
+        }
+    }
+
     private func handlePlaybackTick(seconds: Double, paused: Bool) {
         if let bounds = introChapterBounds, seconds >= bounds.start && seconds <= bounds.end - 3 {
-            if activeIntroEndSeconds != bounds.end {
+            let shouldAutoSkip = item.isEpisode &&
+                (seriesMemory.profile(for: item.SeriesId)?.autoSkipIntro == true) &&
+                !didAutoSkipIntroThisEpisode &&
+                !paused &&
+                seconds <= min(bounds.start + 6.5, bounds.end - 4.0)
+
+            if shouldAutoSkip {
+                didAutoSkipIntroThisEpisode = true
+                dismissedIntroSkip = true
+                activeIntroEndSeconds = nil
+                if useAVPlayerMode, let p = avPlayer {
+                    p.seek(to: CMTime(seconds: bounds.end, preferredTimescale: 600))
+                } else {
+                    mpvController.seekAbsolute(to: bounds.end)
+                }
+                triggerSubtitleLoadedToast("已自动跳过片头")
+            } else if activeIntroEndSeconds != bounds.end {
                 withAnimation(.easeInOut(duration: 0.22)) {
                     activeIntroEndSeconds = bounds.end
                 }
@@ -1326,14 +1462,17 @@ struct CinemaPlayerView: View {
             }
         }
 
-        if item.isEpisode {
+        if nextEpisodeInQueue != nil {
             let total = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
-            let wantUpNext = nextEpisodeInQueue != nil && total > 180 && (total - seconds) <= 20 && (total - seconds) > 0.5
+            let outroStart = resolvedOutroStartSeconds(totalDuration: total)
+            let wantUpNext = total > 180 && seconds >= outroStart && (total - seconds) > 0.5
             if showUpNextPill != wantUpNext {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showUpNextPill = wantUpNext
                 }
             }
+        } else if showUpNextPill {
+            showUpNextPill = false
         }
 
         let now = CFAbsoluteTimeGetCurrent()
@@ -1437,7 +1576,7 @@ struct CinemaPlayerView: View {
 
         onSwitchEpisode(PlaybackLaunchRequest(
             item: nextEp,
-            episodeQueue: request.episodeQueue,
+            episodeQueue: effectiveEpisodeQueue,
             inheritedSpeed: currentSpeed,
             inheritedAudioLang: currentAudioLang,
             inheritedSubLang: currentSubLang,
@@ -1460,6 +1599,7 @@ struct CinemaPlayerView: View {
         emby.activeSessionHook = nil
         NowPlayingManager.shared.deactivate()
         sleepBlocker.release()
+        trickplay.reset()
         cleanupAVPlayer()
         mpvController.shutdown()
     }
@@ -1985,9 +2125,12 @@ private struct AppleTVFloatingControlPod: View {
     let isMiniPlayer: Bool
     @ObservedObject var controller: MPVPlayerController
     let timeline: MPVTimelineState // Intentionally NOT @ObservedObject here so Row 1 & Menus never rebuild on 3Hz time ticks!
+    @ObservedObject var trickplay: TrickplayController
     let availableSources: [EmbyMediaSource]
     let selectedMediaSourceId: String?
     let fallbackDuration: Double
+    let seriesId: String?
+    let seriesProfile: SeriesPlaybackProfile?
     let hasEpisodeList: Bool
     @Binding var showEpisodeDrawer: Bool
     @Binding var showPlaybackStats: Bool
@@ -2001,6 +2144,7 @@ private struct AppleTVFloatingControlPod: View {
     let onSelectMediaSource: (String) -> Void
     let onOpenOnlineSubtitleSearch: () -> Void
     let onPickLocalSubtitle: () -> Void
+    let onShowSubtitleToast: (String) -> Void
 
     private var uiScale: CGFloat {
         min(max(podWidth / 640.0, 0.78), 1.14)
@@ -2086,6 +2230,11 @@ private struct AppleTVFloatingControlPod: View {
                                         ) {
                                             onUserInteract()
                                             controller.setSpeed(spd)
+                                            if let seriesId {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    $0.preferredSpeed = spd
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2108,6 +2257,11 @@ private struct AppleTVFloatingControlPod: View {
                                             ) {
                                                 onUserInteract()
                                                 controller.selectAudioTrack(id: track.id)
+                                                if let seriesId, !track.lang.isEmpty {
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                        $0.preferredAudioLang = track.lang
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2120,6 +2274,11 @@ private struct AppleTVFloatingControlPod: View {
                                     ) {
                                         onUserInteract()
                                         controller.selectSubtitleTrack(id: 0)
+                                        if let seriesId {
+                                            SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                $0.isSubDisabled = true
+                                            }
+                                        }
                                     }
                                     for sub in controller.subtitleTracks {
                                         builder.addItem(
@@ -2128,6 +2287,14 @@ private struct AppleTVFloatingControlPod: View {
                                         ) {
                                             onUserInteract()
                                             controller.selectSubtitleTrack(id: sub.id)
+                                            if let seriesId {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    $0.isSubDisabled = false
+                                                    if !sub.lang.isEmpty {
+                                                        $0.preferredSubLang = sub.lang
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     builder.addSeparator()
@@ -2250,6 +2417,100 @@ private struct AppleTVFloatingControlPod: View {
                                         sub.addItem(title: "延后 0.5 秒 (+0.5s)") { controller.adjustSubtitleDelay(by: 0.5) }
                                     }
 
+                                    if let seriesId {
+                                        let curPos = timeline.currentTime
+                                        let totalDur = timeline.duration > 0 ? timeline.duration : fallbackDuration
+                                        let remSec = max(totalDur - curPos, 0)
+                                        let savedIntro = seriesProfile?.customIntroEndSeconds
+                                        let savedOutro = seriesProfile?.customOutroLeadSeconds
+                                        let autoSkip = seriesProfile?.autoSkipIntro == true
+
+                                        builder.addSubmenu(title: "片头与片尾", symbolName: "forward.end") { sub in
+                                            sub.addItem(
+                                                title: "自动跳过本剧片头",
+                                                checked: autoSkip
+                                            ) {
+                                                onUserInteract()
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    $0.autoSkipIntro = !autoSkip
+                                                }
+                                                onShowSubtitleToast(!autoSkip ? "已开启本剧自动跳片头" : "已改为手动跳过片头")
+                                            }
+
+                                            sub.addSeparator()
+                                            sub.addHeader("本剧片头时长")
+                                            sub.addItem(
+                                                title: "自动识别",
+                                                checked: savedIntro == nil
+                                            ) {
+                                                onUserInteract()
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    $0.customIntroEndSeconds = nil
+                                                }
+                                            }
+                                            if curPos >= 10 && curPos <= 260 {
+                                                sub.addItem(
+                                                    title: "设当前位置为片头结束 (\(CinemaPlayerView.formatTime(curPos)))",
+                                                    symbolName: "pin"
+                                                ) {
+                                                    onUserInteract()
+                                                    let pinned = round(curPos)
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                        $0.customIntroEndSeconds = pinned
+                                                    }
+                                                    onShowSubtitleToast("已记下本剧片头结束：\(CinemaPlayerView.formatTime(pinned))")
+                                                }
+                                            }
+                                            for sec in [60.0, 85.0, 90.0, 120.0] {
+                                                sub.addItem(
+                                                    title: "固定 \(Int(sec)) 秒",
+                                                    checked: savedIntro.map { abs($0 - sec) < 1.5 } ?? false
+                                                ) {
+                                                    onUserInteract()
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                        $0.customIntroEndSeconds = sec
+                                                    }
+                                                }
+                                            }
+
+                                            sub.addSeparator()
+                                            sub.addHeader("片尾下一集提示")
+                                            sub.addItem(
+                                                title: "自动识别（默认 20 秒）",
+                                                checked: savedOutro == nil
+                                            ) {
+                                                onUserInteract()
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    $0.customOutroLeadSeconds = nil
+                                                }
+                                            }
+                                            if totalDur > 240 && remSec >= 15 && remSec <= 260 {
+                                                sub.addItem(
+                                                    title: "设当前位置为片尾起点 (剩余 \(CinemaPlayerView.formatTime(remSec)))",
+                                                    symbolName: "pin"
+                                                ) {
+                                                    onUserInteract()
+                                                    let pinnedLead = round(remSec)
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                        $0.customOutroLeadSeconds = pinnedLead
+                                                    }
+                                                    onShowSubtitleToast("已记下本剧片尾提前 \(Int(pinnedLead)) 秒切集")
+                                                }
+                                            }
+                                            for lead in [45.0, 60.0, 90.0, 120.0] {
+                                                sub.addItem(
+                                                    title: "剩余 \(Int(lead)) 秒",
+                                                    checked: savedOutro.map { abs($0 - lead) < 1.5 } ?? false
+                                                ) {
+                                                    onUserInteract()
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                        $0.customOutroLeadSeconds = lead
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if !controller.chapters.isEmpty {
                                         builder.addSubmenu(title: "章节跳转", symbolName: "list.bullet.indent") { sub in
                                             for ch in controller.chapters {
@@ -2320,7 +2581,9 @@ private struct AppleTVFloatingControlPod: View {
             // Row 2: Isolated High-Frequency Timeline Scrubber Subview
             PodTimelineScrubberRow(
                 uiScale: uiScale,
+                isMiniPlayer: isMiniPlayer,
                 timeline: timeline,
+                trickplay: trickplay,
                 fallbackDuration: fallbackDuration,
                 onScrubberDragActiveChanged: onScrubberDragActiveChanged,
                 onUserInteract: onUserInteract,
@@ -2346,7 +2609,9 @@ private struct AppleTVFloatingControlPod: View {
 
 private struct PodTimelineScrubberRow: View {
     let uiScale: CGFloat
+    let isMiniPlayer: Bool
     @ObservedObject var timeline: MPVTimelineState
+    @ObservedObject var trickplay: TrickplayController
     let fallbackDuration: Double
     let onScrubberDragActiveChanged: (Bool) -> Void
     let onUserInteract: () -> Void
@@ -2371,9 +2636,12 @@ private struct PodTimelineScrubberRow: View {
                 .fixedSize(horizontal: true, vertical: false)
 
             AppleTVTimelineScrubber(
+                uiScale: uiScale,
+                isMiniPlayer: isMiniPlayer,
                 currentTime: shownPos,
                 bufferedTime: timeline.cachedUntilTime,
                 duration: shownDur,
+                trickplay: trickplay,
                 isDragging: $isDragging,
                 onDragChanged: { sec in
                     onScrubberDragActiveChanged(true)
@@ -2549,12 +2817,15 @@ private struct AppleTVMiniVolumeSlider: View {
     }
 }
 
-// MARK: - Continuous Timeline Scrubber with Geometrically Centered Hover Time Pill
+// MARK: - Continuous Timeline Scrubber with Trickplay BIF / Chapter Thumbnail Card & Chapter Tick Anchors
 
 private struct AppleTVTimelineScrubber: View {
+    let uiScale: CGFloat
+    let isMiniPlayer: Bool
     let currentTime: Double
     let bufferedTime: Double
     let duration: Double
+    @ObservedObject var trickplay: TrickplayController
     @Binding var isDragging: Bool
     let onDragChanged: (Double) -> Void
     let onSeekCommitted: (Double) -> Void
@@ -2587,6 +2858,20 @@ private struct AppleTVTimelineScrubber: View {
                     .fill(Color.white.opacity(0.95))
                     .frame(width: max(width * progressRatio, barHeight), height: barHeight)
 
+                // Chapter tick markers along the timeline bar
+                if safeDur > 60 && width > 180 {
+                    ForEach(trickplay.chapterMarkers) { ch in
+                        let r = ch.startSeconds / safeDur
+                        if r > 0.015 && r < 0.985 {
+                            let overPlayed = r <= progressRatio
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(overPlayed ? Color.black.opacity(0.52) : Color.white.opacity(0.68))
+                                .frame(width: 2, height: barHeight)
+                                .offset(x: round(width * r) - 1)
+                        }
+                    }
+                }
+
                 if isHovered || isDragging {
                     Circle()
                         .fill(Color.white)
@@ -2600,18 +2885,98 @@ private struct AppleTVTimelineScrubber: View {
                 if isHovered || isDragging {
                     let targetSec = isDragging ? currentTime : hoverTime
                     let rawX = isDragging ? (width * progressRatio) : hoverX
-                    let clampedCenterX = min(max(rawX, 30), max(width - 30, 30))
+                    let activeCh = trickplay.activeChapter(at: targetSec)
+                    let bifImg = isMiniPlayer ? nil : trickplay.bifThumbnail(at: targetSec)
+                    let chapterImgURL = (bifImg == nil && !isMiniPlayer) ? activeCh?.imageURL : nil
+                    let hasRichPreview = !isMiniPlayer && (bifImg != nil || chapterImgURL != nil)
+                    let podTopY = -round(58 * uiScale)
 
-                    Text(CinemaPlayerView.formatTime(targetSec))
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7.5)
-                        .padding(.vertical, 2.5)
-                        .background(Color.black.opacity(0.82), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+                    if hasRichPreview {
+                        let cardW: CGFloat = 168
+                        let clampedX = min(max(rawX, cardW * 0.5 - 6), max(width - cardW * 0.5 + 6, cardW * 0.5))
+                        let hasChTitle = (activeCh?.title.isEmpty == false)
+                        let cardHalfH: CGFloat = hasChTitle ? 66 : 58
+
+                        VStack(spacing: 5) {
+                            ZStack {
+                                if let bifImg {
+                                    Image(nsImage: bifImg)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else if let chapterImgURL {
+                                    CachedRemoteImage(url: chapterImgURL, maxPixelSize: 360) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                }
+                            }
+                            .frame(width: cardW, height: 94)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+                            )
+
+                            VStack(spacing: 1.5) {
+                                if let chTitle = activeCh?.title, !chTitle.isEmpty {
+                                    Text(chTitle)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.78))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: cardW - 8)
+                                }
+                                Text(CinemaPlayerView.formatTime(targetSec))
+                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.white)
+                            }
+                        }
+                        .padding(5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .fill(Color.black.opacity(0.84))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6)
+                                )
+                        )
+                        .shadow(color: .black.opacity(0.55), radius: 14, y: 5)
                         .fixedSize()
-                        .position(x: clampedCenterX, y: -9)
+                        .position(x: clampedX, y: podTopY - 12 - cardHalfH)
                         .allowsHitTesting(false)
+                    } else if !isMiniPlayer, let chTitle = activeCh?.title, !chTitle.isEmpty {
+                        let clampedX = min(max(rawX, 58), max(width - 58, 58))
+                        HStack(spacing: 5) {
+                            Text(chTitle)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.80))
+                                .lineLimit(1)
+                                .frame(maxWidth: 130)
+                            Text("·")
+                                .foregroundStyle(.white.opacity(0.45))
+                            Text(CinemaPlayerView.formatTime(targetSec))
+                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(Color.black.opacity(0.84), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
+                        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
+                        .fixedSize()
+                        .position(x: clampedX, y: podTopY - 18)
+                        .allowsHitTesting(false)
+                    } else {
+                        let clampedCenterX = min(max(rawX, 30), max(width - 30, 30))
+                        Text(CinemaPlayerView.formatTime(targetSec))
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 2.5)
+                            .background(Color.black.opacity(0.82), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+                            .fixedSize()
+                            .position(x: clampedCenterX, y: -9)
+                            .allowsHitTesting(false)
+                    }
                 }
             }
             .contentShape(Rectangle())

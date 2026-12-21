@@ -296,6 +296,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var isSeason: Bool { itemType == "Season" }
     var isEpisode: Bool { itemType == "Episode" }
     var isMovie: Bool { itemType == "Movie" }
+    var isBoxSet: Bool { itemType == "BoxSet" || (CollectionType ?? "").lowercased() == "boxsets" }
 
     var hasBackdrop: Bool {
         if let tags = BackdropImageTags, !tags.isEmpty { return true }
@@ -815,9 +816,10 @@ struct EmbyChapter: Codable, Hashable, Identifiable {
     let StartPositionTicks: Int64?
     let Name: String?
     let ImageTag: String?
+    let MarkerType: String?
 
     enum CodingKeys: String, CodingKey {
-        case StartPositionTicks, Name, ImageTag
+        case StartPositionTicks, Name, ImageTag, MarkerType
     }
 
     init(from decoder: Decoder) throws {
@@ -825,9 +827,14 @@ struct EmbyChapter: Codable, Hashable, Identifiable {
         self.StartPositionTicks = c.decodeFlexInt64(.StartPositionTicks)
         self.Name = c.decodeFlexString(.Name)
         self.ImageTag = c.decodeFlexString(.ImageTag)
+        self.MarkerType = c.decodeFlexString(.MarkerType)
     }
 
     var id: Int64 { StartPositionTicks ?? 0 }
+
+    var startSeconds: Double {
+        Double(StartPositionTicks ?? 0) / 10_000_000.0
+    }
 }
 
 struct EmbyPlaybackInfoResponse: Codable {

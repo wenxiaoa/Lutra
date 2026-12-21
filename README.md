@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.1.8-white?style=flat-square" alt="v1.1.8" />
+    <img src="https://img.shields.io/badge/Version-v1.2.0-white?style=flat-square" alt="v1.2.0" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
@@ -25,7 +25,7 @@
 - **无侧边栏全画布沉浸架构**：居中悬浮顶部液态玻璃胶囊导航栏（`首页 · 搜索 · 个人收藏 · 设置`），完美融合 macOS 窗口红黄绿交通灯与全屏无界视口。
 - **本地 SWR 瞬时快照秒开（Stale-While-Revalidate）**：冷启动 **15 毫秒内瞬时呈现完整海报墙与继续观看进度**，后台静默并发刷新最新入库内容，彻底告别首屏骨架等待。
 - **无限循环双指滑动海报巨幕（Hero Showcase）**：触控板双指顺滑翻页，支持透明片名 Logo、景深遮罩与双层像素裁切对比度进度按钮。
-- **演职人员作品集穿透**：点击详情页任意导演或演员头像即可一键浏览其馆藏全部电影与剧集。
+- **演职人员作品集与电影合集（BoxSet）穿透**：点击详情页任意导演或演员头像即可一键浏览其馆藏全部电影与剧集；点开系列电影合集自动按上映年份展示合集海报墙并支持顺序连播；非销毁式分层导航栈确保从详情页或播放器返回媒体库时 **0ms 原地保留原本的海报滚动位置**（支持 `Esc`、`⌘ + [` 与鼠标侧键返回）。
 - **零跳动搜索与分组式个人收藏**：搜索框全局居中锁定零位移，进入自动弹出输入光标并附带最近搜索胶囊；个人收藏默认按「电影 · 剧集 · 剧集单集」分栏分组清晰呈现。
 
 ### 2. 16-bit 浮点 HDR/EDR 全格式原画直连（Direct Play First）
@@ -36,6 +36,7 @@
 ### 3. 影院级播放交互、置顶小窗（PiP）与系统生态深度联动
 - **双擎智能字幕渲染（ASS 原版特效 + 极简重排自动记忆）**：`.ass / .ssa` 特效字幕默认启用 `libmpv (libass)` 原版矢量特效直出（完美呈现字幕组台标、贴字定位与双语排版，内置 macOS 苹方字体保底），并支持一键切换为 **`极简重排`**（AST 级剥离 `\p1` 矢量绘图代码与残损标签、分离 `\an8` 顶部注释并联动底部控制舱弹簧平滑托举），自动全局记忆上一次选择的模式。
 - **内置多源免配置在线搜字幕（Online Subtitle Search）**：支持在播放页（快捷键 `S` 或字幕菜单）与影片详情页一键并发检索**云端智能片源库、OpenSubtitles 全球库、Emby 服务端远程插件及可选伪射手网（Assrt）源**；自动完成片长吻合度排序、ZIP 解包及 `GB18030 / Big5 / UTF-16 -> UTF-8` 零乱码转码，并按影片自动持久化记忆已挂载字幕。
+- **进度条画面缩略图预览（Trickplay / BIF）与智能跳片头片尾**：悬停或拖拽进度条自动解析服务端 BIF 雪碧图与章节预览卡片并标出章节刻度锚点；支持识别 Emby `IntroStart / IntroEnd / CreditsStart` 标记及自定义记忆单部剧集的固定片头/片尾时长与自动跳过；按剧集（`SeriesId`）跨会话自动记忆播放倍速、音轨/字幕语言与时间轴偏移，且从首页/搜索/收藏直点单集播放时自动补全同季选集队列。
 - **全桌面置顶悬浮小窗（Always-on-Top Mini Player）**：播放页支持一键（或按 `P` 键）缩入右下角 `16:9` 无边框全桌面置顶小窗，支持跨桌面空间一边追剧一边写代码或回消息。
 - **macOS 原生媒体中心联动**：完整接入 `MPNowPlayingInfoCenter` 与 `MPRemoteCommandCenter`——原生支持 **AirPods 捏合/摘下耳机控制**、Mac 键盘顶排物理媒体键（`F7 / F8 / F9` 切集）以及系统控制中心封面与进度条拖拽。
 - **全场景防呆守护**：
@@ -61,7 +62,7 @@
 | `S` | 播放页打开 / 关闭「在线搜索字幕」悬浮面板 |
 | `Z` / `X`（加 `Shift` 步进 `0.5s`） | 实时微调字幕时间轴同步（`-0.1s` / `+0.1s`） |
 | `F` / 双击画面 | 进入 / 退出 macOS 原生全屏 |
-| `Esc` | 退出小窗 / 退出全屏 / 保存进度并返回详情页 |
+| `Esc` / `⌘ + [` / 鼠标侧键 | 退出小窗 / 退出全屏 / 保存进度并返回上一级（0ms 保留原列表滚动位置） |
 | `F7` / `F8` / `F9` / AirPods | 快退 / 播放暂停 / 直接跳至下一集 |
 | `⌘ + F` | 快速跳转全局媒体库搜索并自动聚焦输入框 |
 | `⌘ + R` | 刷新首页与片库最新内容 |
@@ -71,7 +72,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.1.8-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.2.0-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -90,7 +91,7 @@ git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.1.8-arm64.dmg`。
+编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.2.0-arm64.dmg`。
 
 ---
 
@@ -119,6 +120,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
+- **[v1.2.0](../../releases/tag/v1.2.0)**：观影闭环与进阶交互大版本——新增进度条 BIF / 章节画面缩略图悬停预览与章节刻度锚点、对接 Emby `IntroStart / IntroEnd / CreditsStart` 片头片尾标记并支持按剧集自定义/自动跳片头与提前切集、按剧集（`SeriesId`）跨次自动记忆倍速/音轨/字幕偏好与延迟、首页/搜索/收藏直点单集自动补全同季选集队列、重构分层保活导航栈实现返回片库 0ms 原地保留滚动位置（新增 `⌘+[` 与鼠标侧键返回）、完整支持 `BoxSet` 电影合集详情页顺序连播，并在设置页加入一键检查更新。
 - **[v1.1.8](../../releases/tag/v1.1.8)**：精简播放倍速菜单（`2.0x -> 1.75x -> 1.5x -> 1.25x -> 1.0x` 精确数值格式）并修正底部控制栏弹窗菜单向上锚定坐标，消除遮挡按钮现象。
 - **[v1.1.6](../../releases/tag/v1.1.6)**：双擎字幕兼容性全面升级——`.ass / .ssa` 默认启用 `原版特效`（`libass` 原生渲染 + 苹方字体映射），支持一键切换 `极简重排`（AST 级剥离 `\p1` 矢量绘图坐标与残损半截标签、分离 `\an8` 顶部注释）并全局自动记忆上次使用的模式；新增暂停态 0ms 刷新、残缺分段字幕智能降权提示及面板内免关菜单时间轴微调（快捷键 `Z / X`）。
 - **[v1.1.5](../../releases/tag/v1.1.5)**：新增多源免配置「在线搜索字幕」能力——支持播放页（快捷键 `S` / 字幕菜单）与详情页并发检索云端智能字幕库、OpenSubtitles、Emby 远程字幕及可选伪射手网（Assrt）源，支持时长吻合标记、ZIP 自动解包、`GB18030/Big5/UTF-16` 自动转码 UTF-8 与按影片持久化记忆。

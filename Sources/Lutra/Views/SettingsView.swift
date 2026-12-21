@@ -14,6 +14,11 @@ struct SettingsView: View {
     @ViewState private var didClearCacheToast: Bool = false
     @ViewState private var assrtTokenInput: String = ""
     @ViewState private var didSaveAssrtTokenToast: Bool = false
+    @ViewState private var isCheckingUpdate: Bool = false
+    @ViewState private var updateStatusText: String? = nil
+    @ViewState private var latestReleaseURL: URL? = nil
+
+    private static let currentAppVersion = "1.2.0"
 
     var body: some View {
         ZStack {
@@ -546,7 +551,7 @@ struct SettingsView: View {
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
-                    // 6. Lutra 1.1 Brand Footer
+                    // 6. Lutra 1.2 Brand Footer & One-Click GitHub Update Checker
                     HStack(spacing: 12) {
                         Image(nsImage: NSApplication.shared.applicationIconImage)
                             .resizable()
@@ -557,12 +562,59 @@ struct SettingsView: View {
                             Text("Lutra")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.92))
-                            Text("Version 1.1.8  ·  Native Liquid Glass Cinema")
+                            Text("Version \(Self.currentAppVersion)  ·  Native Liquid Glass Cinema")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.45))
                         }
 
                         Spacer()
+
+                        if let releaseURL = latestReleaseURL, let status = updateStatusText {
+                            Button {
+                                NSWorkspace.shared.open(releaseURL)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(status)
+                                        .font(.system(size: 12, weight: .bold))
+                                }
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 6.5)
+                                .background(Color.white.opacity(0.95), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            if let status = updateStatusText {
+                                Text(status)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.62))
+                            }
+
+                            Button {
+                                Task { await checkForGitHubUpdate() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isCheckingUpdate {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    Text("检查更新")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 6.5)
+                                .liquidGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isCheckingUpdate)
+                        }
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 12)
@@ -588,5 +640,59 @@ struct SettingsView: View {
             return String(format: "%.2f GB", mb / 1024.0)
         }
         return String(format: "%.1f MB", mb)
+    }
+
+    private struct GitHubLatestReleaseDTO: Decodable {
+        struct Asset: Decodable {
+            let name: String?
+            let browser_download_url: String?
+        }
+        let tag_name: String?
+        let html_url: String?
+        let assets: [Asset]?
+    }
+
+    private func checkForGitHubUpdate() async {
+        guard let apiURL = URL(string: "https://api.github.com/repos/wenxiaoa/Lutra/releases/latest") else { return }
+        isCheckingUpdate = true
+        defer { isCheckingUpdate = false }
+
+        var req = URLRequest(url: apiURL)
+        req.timeoutInterval = 8
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+
+        guard let (data, res) = try? await URLSession.shared.data(for: req),
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let release = try? JSONDecoder().decode(GitHubLatestReleaseDTO.self, from: data),
+              let rawTag = release.tag_name else {
+            updateStatusText = "暂时无法连接更新源"
+            return
+        }
+
+        let cleanRemote = rawTag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        if Self.isVersion(cleanRemote, newerThan: Self.currentAppVersion) {
+            let dmgURLString = release.assets?.first(where: { ($0.name ?? "").lowercased().hasSuffix(".dmg") })?.browser_download_url
+                ?? release.html_url
+            if let str = dmgURLString, let url = URL(string: str) {
+                latestReleaseURL = url
+                updateStatusText = "下载新版 v\(cleanRemote)"
+            }
+        } else {
+            latestReleaseURL = nil
+            updateStatusText = "已是最新版本"
+        }
+    }
+
+    private static func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        let rParts = remote.split(separator: ".").map { Int($0) ?? 0 }
+        let lParts = local.split(separator: ".").map { Int($0) ?? 0 }
+        let count = max(rParts.count, lParts.count)
+        for i in 0..<count {
+            let rv = i < rParts.count ? rParts[i] : 0
+            let lv = i < lParts.count ? lParts[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
     }
 }

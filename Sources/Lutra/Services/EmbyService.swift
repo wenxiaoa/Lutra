@@ -82,7 +82,7 @@ final class EmbyService: ObservableObject {
     let deviceId: String
     private let session: URLSession
 
-    private let standardItemFields = "Overview,OriginalTitle,ProviderIds,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
+    private let standardItemFields = "Overview,OriginalTitle,ProviderIds,Chapters,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
 
     var isLoggedIn: Bool {
         !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty
@@ -974,6 +974,32 @@ final class EmbyService: ObservableObject {
         await fetchItems(
             path: "/Items/\(itemId)/Similar?UserId=\(userId)&Limit=14&Fields=Overview,PrimaryImageAspectRatio,ProductionYear,CommunityRating"
         )
+    }
+
+    func fetchCollectionItems(boxSetId: String) async -> [EmbyItem] {
+        let path = "/Users/\(userId)/Items?ParentId=\(boxSetId)&SortBy=ProductionYear,PremiereDate,SortName&SortOrder=Ascending&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+        let children = await fetchItems(path: path)
+        return children.map { overlayFreshLocalProgress(on: $0) }
+    }
+
+    func bifTrickplayURLs(itemId: String, mediaSourceId: String?) -> [URL] {
+        var urls: [URL] = []
+        for width in [320, 240] {
+            var path = "/Videos/\(itemId)/index.bif?Width=\(width)&api_key=\(accessToken)"
+            if let msId = mediaSourceId, !msId.isEmpty,
+               let encoded = msId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                path += "&MediaSourceId=\(encoded)"
+            }
+            if let u = endpointURL(path) {
+                urls.append(u)
+            }
+        }
+        return urls
+    }
+
+    func chapterImageURL(itemId: String, chapterIndex: Int, imageTag: String?, maxWidth: Int = 360) -> URL? {
+        guard let tag = imageTag, !tag.isEmpty else { return nil }
+        return endpointURL("/Items/\(itemId)/Images/Chapter/\(chapterIndex)?maxWidth=\(maxWidth)&quality=84&tag=\(tag)")
     }
 
     func search(query: String) async -> [EmbyItem] {

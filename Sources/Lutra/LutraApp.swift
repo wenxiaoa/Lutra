@@ -89,6 +89,13 @@ struct LutraApp: App {
                     NotificationCenter.default.post(name: .embyOpenSearch, object: nil)
                 }
                 .keyboardShortcut("f", modifiers: [.command])
+
+                Divider()
+
+                Button("返回上一级") {
+                    NotificationCenter.default.post(name: .embyNavigateBack, object: nil)
+                }
+                .keyboardShortcut("[", modifiers: [.command])
             }
         }
     }
