@@ -154,19 +154,22 @@ final class TrickplayController: ObservableObject {
         }
     }
 
-    private nonisolated static func downloadAndParseBIF(urls: [URL], headers: [String: String]) async -> BIFArchive? {
+    private nonisolated static let sharedBIFSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 8
         cfg.timeoutIntervalForResource = 18
-        let session = URLSession(configuration: cfg)
+        cfg.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: cfg)
+    }()
 
+    private nonisolated static func downloadAndParseBIF(urls: [URL], headers: [String: String]) async -> BIFArchive? {
         for url in urls {
             if Task.isCancelled { return nil }
             var req = URLRequest(url: url)
             for (k, v) in headers {
                 req.setValue(v, forHTTPHeaderField: k)
             }
-            guard let (data, res) = try? await session.data(for: req),
+            guard let (data, res) = try? await sharedBIFSession.data(for: req),
                   let http = res as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
                   let parsed = BIFArchive.parse(data) else {

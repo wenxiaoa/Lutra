@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.2.1-white?style=flat-square" alt="v1.2.1" />
+    <img src="https://img.shields.io/badge/Version-v1.2.2-white?style=flat-square" alt="v1.2.2" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
@@ -59,6 +59,9 @@
 | `→`（长按不放） | 临时 `2.0x` 倍速快进（松手自动恢复原倍速） |
 | 触控板双指上下滑动 / `↑` `↓` | 平滑无级调节播放器音量（最高 `130%` 增益，附悬浮音量胶囊提示） |
 | `P` | 进入 / 退出全桌面置顶悬浮小窗（Mini Player PiP） |
+| `M` | 一键静音 / 恢复静音前音量 |
+| `C` | 循环切换当前片源字幕轨（并自动按剧集记忆） |
+| `,` / `.` | 暂停并逐帧后退 / 逐帧前进 |
 | `S` | 播放页打开 / 关闭「在线搜索字幕」悬浮面板 |
 | `Z` / `X`（加 `Shift` 步进 `0.5s`） | 实时微调字幕时间轴同步（`-0.1s` / `+0.1s`） |
 | `F` / 双击画面 | 进入 / 退出 macOS 原生全屏 |
@@ -72,7 +75,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.2.1-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.2.2-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -91,7 +94,7 @@ git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.2.1-arm64.dmg`。
+编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.2.2-arm64.dmg`。
 
 ---
 
@@ -120,6 +123,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
+- **[v1.2.2](../../releases/tag/v1.2.2)**：架构模块化重构与观影细节精修版——① 修复控制栏自动隐藏（`showHUD == false`）期间直接按 `Esc` / `⌘+Q` 或自动切集时读取到冻结进度的问题（引入 `accuratePlaybackTime` 全链路实时校准）；② 修复 `Trickplay` 会话泄漏并将退出播放后的首页刷新精简为仅刷新「继续观看 / 待看」（减少 85% 冗余网络请求）；③ 剧集详情页新增**整季一键标记已观看 / 未观看**与**按剧集自动记忆多版本片源规格（如 4K DoVi vs 1080p）**；④ 优化系列电影连播时的「下一部 / 系列合集」专属文案、对齐 `AVPlayer` 模式跳过片头/滚轮音量/完播连播能力、新增 `M` 静音 / `C` 循环切字幕 / `, .` 逐帧步进快捷键，并将播放页与服务层拆分为高内聚模块化源码结构。
 - **[v1.2.1](../../releases/tag/v1.2.1)**：全局状态同步与系列电影智能合集升级版——① 修复部分 Emby 服务端在首页 `/Items/Latest` 及批量列表接口开启全局 CDN 缓存并归零 `UserData` 导致已看/已收藏影片在首页右键菜单仍显示「标记为已观看 / 加入收藏」的问题，新增按账号持久化的全局响应式 `UserData` 覆盖层、首页并发收藏同步、悬停防抖单条目状态静默校准与跨视图 0ms 乐观联动；② 针对未配置服务端 `BoxSet` 合集的片库，新增**单部电影详情页「同系列电影合集」智能聚合**（如进入《钢铁侠》自动按上映年份聚合展示《钢铁侠 1 / 2 / 3》、《指环王》三部曲、《哈利·波特》全系列，精准剔除动画衍生番外与幕后花絮并支持系列连播）。
 - **[v1.2.0](../../releases/tag/v1.2.0)**：观影闭环与进阶交互大版本——新增进度条 BIF / 章节画面缩略图悬停预览与章节刻度锚点、对接 Emby `IntroStart / IntroEnd / CreditsStart` 片头片尾标记并支持按剧集自定义/自动跳片头与提前切集、按剧集（`SeriesId`）跨次自动记忆倍速/音轨/字幕偏好与延迟、首页/搜索/收藏直点单集自动补全同季选集队列、重构分层保活导航栈实现返回片库 0ms 原地保留滚动位置（新增 `⌘+[` 与鼠标侧键返回）、完整支持 `BoxSet` 电影合集详情页顺序连播，并在设置页加入一键检查更新。
 - **[v1.1.8](../../releases/tag/v1.1.8)**：精简播放倍速菜单（`2.0x -> 1.75x -> 1.5x -> 1.25x -> 1.0x` 精确数值格式）并修正底部控制栏弹窗菜单向上锚定坐标，消除遮挡按钮现象。

@@ -13,6 +13,7 @@ struct SeriesPlaybackProfile: Codable, Equatable {
     var customIntroEndSeconds: Double?
     var customOutroLeadSeconds: Double?
     var autoSkipIntro: Bool?
+    var preferredVideoSpecSignature: String?
     var updatedAt: Date = Date()
 }
 

@@ -682,6 +682,46 @@ struct EmbyMediaSource: Codable, Identifiable, Hashable {
     var displayLabel: String {
         richValuesSummary()
     }
+
+    /// Compact resolution + dynamic-range signature (e.g. "4K-DOVI", "4K-HDR", "1080P-SDR") for per-series multi-version memory
+    var qualitySpecSignature: String {
+        guard let video = MediaStreams?.first(where: { $0.Type == "Video" }) else {
+            return rawFileName.uppercased().contains("2160") || rawFileName.uppercased().contains("4K") ? "4K-SDR" : "1080P-SDR"
+        }
+        let w = video.Width ?? 0
+        let h = video.Height ?? 0
+        let resTier: String = {
+            if w >= 3800 || h >= 2100 { return "4K" }
+            if w >= 1900 || h >= 1000 { return "1080P" }
+            if w >= 1200 || h >= 700 { return "720P" }
+            return "SD"
+        }()
+        let rangeRaw = (video.VideoRangeType ?? video.VideoRange ?? "").uppercased()
+        let titleRaw = (video.DisplayTitle ?? "").uppercased()
+        let rangeTier: String = {
+            if rangeRaw.contains("DOVI") || titleRaw.contains("DOLBY VISION") || titleRaw.contains("DOVI") {
+                return "DOVI"
+            }
+            if rangeRaw.contains("HDR10+") { return "HDR10+" }
+            if rangeRaw.contains("HDR") || rangeRaw.contains("HLG") || titleRaw.contains("HDR") {
+                return "HDR"
+            }
+            return "SDR"
+        }()
+        return "\(resTier)-\(rangeTier)"
+    }
+
+    static func preferredSource(in sources: [EmbyMediaSource], matchingSignature signature: String?) -> EmbyMediaSource? {
+        guard let sig = signature, !sig.isEmpty, sources.count > 1 else { return nil }
+        if let exact = sources.first(where: { $0.qualitySpecSignature == sig }) {
+            return exact
+        }
+        if let resPrefix = sig.split(separator: "-").first.map(String.init), !resPrefix.isEmpty,
+           let sameRes = sources.first(where: { $0.qualitySpecSignature.hasPrefix("\(resPrefix)-") }) {
+            return sameRes
+        }
+        return nil
+    }
 }
 
 struct EmbyMediaStream: Codable, Hashable, Identifiable {

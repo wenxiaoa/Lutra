@@ -18,7 +18,7 @@ struct SettingsView: View {
     @ViewState private var updateStatusText: String? = nil
     @ViewState private var latestReleaseURL: URL? = nil
 
-    private static let currentAppVersion = "1.2.1"
+    private static let currentAppVersion = "1.2.2"
 
     var body: some View {
         ZStack {

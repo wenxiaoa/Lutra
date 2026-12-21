@@ -771,6 +771,11 @@ final class MPVPlayerController: ObservableObject {
     private var latestRawSubAss: String = ""
     private var isShutDown = false
 
+    /// Always returns the real-time playback position even while HUD telemetry updates are suspended (`showHUD == false`).
+    var accuratePlaybackTime: Double {
+        latestSilentTimePos > 0 ? latestSilentTimePos : timeline.currentTime
+    }
+
     init() {
         let savedVol = UserDefaults.standard.object(forKey: "emby_player_volume") as? Double ?? 100.0
         let savedScale = UserDefaults.standard.object(forKey: "emby_sub_scale") as? Double ?? 1.0
@@ -830,6 +835,13 @@ final class MPVPlayerController: ObservableObject {
         hasFirstFrame = false
         didReachEOF = false
         playerError = nil
+        let initialTime = max(startSeconds, 0)
+        latestSilentTimePos = initialTime
+        latestSilentCachedUntil = initialTime
+        latestSilentCacheSpeed = 0
+        timeline.currentTime = initialTime
+        timeline.cachedUntilTime = initialTime
+        timeline.cacheSpeedBytesPerSec = 0
         latestRawSubPlain = ""
         latestRawSubAss = ""
         subtitleState.bottomLines = []
@@ -905,14 +917,51 @@ final class MPVPlayerController: ObservableObject {
 
     func seekAbsolute(to seconds: Double) {
         let clamped = max(seconds, 0)
+        latestSilentTimePos = clamped
         timeline.currentTime = clamped
         engine.command(["seek", String(format: "%.2f", clamped), "absolute"])
     }
 
     func seekRelative(by delta: Double) {
-        let target = max(timeline.currentTime + delta, 0)
+        let target = max(accuratePlaybackTime + delta, 0)
+        latestSilentTimePos = target
         timeline.currentTime = target
         engine.command(["seek", String(format: "%.2f", delta), "relative"])
+    }
+
+    func stepFrame(forward: Bool) {
+        if isPlaying {
+            isPlaying = false
+        }
+        engine.command([forward ? "frame-step" : "frame-back-step"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            self?.attachedBridge?.markForceRedraw()
+        }
+    }
+
+    /// Cycles through `关闭 -> Track 1 -> Track 2 -> ... -> 关闭` and returns the active track label for HUD feedback.
+    func cycleSubtitleTrack() -> (selectedTrack: MPVTrackItem?, toastMessage: String) {
+        guard !subtitleTracks.isEmpty else {
+            return (nil, "当前片源无可用字幕轨")
+        }
+        if selectedSubtitleId <= 0 {
+            let first = subtitleTracks[0]
+            selectSubtitleTrack(id: first.id)
+            return (first, "字幕：\(first.displayLabel)")
+        }
+        if let idx = subtitleTracks.firstIndex(where: { $0.id == selectedSubtitleId }) {
+            if idx + 1 < subtitleTracks.count {
+                let next = subtitleTracks[idx + 1]
+                selectSubtitleTrack(id: next.id)
+                return (next, "字幕：\(next.displayLabel)")
+            } else {
+                selectSubtitleTrack(id: 0)
+                return (nil, "字幕：已关闭")
+            }
+        }
+        let first = subtitleTracks[0]
+        selectSubtitleTrack(id: first.id)
+        return (first, "字幕：\(first.displayLabel)")
     }
 
     func setVolume(_ vol: Double) {

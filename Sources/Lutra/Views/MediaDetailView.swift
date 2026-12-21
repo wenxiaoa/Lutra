@@ -56,6 +56,12 @@ struct MediaDetailView: View {
         return item
     }
 
+    private var activeSeriesId: String? {
+        if item.isSeries { return item.Id }
+        if item.isEpisode { return item.SeriesId }
+        return nil
+    }
+
     private var availableSources: [EmbyMediaSource] {
         streamTargetItem.MediaSources ?? []
     }
@@ -65,6 +71,10 @@ struct MediaDetailView: View {
         if let wanted = selectedMediaSourceId,
            let found = availableSources.first(where: { $0.Id == wanted }) {
             return found
+        }
+        let rememberedSig = SeriesPlaybackMemoryStore.shared.profile(for: activeSeriesId)?.preferredVideoSpecSignature
+        if let preferred = EmbyMediaSource.preferredSource(in: availableSources, matchingSignature: rememberedSig) {
+            return preferred
         }
         return availableSources.first
     }
@@ -575,6 +585,11 @@ struct MediaDetailView: View {
                                     checked: src.Id == activeMediaSource?.Id
                                 ) {
                                     selectedMediaSourceId = src.Id
+                                    if let sid = activeSeriesId {
+                                        SeriesPlaybackMemoryStore.shared.update(for: sid) {
+                                            $0.preferredVideoSpecSignature = src.qualitySpecSignature
+                                        }
+                                    }
                                     syncDefaultTracks(for: src)
                                 }
                             }
@@ -883,6 +898,22 @@ struct MediaDetailView: View {
                                         Task { await loadEpisodes(seriesId: seriesId, seasonId: season.Id) }
                                     }
                                 )
+                                .contextMenu {
+                                    Button {
+                                        Task {
+                                            await markWholeSeasonPlayed(seriesId: seriesId, season: season, played: true)
+                                        }
+                                    } label: {
+                                        Label("标记\(season.Name)为已观看", systemImage: "checkmark.circle")
+                                    }
+                                    Button {
+                                        Task {
+                                            await markWholeSeasonPlayed(seriesId: seriesId, season: season, played: false)
+                                        }
+                                    } label: {
+                                        Label("标记\(season.Name)为未观看", systemImage: "eye.slash")
+                                    }
+                                }
                             }
                         }
                         .padding(4)
@@ -900,10 +931,40 @@ struct MediaDetailView: View {
 
                 Spacer()
 
-                if !episodes.isEmpty {
-                    Text("\(episodes.count) 集")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.5))
+                if !episodes.isEmpty, let seriesId = item.isSeries ? item.Id : item.SeriesId {
+                    let allCurrentPlayed = episodes.allSatisfy { emby.isEffectivelyPlayed($0) }
+                    let currentSeasonObj = seasons.first(where: { $0.Id == selectedSeasonId }) ?? seasons.first
+                    HStack(spacing: 5) {
+                        Text("\(episodes.count) 集")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.56))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.05), in: Capsule())
+                    .appKitPopUpMenu(tooltip: "本季观看状态", direction: .below) { builder in
+                        let seasonLabel = currentSeasonObj?.Name ?? "本季"
+                        builder.addItem(
+                            title: "标记\(seasonLabel)全部为已观看",
+                            checked: allCurrentPlayed,
+                            symbolName: "checkmark.circle"
+                        ) {
+                            Task {
+                                await markWholeSeasonPlayed(seriesId: seriesId, season: currentSeasonObj, played: true)
+                            }
+                        }
+                        builder.addItem(
+                            title: "标记\(seasonLabel)全部为未观看",
+                            checked: false,
+                            symbolName: "eye.slash"
+                        ) {
+                            Task {
+                                await markWholeSeasonPlayed(seriesId: seriesId, season: currentSeasonObj, played: false)
+                            }
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 44)
@@ -1051,9 +1112,11 @@ struct MediaDetailView: View {
     private func loadFullDetails() async {
         if let full = await emby.fetchItemDetail(itemId: initialItem.Id) {
             self.item = full
-            if let firstSrc = full.MediaSources?.first {
-                self.selectedMediaSourceId = firstSrc.Id
-                syncDefaultTracks(for: firstSrc)
+            if let sources = full.MediaSources, !sources.isEmpty {
+                let rememberedSig = SeriesPlaybackMemoryStore.shared.profile(for: activeSeriesId)?.preferredVideoSpecSignature
+                let chosen = EmbyMediaSource.preferredSource(in: sources, matchingSignature: rememberedSig) ?? sources[0]
+                self.selectedMediaSourceId = chosen.Id
+                syncDefaultTracks(for: chosen)
             }
         }
 
@@ -1103,6 +1166,28 @@ struct MediaDetailView: View {
         isLoadingEpisodes = true
         self.episodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: seasonId)
         isLoadingEpisodes = false
+    }
+
+    private func markWholeSeasonPlayed(seriesId: String, season: EmbyItem?, played: Bool) async {
+        let targetSeasonId = season?.Id ?? selectedSeasonId
+        let targetEpisodes: [EmbyItem]
+        if targetSeasonId == selectedSeasonId && !episodes.isEmpty {
+            targetEpisodes = episodes
+        } else {
+            targetEpisodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: targetSeasonId)
+        }
+        let epIds = targetEpisodes.map(\.Id)
+        _ = await emby.setSeasonPlayed(
+            seasonId: targetSeasonId,
+            episodeIds: epIds,
+            played: played
+        )
+        if targetSeasonId == selectedSeasonId {
+            self.episodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: selectedSeasonId)
+        }
+        if let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+            self.item = refreshed
+        }
     }
 }
 

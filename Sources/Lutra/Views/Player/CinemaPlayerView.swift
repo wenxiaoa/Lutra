@@ -136,7 +136,6 @@ private final class InteractionClock {
     }
 
     /// Ground-truth AppKit physical cursor check in `"PlayerRootSpace"` top-down coordinates.
-    /// Works 100% even when cursor is stationary as HUD appears beneath it or hovering over native NSPopUpButton menus!
     func evaluateCursorState(
         hasStatsCard: Bool,
         hasDrawer: Bool,
@@ -186,11 +185,6 @@ private final class InteractionClock {
 }
 
 // MARK: - Apple HIG Native Liquid Glass Cinema Player
-// Features:
-// 1. Hard Viewport Geometry Lock (zero off-screen button overflow at any window size/aspect ratio)
-// 2. Two-Zone Intent Wake (upper 75% wakes top bar only without disturbing subtitles; bottom 25% / click / keys wake pod)
-// 3. Pixel-Exact Dynamic `sub-pos` (computed from live viewport height, integer-deduplicated & resize-debounced)
-// 4. Zero-Latency Local Progress Snapshot Sync & Same-Series Cross-Episode Speed/Track Inheritance
 
 struct CinemaPlayerView: View {
     let request: PlaybackLaunchRequest
@@ -204,7 +198,9 @@ struct CinemaPlayerView: View {
     @ObservedObject private var seriesMemory = SeriesPlaybackMemoryStore.shared
     @ViewState private var avPlayer: AVPlayer?
     @ViewState private var avTimeObserver: Any?
+    @ViewState private var avEndObserver: NSObjectProtocol?
     @ViewState private var avRate: Double = 1.0
+    @ViewState private var avVolume: Double = 100.0
     @ViewState private var useAVPlayerMode: Bool = false
 
     @ViewState private var resolvedStream: ResolvedPlaybackStream?
@@ -267,12 +263,24 @@ struct CinemaPlayerView: View {
         useAVPlayerMode ? avIsPlaying : mpvController.isPlaying
     }
 
+    private var activeCurrentTime: Double {
+        useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.accuratePlaybackTime
+    }
+
+    private var activeVolumePercentage: Double {
+        useAVPlayerMode ? avVolume : mpvController.volume
+    }
+
     private var effectiveEpisodeQueue: [EmbyItem] {
         !resolvedEpisodeQueue.isEmpty ? resolvedEpisodeQueue : request.episodeQueue
     }
 
     private var hasEpisodeList: Bool {
         effectiveEpisodeQueue.count > 1
+    }
+
+    private var isMovieCollectionQueue: Bool {
+        effectiveEpisodeQueue.first?.isMovie == true
     }
 
     private var nextEpisodeInQueue: EmbyItem? {
@@ -361,7 +369,7 @@ struct CinemaPlayerView: View {
         return nil
     }
 
-    /// Detects Credits / Outro start timestamp for surfacing the "Next Episode" prompt early during ending credits
+    /// Detects Credits / Outro start timestamp for surfacing the "Next Episode / Next Movie" prompt early during ending credits
     private func resolvedOutroStartSeconds(totalDuration: Double) -> Double {
         guard totalDuration > 180 else { return max(totalDuration - 20, 0) }
 
@@ -396,7 +404,6 @@ struct CinemaPlayerView: View {
     }
 
     var body: some View {
-        // Top-level GeometryReader locks EVERY subview strictly inside physical window bounds!
         GeometryReader { viewport in
             let vw = max(viewport.size.width, 320)
             let vh = max(viewport.size.height, 200)
@@ -408,9 +415,6 @@ struct CinemaPlayerView: View {
                 streamError == nil && mpvController.playerError == nil
             let effectiveBottomPodVisible = showHUD && isVideoReady
 
-            // Apple TV / Infuse Synchronized Bottom Stack Geometry:
-            // Idle: subtitles sit cleanly at bottom (24pt / 28pt, or 14pt in Mini Player).
-            // Active: control pod sits at bottom and smoothly lifts subtitles to `podTop + 14pt` on the exact same curve!
             let idleSubtitleBottom: CGFloat = (isCompactMini ? 14 : (isWindowFullscreen ? 28 : 24)) +
                 (isCompactMini ? 0 : CGFloat(mpvController.subtitleExtraLiftPt))
             let liftedSubtitleBottom: CGFloat = max(measuredPodTotalHeight + (isCompactMini ? 10 : 16), idleSubtitleBottom)
@@ -461,7 +465,7 @@ struct CinemaPlayerView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
-                // 2. Pre-Roll Startup Curtain (Strictly Clipped to Viewport Size so .fill Artwork NEVER Overflows!)
+                // 2. Pre-Roll Startup Curtain
                 let isPreRollActive = streamError == nil && mpvController.playerError == nil &&
                     (isResolvingStream || (!useAVPlayerMode && !mpvController.hasFirstFrame))
                 StartupPreRollCurtain(
@@ -483,7 +487,7 @@ struct CinemaPlayerView: View {
                         .allowsHitTesting(false)
                 }
 
-                // 4. Top-Center Transient Pills (Hold-to-2x Speed · Scroll Volume · Subtitle Loaded · Silent Reconnect)
+                // 4. Top-Center Transient Pills (Hold-to-2x Speed · Scroll/Mute Volume · Subtitle/Frame Step · Silent Reconnect)
                 if isHoldingFastForward || showVolumeToast || isAutoReconnecting || subtitleToastText != nil {
                     VStack(spacing: 8) {
                         if isAutoReconnecting {
@@ -526,7 +530,7 @@ struct CinemaPlayerView: View {
                             .liquidGlassCapsule()
                             .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
                         } else if showVolumeToast {
-                            let volInt = Int(round(mpvController.volume))
+                            let volInt = Int(round(activeVolumePercentage))
                             let icon = volInt <= 1 ? "speaker.slash.fill" : (volInt < 45 ? "speaker.wave.1.fill" : "speaker.wave.2.fill")
                             HStack(spacing: 7) {
                                 Image(systemName: icon)
@@ -591,7 +595,7 @@ struct CinemaPlayerView: View {
                     .liquidGlassRounded(cornerRadius: 24)
                 }
 
-                // 6. Contextual Bottom-Right Single Action Anchor (Skip Intro OR Next Episode)
+                // 6. Contextual Bottom-Right Single Action Anchor (Skip Intro OR Next Episode / Next Movie)
                 if streamError == nil && mpvController.playerError == nil {
                     VStack {
                         Spacer()
@@ -611,7 +615,7 @@ struct CinemaPlayerView: View {
                     .frame(width: vw, height: vh)
                 }
 
-                // 6B. Native SwiftUI Dual-Slot Subtitle Layer (Top Annotations + Synchronously Lifted Bottom Dialogue)
+                // 6B. Native SwiftUI Dual-Slot Subtitle Layer
                 if streamError == nil && mpvController.playerError == nil {
                     VStack(spacing: 0) {
                         AppleTVTopAnnotationSubtitleOverlay(
@@ -640,7 +644,7 @@ struct CinemaPlayerView: View {
                     .allowsHitTesting(false)
                 }
 
-                // 7. Floating Right-Side Drawers (Episode Picker OR Online Subtitle Search)
+                // 7. Floating Right-Side Drawers (Episode/Collection Picker OR Online Subtitle Search)
                 if showSubtitleSearchDrawer && !isCompactMini {
                     HStack {
                         Spacer()
@@ -711,13 +715,13 @@ struct CinemaPlayerView: View {
                         isInfoCardVisible: showHUD && isVideoReady && showPlaybackStats && !isCompactMini,
                         isCompactMini: isCompactMini
                     )
-                        .opacity(showHUD ? 1.0 : 0.0)
-                        .offset(y: showHUD ? 0 : -6)
-                        .allowsHitTesting(showHUD)
-                        .animation(
-                            showHUD ? .easeOut(duration: 0.32) : .easeInOut(duration: 0.50),
-                            value: showHUD
-                        )
+                    .opacity(showHUD ? 1.0 : 0.0)
+                    .offset(y: showHUD ? 0 : -6)
+                    .allowsHitTesting(showHUD)
+                    .animation(
+                        showHUD ? .easeOut(duration: 0.32) : .easeInOut(duration: 0.50),
+                        value: showHUD
+                    )
 
                     Spacer(minLength: 0)
 
@@ -735,6 +739,7 @@ struct CinemaPlayerView: View {
                             seriesId: item.isEpisode ? item.SeriesId : nil,
                             seriesProfile: item.isEpisode ? seriesMemory.profile(for: item.SeriesId) : nil,
                             hasEpisodeList: hasEpisodeList,
+                            isMovieCollectionQueue: isMovieCollectionQueue,
                             showEpisodeDrawer: $showEpisodeDrawer,
                             showPlaybackStats: $showPlaybackStats,
                             preMuteVolumeProvider: { clock.preMuteVolume },
@@ -808,7 +813,7 @@ struct CinemaPlayerView: View {
         }
         .onChange(of: isCurrentlyPlaying) { _, playing in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
-            let curPos = useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.timeline.currentTime
+            let curPos = activeCurrentTime
             let dur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
             let rate = useAVPlayerMode ? avRate : mpvController.playbackSpeed
             NowPlayingManager.shared.updateProgress(duration: dur, elapsed: curPos, rate: rate, isPlaying: playing)
@@ -823,8 +828,7 @@ struct CinemaPlayerView: View {
         .onChange(of: mpvController.playerError) { _, newErr in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
             guard let newErr, !newErr.isEmpty else { return }
-            // Automatic silent reconnect on mid-movie transient proxy/CDN drop (up to 2 attempts)
-            if mpvController.timeline.currentTime > 3 && autoReconnectCount < 2 {
+            if mpvController.accuratePlaybackTime > 3 && autoReconnectCount < 2 {
                 autoReconnectCount += 1
                 isAutoReconnecting = true
                 mpvController.playerError = nil
@@ -865,8 +869,11 @@ struct CinemaPlayerView: View {
             MiniPlayerWindowCoordinator.isTransitioningEpisode = false
             ImagePipeline.shared.trimMemoryCache()
             isWindowFullscreen = NSApplication.shared.keyWindow?.styleMask.contains(.fullScreen) == true
-            selectedMediaSourceId = request.mediaSourceId ?? request.item.MediaSources?.first?.Id
+            selectedMediaSourceId = request.mediaSourceId
             useAVPlayerMode = (emby.enginePreference == .nativeAVKit)
+            let savedVol = UserDefaults.standard.object(forKey: "emby_player_volume") as? Double ?? 100.0
+            avVolume = min(max(savedVol, 0), 100)
+            clock.preMuteVolume = max(mpvController.volume, 50)
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
 
             let rememberedSeriesProfile = request.item.isEpisode ? seriesMemory.profile(for: request.item.SeriesId) : nil
@@ -937,7 +944,7 @@ struct CinemaPlayerView: View {
         }
     }
 
-    // MARK: - Top Bar: Left Back + Title | Top-Right 3-Tier Floating Playback Info Card (Generous Edge Margins!)
+    // MARK: - Top Bar: Left Back + Title | Top-Right 3-Tier Floating Playback Info Card
 
     private func topOverlayBar(isInfoCardVisible: Bool, isCompactMini: Bool) -> some View {
         HStack(alignment: .top, spacing: 16) {
@@ -1013,7 +1020,6 @@ struct CinemaPlayerView: View {
                 )
             }
         }
-        // Generous edge margins in Windowed, Maximized Windowed, Fullscreen, and Mini-Player PiP modes:
         .padding(.horizontal, isCompactMini ? 16 : (isWindowFullscreen ? 38 : 34))
         .padding(.top, isCompactMini ? 14 : (isWindowFullscreen ? 52 : 48))
         .padding(.bottom, isCompactMini ? 12 : 22)
@@ -1032,6 +1038,7 @@ struct CinemaPlayerView: View {
     @ViewBuilder
     private var contextualBottomRightAction: some View {
         if showUpNextPill && !dismissedUpNextPrompt, let nextEp = nextEpisodeInQueue {
+            let prefixLabel = nextEp.isMovie ? "下一部" : "下一集"
             HStack(spacing: 10) {
                 Button {
                     switchToEpisode(nextEp)
@@ -1043,7 +1050,7 @@ struct CinemaPlayerView: View {
                         .frame(width: 54, height: 30)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                        Text("下一集 · \(nextEp.episodeShortCode ?? nextEp.Name)")
+                        Text("\(prefixLabel) · \(nextEp.episodeShortCode ?? nextEp.Name)")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
@@ -1078,10 +1085,14 @@ struct CinemaPlayerView: View {
             .liquidGlassCapsule(interactive: true)
             .shadow(color: .black.opacity(0.45), radius: 14, y: 5)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
-        } else if let introEnd = activeIntroEndSeconds, !dismissedIntroSkip, !useAVPlayerMode {
+        } else if let introEnd = activeIntroEndSeconds, !dismissedIntroSkip {
             Button {
                 wakeFullHUD()
-                mpvController.seekAbsolute(to: introEnd)
+                if useAVPlayerMode, let p = avPlayer {
+                    p.seek(to: CMTime(seconds: introEnd, preferredTimescale: 600))
+                } else {
+                    mpvController.seekAbsolute(to: introEnd)
+                }
                 dismissedIntroSkip = true
             } label: {
                 HStack(spacing: 6) {
@@ -1114,13 +1125,17 @@ struct CinemaPlayerView: View {
         if fullDetailItem == nil && request.item.MediaSources == nil {
             if let det = await emby.fetchItemDetail(itemId: request.item.Id) {
                 self.fullDetailItem = det
-                if self.selectedMediaSourceId == nil {
-                    self.selectedMediaSourceId = det.MediaSources?.first?.Id
-                }
             }
         }
 
-        let currentPos = mpvController.timeline.currentTime
+        // Apply per-series remembered multi-version video quality spec if user hasn't locked a specific MediaSourceId
+        if self.selectedMediaSourceId == nil, let sources = item.MediaSources, !sources.isEmpty {
+            let rememberedSig = item.isEpisode ? seriesMemory.profile(for: item.SeriesId)?.preferredVideoSpecSignature : nil
+            let chosen = EmbyMediaSource.preferredSource(in: sources, matchingSignature: rememberedSig) ?? sources[0]
+            self.selectedMediaSourceId = chosen.Id
+        }
+
+        let currentPos = activeCurrentTime
         let resumeTarget: Double = {
             if preserveCurrentPosition && currentPos > 3 {
                 return currentPos
@@ -1262,7 +1277,7 @@ struct CinemaPlayerView: View {
         let startTicks = Int64(resumeTarget * 10_000_000)
         hasReportedStart = true
 
-        // Register Cmd+Q safe termination flush hook
+        // Register Cmd+Q safe termination flush hook (uses accuratePlaybackTime even when HUD is hidden!)
         let capturedItem = item
         let capturedMsId = resolved.mediaSource?.Id ?? selectedMediaSourceId
         let capturedPsId = resolved.playSessionId
@@ -1275,7 +1290,7 @@ struct CinemaPlayerView: View {
             playSessionId: capturedPsId,
             hasReportedStart: { true },
             currentPositionProvider: { [weak mpvRef, weak capturedAV] in
-                let pos = isAV ? (capturedAV?.currentTime().seconds ?? 0) : (mpvRef?.timeline.currentTime ?? 0)
+                let pos = isAV ? (capturedAV?.currentTime().seconds ?? 0) : (mpvRef?.accuratePlaybackTime ?? 0)
                 let dur = (mpvRef?.timeline.duration ?? 0) > 0 ? (mpvRef?.timeline.duration ?? 0) : capturedItem.durationSeconds
                 return (pos, dur)
             },
@@ -1285,7 +1300,6 @@ struct CinemaPlayerView: View {
             }
         )
 
-        // Activate macOS System Media Center (AirPods, Physical F7/F8/F9 Media Keys & Control Center Now Playing)
         let npSubtitle: String? = {
             if item.isEpisode {
                 if let code = item.episodeShortCode { return "\(item.displayTitle) · \(code)" }
@@ -1362,6 +1376,7 @@ struct CinemaPlayerView: View {
         )
         let playerItem = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: playerItem)
+        player.volume = Float(min(max(avVolume / 100.0, 0), 1))
         self.avPlayer = player
 
         if resumeSeconds > 3 {
@@ -1401,13 +1416,22 @@ struct CinemaPlayerView: View {
             self.handlePlaybackTick(seconds: sec, paused: player.rate == 0)
         }
 
+        avEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { _ in
+            if let nextEp = nextEpisodeInQueue {
+                switchToEpisode(nextEp)
+            }
+        }
+
         player.play()
         if avRate != 1.0 {
             player.rate = Float(avRate)
         }
     }
 
-    /// Automatically populates same-season episode list when playback was launched directly from Home / Search / Favorites!
     private func hydrateEpisodeQueueIfNeeded() async {
         guard request.episodeQueue.isEmpty, request.item.isEpisode else { return }
         var targetItem = fullDetailItem ?? request.item
@@ -1511,12 +1535,11 @@ struct CinemaPlayerView: View {
         } else {
             setWindowTrafficLightsVisible(true, animated: false)
         }
-        let finalPos = useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.timeline.currentTime
+        let finalPos = activeCurrentTime
         let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
         let psId = resolvedStream?.playSessionId
 
-        // Synchronously commit local progress BEFORE unmounting player so Detail Page shows 100% fresh progress on Frame 1!
         if finalPos > 2 {
             emby.recordLocalPlaybackProgress(item: item, seconds: finalPos, knownDuration: knownDur)
         }
@@ -1539,14 +1562,14 @@ struct CinemaPlayerView: View {
                     positionTicks: Int64(max(finalPos, 0) * 10_000_000)
                 )
             }
-            await emby.fetchHomeContent(force: true)
+            await emby.refreshContinueWatchingAfterPlayback()
         }
     }
 
     private func switchToEpisode(_ nextEp: EmbyItem) {
         MiniPlayerWindowCoordinator.isTransitioningEpisode = true
         emby.activeSessionHook = nil
-        let finalPos = mpvController.timeline.currentTime
+        let finalPos = activeCurrentTime
         let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
         let psId = resolvedStream?.playSessionId
@@ -1555,7 +1578,6 @@ struct CinemaPlayerView: View {
             emby.recordLocalPlaybackProgress(item: item, seconds: finalPos, knownDuration: knownDur)
         }
 
-        // Capture current playback preferences to inherit seamlessly into the next episode!
         let currentSpeed = useAVPlayerMode ? avRate : mpvController.playbackSpeed
         let currentAudioLang = mpvController.audioTracks.first(where: \.isSelected)?.lang
         let currentSubOff = !useAVPlayerMode && mpvController.selectedSubtitleId == 0
@@ -1585,6 +1607,10 @@ struct CinemaPlayerView: View {
     }
 
     private func cleanupAVPlayer() {
+        if let endObs = avEndObserver {
+            NotificationCenter.default.removeObserver(endObs)
+            avEndObserver = nil
+        }
         if let player = avPlayer {
             player.pause()
             if let obs = avTimeObserver {
@@ -1702,6 +1728,38 @@ struct CinemaPlayerView: View {
         }
     }
 
+    private func applyUnifiedVolume(_ newVol: Double) {
+        if useAVPlayerMode {
+            let clamped = min(max(newVol, 0), 100)
+            avVolume = clamped
+            avPlayer?.volume = Float(clamped / 100.0)
+            UserDefaults.standard.set(clamped, forKey: "emby_player_volume")
+        } else {
+            let clamped = min(max(newVol, 0), 130)
+            mpvController.setVolume(clamped)
+        }
+        if newVol > 5 {
+            clock.preMuteVolume = newVol
+        }
+    }
+
+    private func toggleMuteShortcut() {
+        let cur = activeVolumePercentage
+        if cur > 1 {
+            clock.preMuteVolume = cur
+            if useAVPlayerMode {
+                avVolume = 0
+                avPlayer?.volume = 0
+            } else {
+                mpvController.setVolume(0)
+            }
+        } else {
+            let restore = clock.preMuteVolume > 5 ? clock.preMuteVolume : 100
+            applyUnifiedVolume(restore)
+        }
+        triggerVolumeScrollToast()
+    }
+
     private func triggerVolumeScrollToast() {
         let now = CFAbsoluteTimeGetCurrent()
         clock.lastVolumeToastTime = now
@@ -1719,7 +1777,7 @@ struct CinemaPlayerView: View {
         }
     }
 
-    // MARK: - Ground-Truth AppKit Coordinate HUD State Machine (6-Scenario Precision)
+    // MARK: - Ground-Truth AppKit Coordinate HUD State Machine
 
     private func wakeFullHUD() {
         let now = CFAbsoluteTimeGetCurrent()
@@ -1738,7 +1796,7 @@ struct CinemaPlayerView: View {
             let now = CFAbsoluteTimeGetCurrent()
             let videoReady = useAVPlayerMode || mpvController.hasFirstFrame
             let hasContextPill = (showUpNextPill && !dismissedUpNextPrompt && nextEpisodeInQueue != nil)
-                || (activeIntroEndSeconds != nil && !dismissedIntroSkip && !useAVPlayerMode)
+                || (activeIntroEndSeconds != nil && !dismissedIntroSkip)
 
             let cursor = clock.evaluateCursorState(
                 hasStatsCard: showPlaybackStats,
@@ -1746,18 +1804,15 @@ struct CinemaPlayerView: View {
                 hasContextAction: hasContextPill
             )
 
-            // Wake immediately if physical cursor moved >= 2.5pt inside window
             if cursor.movedSignificantly {
                 wakeFullHUD()
             }
 
-            // Track window exit timestamp so leaving the window starts a clean 1.5s tidy countdown
             if clock.wasInsideWindow && !cursor.insideWindow {
                 clock.lastWindowExitTime = now
             }
             clock.wasInsideWindow = cursor.insideWindow
 
-            // 1. Paused State: Keep HUD permanently visible unless user explicitly single-clicked canvas to clear
             if !isCurrentlyPlaying {
                 clock.lastActiveTime = now
                 if !manuallyHiddenWhilePaused && !showHUD {
@@ -1766,7 +1821,6 @@ struct CinemaPlayerView: View {
                 continue
             }
 
-            // 2. Loading, Episode/Subtitle Drawer, Open NSMenu Dropdown, or Active Scrubber/Volume Drag: 100% Locked Open!
             let isInMenuRunLoop = (RunLoop.main.currentMode == .eventTracking)
             if !videoReady || showEpisodeDrawer || showSubtitleSearchDrawer || clock.isMenuOpen || isInMenuRunLoop || clock.isDraggingControl {
                 clock.lastActiveTime = now
@@ -1774,8 +1828,6 @@ struct CinemaPlayerView: View {
                 continue
             }
 
-            // 3. Cursor Resting on ANY HUD Component (Pod + Hover Bubble, Top-Left, Top-Right Card, Context Pill):
-            // 100% Permanently Locked Open — even if cursor hasn't moved 1px since HUD appeared!
             if showHUD && cursor.onHUDComponent {
                 clock.wasOnHUDComponent = true
                 clock.lastActiveTime = now
@@ -1783,14 +1835,11 @@ struct CinemaPlayerView: View {
                 continue
             }
 
-            // 4. Exact Moment Cursor Moves OFF a HUD Component onto Video Canvas:
-            // Reset countdown to a fresh full 3.5s starting right now!
             if clock.wasOnHUDComponent && !cursor.onHUDComponent {
                 clock.wasOnHUDComponent = false
                 clock.lastActiveTime = now
             }
 
-            // 5. Idle Countdown (3.5s inside window; 1.5s after leaving window)
             if showHUD {
                 if cursor.insideWindow {
                     if now - clock.hudShownAt >= 3.5 && now - clock.lastActiveTime >= 3.5 {
@@ -1810,7 +1859,6 @@ struct CinemaPlayerView: View {
     // MARK: - Keyboard & Window-Wide Mouse Monitors
 
     private func installKeyboardShortcuts() {
-        // Window-wide mouse move monitor catches movement over EVERY SwiftUI button & AppKit NSPopUpButton!
         mouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
             guard !clock.isMenuOpen,
                   let win = event.window,
@@ -1830,14 +1878,11 @@ struct CinemaPlayerView: View {
             return event
         }
 
-        // Vertical two-finger trackpad scroll / mouse wheel smooth volume adjustment
         scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            guard !useAVPlayerMode,
-                  let win = event.window,
+            guard let win = event.window,
                   win == (clock.canvasNSView?.window ?? NSApplication.shared.keyWindow) else {
                 return event
             }
-            // Allow EpisodeQuickDrawer / OnlineSubtitleSearchPanel to scroll normally when cursor is over the drawer
             if (showEpisodeDrawer || showSubtitleSearchDrawer), let nsView = clock.canvasNSView {
                 let local = nsView.convert(event.locationInWindow, from: nil)
                 let topDown = CGPoint(x: local.x, y: nsView.isFlipped ? local.y : (nsView.bounds.height - local.y))
@@ -1849,19 +1894,18 @@ struct CinemaPlayerView: View {
             let dx = event.scrollingDeltaX
             guard abs(dy) > max(abs(dx) * 1.2, 0.25) else { return event }
             let delta = event.hasPreciseScrollingDeltas ? Double(dy) * 0.22 : Double(dy) * 2.4
-            let nextVol = min(max(mpvController.volume + delta, 0), 130)
-            if abs(nextVol - mpvController.volume) > 0.05 {
-                if nextVol > 5 { clock.preMuteVolume = nextVol }
-                mpvController.setVolume(nextVol)
+            let maxVol = useAVPlayerMode ? 100.0 : 130.0
+            let nextVol = min(max(activeVolumePercentage + delta, 0), maxVol)
+            if abs(nextVol - activeVolumePercentage) > 0.05 {
+                applyUnifiedVolume(nextVol)
                 triggerVolumeScrollToast()
             }
             return nil
         }
 
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Pass all typing keys straight through when user is editing text inside the Online Subtitle Search field!
             if event.window?.firstResponder is NSText {
-                if event.keyCode == 53 { // Esc exits text focus & closes subtitle drawer
+                if event.keyCode == 53 {
                     event.window?.makeFirstResponder(nil)
                     if showSubtitleSearchDrawer {
                         withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
@@ -1871,9 +1915,11 @@ struct CinemaPlayerView: View {
                 return event
             }
 
+            let cleanMods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
             switch event.keyCode {
             case 1: // S (Toggle Online Subtitle Search Drawer)
-                if event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                if cleanMods.isEmpty {
                     if showSubtitleSearchDrawer {
                         withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
                     } else {
@@ -1883,10 +1929,64 @@ struct CinemaPlayerView: View {
                 }
                 return event
 
+            case 8: // C (Cycle Subtitle Track)
+                if !useAVPlayerMode && cleanMods.isEmpty {
+                    let result = mpvController.cycleSubtitleTrack()
+                    if item.isEpisode, let sid = item.SeriesId {
+                        seriesMemory.update(for: sid) {
+                            if let tr = result.selectedTrack {
+                                $0.isSubDisabled = false
+                                if !tr.lang.isEmpty { $0.preferredSubLang = tr.lang }
+                            } else if mpvController.selectedSubtitleId == 0 {
+                                $0.isSubDisabled = true
+                            }
+                        }
+                    }
+                    triggerSubtitleLoadedToast(result.toastMessage)
+                    return nil
+                }
+                return event
+
+            case 46: // M (Toggle Mute)
+                if cleanMods.isEmpty {
+                    toggleMuteShortcut()
+                    return nil
+                }
+                return event
+
+            case 43: // , (Frame Step Backward)
+                if cleanMods.isEmpty {
+                    if useAVPlayerMode {
+                        avPlayer?.pause()
+                        avIsPlaying = false
+                        avPlayer?.currentItem?.step(byCount: -1)
+                    } else {
+                        mpvController.stepFrame(forward: false)
+                    }
+                    wakeFullHUD()
+                    triggerSubtitleLoadedToast("逐帧后退")
+                    return nil
+                }
+                return event
+
+            case 47: // . (Frame Step Forward)
+                if cleanMods.isEmpty {
+                    if useAVPlayerMode {
+                        avPlayer?.pause()
+                        avIsPlaying = false
+                        avPlayer?.currentItem?.step(byCount: 1)
+                    } else {
+                        mpvController.stepFrame(forward: true)
+                    }
+                    wakeFullHUD()
+                    triggerSubtitleLoadedToast("逐帧前进")
+                    return nil
+                }
+                return event
+
             case 6: // Z (Subtitle Sync Earlier: -0.1s, or Shift+Z = -0.5s)
-                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                if !useAVPlayerMode && mods.subtracting(.shift).isEmpty {
-                    let step = mods.contains(.shift) ? -0.5 : -0.1
+                if !useAVPlayerMode && cleanMods.subtracting(.shift).isEmpty {
+                    let step = cleanMods.contains(.shift) ? -0.5 : -0.1
                     mpvController.adjustSubtitleDelay(by: step)
                     triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpvController.subtitleDelay))
                     return nil
@@ -1894,9 +1994,8 @@ struct CinemaPlayerView: View {
                 return event
 
             case 7: // X (Subtitle Sync Later: +0.1s, or Shift+X = +0.5s)
-                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-                if !useAVPlayerMode && mods.subtracting(.shift).isEmpty {
-                    let step = mods.contains(.shift) ? 0.5 : 0.1
+                if !useAVPlayerMode && cleanMods.subtracting(.shift).isEmpty {
+                    let step = cleanMods.contains(.shift) ? 0.5 : 0.1
                     mpvController.adjustSubtitleDelay(by: step)
                     triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpvController.subtitleDelay))
                     return nil
@@ -1943,23 +2042,17 @@ struct CinemaPlayerView: View {
                 return nil
 
             case 126: // Up Arrow
-                if !useAVPlayerMode {
-                    wakeFullHUD()
-                    mpvController.setVolume(mpvController.volume + 8)
-                    return nil
-                }
-                return event
+                applyUnifiedVolume(activeVolumePercentage + 8)
+                triggerVolumeScrollToast()
+                return nil
 
             case 125: // Down Arrow
-                if !useAVPlayerMode {
-                    wakeFullHUD()
-                    mpvController.setVolume(mpvController.volume - 8)
-                    return nil
-                }
-                return event
+                applyUnifiedVolume(activeVolumePercentage - 8)
+                triggerVolumeScrollToast()
+                return nil
 
             case 3: // F
-                if event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                if cleanMods.isEmpty {
                     wakeFullHUD()
                     toggleWindowFullscreen()
                     return nil
@@ -1967,7 +2060,7 @@ struct CinemaPlayerView: View {
                 return event
 
             case 35: // P (Toggle Always-on-Top Mini Player PiP)
-                if event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                if cleanMods.isEmpty {
                     wakeFullHUD()
                     toggleMiniPlayerMode()
                     return nil
@@ -2114,1158 +2207,5 @@ private struct PlayerCanvasInteractionOverlay: NSViewRepresentable {
                 onSingleClick?()
             }
         }
-    }
-}
-
-// MARK: - Apple TV Adaptive Proportional Floating Liquid Glass Control Pod
-
-private struct AppleTVFloatingControlPod: View {
-    let podWidth: CGFloat
-    let bottomMargin: CGFloat
-    let isMiniPlayer: Bool
-    @ObservedObject var controller: MPVPlayerController
-    let timeline: MPVTimelineState // Intentionally NOT @ObservedObject here so Row 1 & Menus never rebuild on 3Hz time ticks!
-    @ObservedObject var trickplay: TrickplayController
-    let availableSources: [EmbyMediaSource]
-    let selectedMediaSourceId: String?
-    let fallbackDuration: Double
-    let seriesId: String?
-    let seriesProfile: SeriesPlaybackProfile?
-    let hasEpisodeList: Bool
-    @Binding var showEpisodeDrawer: Bool
-    @Binding var showPlaybackStats: Bool
-    let preMuteVolumeProvider: () -> Double
-    let onSavePreMuteVolume: (Double) -> Void
-    let onScrubberDragActiveChanged: (Bool) -> Void
-    let onVolumeDragActiveChanged: (Bool) -> Void
-    let onCardFrameChanged: (CGRect) -> Void
-    let onUserInteract: () -> Void
-    let onToggleMiniPlayer: () -> Void
-    let onSelectMediaSource: (String) -> Void
-    let onOpenOnlineSubtitleSearch: () -> Void
-    let onPickLocalSubtitle: () -> Void
-    let onShowSubtitleToast: (String) -> Void
-
-    private var uiScale: CGFloat {
-        min(max(podWidth / 640.0, 0.78), 1.14)
-    }
-
-    private var activeSpeed: Double {
-        controller.playbackSpeed
-    }
-
-    private static func formatSpeed(_ spd: Double) -> String {
-        let rounded = round(spd * 100.0) / 100.0
-        let centi = Int(round(rounded * 100.0))
-        if centi % 10 == 0 {
-            return String(format: "%.1fx", rounded)
-        }
-        return String(format: "%.2fx", rounded)
-    }
-
-    private var speakerIconName: String {
-        if controller.volume <= 1 { return "speaker.slash.fill" }
-        if controller.volume < 45 { return "speaker.wave.1.fill" }
-        return "speaker.wave.2.fill"
-    }
-
-    var body: some View {
-        VStack(spacing: round(15 * uiScale)) {
-            // Row 1: Symmetrical ZStack ensuring Play/Pause sits at 100% exact center of the adaptive pod
-            ZStack {
-                HStack(spacing: 0) {
-                    // Left Wing: Mute Toggle + Proportional Continuous Volume Track
-                    HStack(spacing: 8) {
-                        Button {
-                            onUserInteract()
-                            if controller.volume > 1 {
-                                onSavePreMuteVolume(controller.volume)
-                                controller.setVolume(0)
-                            } else {
-                                let restore = preMuteVolumeProvider()
-                                controller.setVolume(restore > 5 ? restore : 100)
-                            }
-                        } label: {
-                            Image(systemName: speakerIconName)
-                                .font(.system(size: round(13.5 * uiScale), weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 20, height: 24)
-                        }
-                        .buttonStyle(.plain)
-
-                        if podWidth >= 470 {
-                            AppleTVMiniVolumeSlider(
-                                volume: controller.volume,
-                                onDragActiveChanged: onVolumeDragActiveChanged,
-                                onChange: { newVol in
-                                    onUserInteract()
-                                    if newVol > 5 { onSavePreMuteVolume(newVol) }
-                                    controller.setVolume(newVol)
-                                }
-                            )
-                            .frame(width: round(70 * uiScale), height: 18)
-                        }
-                    }
-
-                    Spacer(minLength: 0)
-
-                    // Right Wing: Pure Native AppKit NSMenu Controls (Zero Submenu Flicker During Live Playback!)
-                    HStack(spacing: podWidth < 470 ? 6 : 9) {
-                        let isCustomSpeed = abs(activeSpeed - 1.0) > 0.01
-                        Text(Self.formatSpeed(activeSpeed))
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundStyle(isCustomSpeed ? .black : .white.opacity(0.88))
-                            .padding(.horizontal, 8.5)
-                            .padding(.vertical, 4)
-                            .background(
-                                isCustomSpeed ? Color.white.opacity(0.95) : Color.white.opacity(0.10),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                NativeAppKitMenuHitTarget(tooltip: "播放倍速") { builder in
-                                    for spd in [2.0, 1.75, 1.5, 1.25, 1.0] {
-                                        builder.addItem(
-                                            title: Self.formatSpeed(spd),
-                                            checked: abs(activeSpeed - spd) < 0.01
-                                        ) {
-                                            onUserInteract()
-                                            controller.setSpeed(spd)
-                                            if let seriesId {
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                    $0.preferredSpeed = spd
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                        Image(systemName: controller.selectedSubtitleId > 0 ? "captions.bubble.fill" : "captions.bubble")
-                            .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(controller.selectedSubtitleId > 0 ? 0.96 : 0.78))
-                            .frame(width: 28, height: 28)
-                            .overlay {
-                                NativeAppKitMenuHitTarget(tooltip: "音轨与字幕") { builder in
-                                    builder.addHeader("音轨")
-                                    if controller.audioTracks.isEmpty {
-                                        builder.addDisabledItem("默认音轨")
-                                    } else {
-                                        for track in controller.audioTracks {
-                                            builder.addItem(
-                                                title: track.displayLabel,
-                                                checked: track.isSelected
-                                            ) {
-                                                onUserInteract()
-                                                controller.selectAudioTrack(id: track.id)
-                                                if let seriesId, !track.lang.isEmpty {
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                        $0.preferredAudioLang = track.lang
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    builder.addSeparator()
-                                    builder.addHeader("字幕")
-                                    builder.addItem(
-                                        title: "关闭",
-                                        checked: controller.selectedSubtitleId == 0
-                                    ) {
-                                        onUserInteract()
-                                        controller.selectSubtitleTrack(id: 0)
-                                        if let seriesId {
-                                            SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                $0.isSubDisabled = true
-                                            }
-                                        }
-                                    }
-                                    for sub in controller.subtitleTracks {
-                                        builder.addItem(
-                                            title: sub.displayLabel,
-                                            checked: sub.isSelected
-                                        ) {
-                                            onUserInteract()
-                                            controller.selectSubtitleTrack(id: sub.id)
-                                            if let seriesId {
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                    $0.isSubDisabled = false
-                                                    if !sub.lang.isEmpty {
-                                                        $0.preferredSubLang = sub.lang
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    builder.addSeparator()
-                                    builder.addItem(
-                                        title: "在线搜索字幕...",
-                                        symbolName: "magnifyingglass"
-                                    ) {
-                                        onUserInteract()
-                                        onOpenOnlineSubtitleSearch()
-                                    }
-                                    builder.addItem(
-                                        title: "挂载本地字幕...",
-                                        symbolName: "plus.circle"
-                                    ) {
-                                        onUserInteract()
-                                        onPickLocalSubtitle()
-                                    }
-                                }
-                            }
-
-                        if hasEpisodeList {
-                            Button {
-                                onUserInteract()
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
-                                    showEpisodeDrawer.toggle()
-                                }
-                            } label: {
-                                Image(systemName: showEpisodeDrawer ? "rectangle.stack.fill" : "rectangle.stack")
-                                    .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(showEpisodeDrawer ? 1.0 : 0.80))
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.plain)
-                            .help("选集")
-                        }
-
-                        Button {
-                            onUserInteract()
-                            onToggleMiniPlayer()
-                        } label: {
-                            Image(systemName: isMiniPlayer ? "pip.exit" : "pip.enter")
-                                .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(isMiniPlayer ? 1.0 : 0.80))
-                                .frame(width: 26, height: 28)
-                        }
-                        .buttonStyle(.plain)
-                        .help(isMiniPlayer ? "退出置顶小窗 (P)" : "置顶悬浮小窗 (P)")
-
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.84))
-                            .frame(width: 28, height: 28)
-                            .overlay {
-                                NativeAppKitMenuHitTarget(tooltip: "更多选项") { builder in
-                                    if !availableSources.isEmpty {
-                                        builder.addSubmenu(title: "视频源", symbolName: "film.stack") { sub in
-                                            for src in availableSources {
-                                                sub.addItem(
-                                                    title: src.displayLabel,
-                                                    checked: src.Id == selectedMediaSourceId
-                                                ) {
-                                                    onUserInteract()
-                                                    onSelectMediaSource(src.Id)
-                                                }
-                                            }
-                                        }
-                                        builder.addSeparator()
-                                    }
-
-                                    builder.addSubmenu(title: "字幕外观与同步", symbolName: "captions.bubble") { sub in
-                                        sub.addItem(
-                                            title: "在线搜索字幕...",
-                                            symbolName: "magnifyingglass"
-                                        ) {
-                                            onUserInteract()
-                                            onOpenOnlineSubtitleSearch()
-                                        }
-                                        sub.addSeparator()
-                                        sub.addHeader("ASS 样式")
-                                        for mode in ASSRenderMode.allCases {
-                                            sub.addItem(
-                                                title: mode.menuTitle,
-                                                checked: controller.assRenderMode == mode
-                                            ) {
-                                                onUserInteract()
-                                                controller.setASSRenderMode(mode)
-                                            }
-                                        }
-
-                                        sub.addSeparator()
-                                        sub.addHeader("字幕字号")
-                                        for (label, scale) in [("紧凑", 0.82), ("标准", 1.0), ("大号", 1.22), ("特大", 1.45)] {
-                                            sub.addItem(
-                                                title: label,
-                                                checked: abs(controller.subtitleScale - scale) < 0.05
-                                            ) {
-                                                onUserInteract()
-                                                controller.setSubtitleScale(scale)
-                                            }
-                                        }
-
-                                        sub.addSeparator()
-                                        sub.addHeader("平时贴底高度")
-                                        for (label, liftPt) in [("贴底默认", 0.0), ("微距抬升", 16.0), ("适中偏上", 34.0)] {
-                                            sub.addItem(
-                                                title: label,
-                                                checked: abs(controller.subtitleExtraLiftPt - liftPt) < 1.5
-                                            ) {
-                                                onUserInteract()
-                                                controller.setSubtitleIdleLift(liftPt)
-                                            }
-                                        }
-
-                                        sub.addSeparator()
-                                        sub.addHeader("时间轴微调 (\(String(format: "%+.1fs", controller.subtitleDelay)))")
-                                        sub.addItem(title: "提前 0.5 秒 (-0.5s)") { controller.adjustSubtitleDelay(by: -0.5) }
-                                        sub.addItem(title: "提前 0.1 秒 (-0.1s)") { controller.adjustSubtitleDelay(by: -0.1) }
-                                        sub.addItem(title: "重置同步 (0.0s)") { controller.adjustSubtitleDelay(by: 0) }
-                                        sub.addItem(title: "延后 0.1 秒 (+0.1s)") { controller.adjustSubtitleDelay(by: 0.1) }
-                                        sub.addItem(title: "延后 0.5 秒 (+0.5s)") { controller.adjustSubtitleDelay(by: 0.5) }
-                                    }
-
-                                    if let seriesId {
-                                        let curPos = timeline.currentTime
-                                        let totalDur = timeline.duration > 0 ? timeline.duration : fallbackDuration
-                                        let remSec = max(totalDur - curPos, 0)
-                                        let savedIntro = seriesProfile?.customIntroEndSeconds
-                                        let savedOutro = seriesProfile?.customOutroLeadSeconds
-                                        let autoSkip = seriesProfile?.autoSkipIntro == true
-
-                                        builder.addSubmenu(title: "片头与片尾", symbolName: "forward.end") { sub in
-                                            sub.addItem(
-                                                title: "自动跳过本剧片头",
-                                                checked: autoSkip
-                                            ) {
-                                                onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                    $0.autoSkipIntro = !autoSkip
-                                                }
-                                                onShowSubtitleToast(!autoSkip ? "已开启本剧自动跳片头" : "已改为手动跳过片头")
-                                            }
-
-                                            sub.addSeparator()
-                                            sub.addHeader("本剧片头时长")
-                                            sub.addItem(
-                                                title: "自动识别",
-                                                checked: savedIntro == nil
-                                            ) {
-                                                onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                    $0.customIntroEndSeconds = nil
-                                                }
-                                            }
-                                            if curPos >= 10 && curPos <= 260 {
-                                                sub.addItem(
-                                                    title: "设当前位置为片头结束 (\(CinemaPlayerView.formatTime(curPos)))",
-                                                    symbolName: "pin"
-                                                ) {
-                                                    onUserInteract()
-                                                    let pinned = round(curPos)
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                        $0.customIntroEndSeconds = pinned
-                                                    }
-                                                    onShowSubtitleToast("已记下本剧片头结束：\(CinemaPlayerView.formatTime(pinned))")
-                                                }
-                                            }
-                                            for sec in [60.0, 85.0, 90.0, 120.0] {
-                                                sub.addItem(
-                                                    title: "固定 \(Int(sec)) 秒",
-                                                    checked: savedIntro.map { abs($0 - sec) < 1.5 } ?? false
-                                                ) {
-                                                    onUserInteract()
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                        $0.customIntroEndSeconds = sec
-                                                    }
-                                                }
-                                            }
-
-                                            sub.addSeparator()
-                                            sub.addHeader("片尾下一集提示")
-                                            sub.addItem(
-                                                title: "自动识别（默认 20 秒）",
-                                                checked: savedOutro == nil
-                                            ) {
-                                                onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                    $0.customOutroLeadSeconds = nil
-                                                }
-                                            }
-                                            if totalDur > 240 && remSec >= 15 && remSec <= 260 {
-                                                sub.addItem(
-                                                    title: "设当前位置为片尾起点 (剩余 \(CinemaPlayerView.formatTime(remSec)))",
-                                                    symbolName: "pin"
-                                                ) {
-                                                    onUserInteract()
-                                                    let pinnedLead = round(remSec)
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                        $0.customOutroLeadSeconds = pinnedLead
-                                                    }
-                                                    onShowSubtitleToast("已记下本剧片尾提前 \(Int(pinnedLead)) 秒切集")
-                                                }
-                                            }
-                                            for lead in [45.0, 60.0, 90.0, 120.0] {
-                                                sub.addItem(
-                                                    title: "剩余 \(Int(lead)) 秒",
-                                                    checked: savedOutro.map { abs($0 - lead) < 1.5 } ?? false
-                                                ) {
-                                                    onUserInteract()
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
-                                                        $0.customOutroLeadSeconds = lead
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if !controller.chapters.isEmpty {
-                                        builder.addSubmenu(title: "章节跳转", symbolName: "list.bullet.indent") { sub in
-                                            for ch in controller.chapters {
-                                                sub.addItem(
-                                                    title: "\(CinemaPlayerView.formatTime(ch.timeSeconds)) · \(ch.title)"
-                                                ) {
-                                                    onUserInteract()
-                                                    controller.seekAbsolute(to: ch.timeSeconds)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    builder.addSeparator()
-                                    builder.addItem(
-                                        title: showPlaybackStats ? "隐藏右上角播放信息" : "显示右上角播放信息",
-                                        checked: showPlaybackStats
-                                    ) {
-                                        onUserInteract()
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
-                                            showPlaybackStats.toggle()
-                                        }
-                                    }
-                                }
-                            }
-                    }
-                }
-
-                // Center Transport: Geometrically Locked at Dead-Center of Pod
-                HStack(spacing: round(26 * uiScale)) {
-                    Button {
-                        onUserInteract()
-                        controller.seekRelative(by: -10)
-                    } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.system(size: round(18 * uiScale), weight: .medium))
-                            .foregroundStyle(.white.opacity(0.90))
-                    }
-                    .buttonStyle(.plain)
-                    .help("快退 10 秒")
-
-                    Button {
-                        onUserInteract()
-                        controller.togglePlayPause()
-                    } label: {
-                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: round(24 * uiScale), weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: round(34 * uiScale), height: round(30 * uiScale))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(controller.isPlaying ? "暂停 (Space)" : "播放 (Space)")
-
-                    Button {
-                        onUserInteract()
-                        controller.seekRelative(by: 10)
-                    } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.system(size: round(18 * uiScale), weight: .medium))
-                            .foregroundStyle(.white.opacity(0.90))
-                    }
-                    .buttonStyle(.plain)
-                    .help("快进 10 秒")
-                }
-            }
-
-            // Row 2: Isolated High-Frequency Timeline Scrubber Subview
-            PodTimelineScrubberRow(
-                uiScale: uiScale,
-                isMiniPlayer: isMiniPlayer,
-                timeline: timeline,
-                trickplay: trickplay,
-                fallbackDuration: fallbackDuration,
-                onScrubberDragActiveChanged: onScrubberDragActiveChanged,
-                onUserInteract: onUserInteract,
-                onSeekCommitted: { sec in
-                    controller.seekAbsolute(to: sec)
-                }
-            )
-        }
-        .padding(.horizontal, round(21 * uiScale))
-        .padding(.top, round(13 * uiScale))
-        .padding(.bottom, round(11 * uiScale))
-        .frame(width: podWidth)
-        .liquidGlassRounded(cornerRadius: round(22 * uiScale))
-        .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .named("PlayerRootSpace"))
-        } action: { rect in
-            onCardFrameChanged(rect)
-        }
-        .shadow(color: .black.opacity(0.50), radius: 22, y: 8)
-        .padding(.bottom, bottomMargin)
-    }
-}
-
-private struct PodTimelineScrubberRow: View {
-    let uiScale: CGFloat
-    let isMiniPlayer: Bool
-    @ObservedObject var timeline: MPVTimelineState
-    @ObservedObject var trickplay: TrickplayController
-    let fallbackDuration: Double
-    let onScrubberDragActiveChanged: (Bool) -> Void
-    let onUserInteract: () -> Void
-    let onSeekCommitted: (Double) -> Void
-
-    @ViewState private var isDragging: Bool = false
-    @ViewState private var dragPreviewSeconds: Double = 0
-
-    private var shownPos: Double {
-        isDragging ? dragPreviewSeconds : timeline.currentTime
-    }
-
-    private var shownDur: Double {
-        timeline.duration > 0 ? timeline.duration : fallbackDuration
-    }
-
-    var body: some View {
-        HStack(spacing: 11) {
-            Text(CinemaPlayerView.formatTime(shownPos))
-                .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.82))
-                .fixedSize(horizontal: true, vertical: false)
-
-            AppleTVTimelineScrubber(
-                uiScale: uiScale,
-                isMiniPlayer: isMiniPlayer,
-                currentTime: shownPos,
-                bufferedTime: timeline.cachedUntilTime,
-                duration: shownDur,
-                trickplay: trickplay,
-                isDragging: $isDragging,
-                onDragChanged: { sec in
-                    onScrubberDragActiveChanged(true)
-                    onUserInteract()
-                    dragPreviewSeconds = sec
-                },
-                onSeekCommitted: { sec in
-                    onScrubberDragActiveChanged(false)
-                    onUserInteract()
-                    onSeekCommitted(sec)
-                }
-            )
-            .frame(maxWidth: .infinity)
-
-            Text("-\(CinemaPlayerView.formatTime(max(shownDur - shownPos, 0)))")
-                .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.58))
-                .fixedSize(horizontal: true, vertical: false)
-        }
-    }
-}
-
-// MARK: - Native SwiftUI Cinema Subtitle Renderers (Top Annotation Slot + Bilingual Bottom Dialogue)
-
-private struct AppleTVTopAnnotationSubtitleOverlay: View {
-    @ObservedObject var subtitleState: MPVSubtitleState
-    let scale: Double
-    let viewportHeight: CGFloat
-
-    private var fontSize: CGFloat {
-        let minSize: CGFloat = viewportHeight < 420 ? 12.5 : 16.0
-        let base = min(max(viewportHeight * 0.023, minSize), 25.0)
-        return round(base * CGFloat(scale) * 2.0) / 2.0
-    }
-
-    var body: some View {
-        if !subtitleState.usesNativeRenderer && !subtitleState.topLines.isEmpty {
-            VStack(spacing: 3) {
-                ForEach(Array(subtitleState.topLines.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(size: fontSize, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.92))
-                        .multilineTextAlignment(.center)
-                        .shadow(color: .black.opacity(0.95), radius: 1.1, x: 0, y: 0.7)
-                        .shadow(color: .black.opacity(0.85), radius: 2.5, x: 0, y: 1.2)
-                        .shadow(color: .black.opacity(0.55), radius: 6.0, x: 0, y: 2.0)
-                }
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
-}
-
-private struct AppleTVSubtitleOverlay: View {
-    @ObservedObject var subtitleState: MPVSubtitleState
-    let avFallbackText: String?
-    let scale: Double
-    let viewportHeight: CGFloat
-
-    private var parsedLines: [String] {
-        if let av = avFallbackText, !av.isEmpty {
-            return SubtitleSemanticSanitizer.sanitizeLivePayload(rawAss: av, rawPlain: av).bottomLines
-        }
-        if subtitleState.usesNativeRenderer {
-            return []
-        }
-        return subtitleState.bottomLines
-    }
-
-    private var primaryFontSize: CGFloat {
-        let minSize: CGFloat = viewportHeight < 420 ? 15.0 : 20.0
-        let base = min(max(viewportHeight * 0.031, minSize), 35.0)
-        return round(base * CGFloat(scale) * 2.0) / 2.0
-    }
-
-    private static func containsCJK(_ text: String) -> Bool {
-        for scalar in text.unicodeScalars {
-            let v = scalar.value
-            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) ||
-               (0x3040...0x30FF).contains(v) || (0xAC00...0xD7AF).contains(v) {
-                return true
-            }
-        }
-        return false
-    }
-
-    var body: some View {
-        let lines = parsedLines
-        let isBilingualPair = (lines.count == 2) && (Self.containsCJK(lines[0]) != Self.containsCJK(lines[1]))
-
-        ZStack(alignment: .bottom) {
-            Color.clear.frame(height: 1)
-
-            if !lines.isEmpty {
-                VStack(spacing: 4) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        let isSecondaryEnglish = isBilingualPair && !Self.containsCJK(line)
-                        Text(line)
-                            .font(.system(
-                                size: isSecondaryEnglish ? round(primaryFontSize * 0.76) : primaryFontSize,
-                                weight: isSecondaryEnglish ? .medium : .semibold,
-                                design: .rounded
-                            ))
-                            .foregroundStyle(.white.opacity(isSecondaryEnglish ? 0.90 : 0.99))
-                            .multilineTextAlignment(.center)
-                            .lineSpacing(2)
-                            // Multi-pass optical cinema stroke + halo: crisp over bright snow/sky without ugly black boxes!
-                            .shadow(color: .black.opacity(0.96), radius: 1.1, x: 0, y: 0.7)
-                            .shadow(color: .black.opacity(0.90), radius: 2.4, x: 0, y: 1.2)
-                            .shadow(color: .black.opacity(0.62), radius: 6.5, x: 0, y: 2.2)
-                    }
-                }
-                .padding(.vertical, 2)
-                .animation(nil, value: lines)
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-// MARK: - Sleek Custom Monochrome Volume Slider
-
-private struct AppleTVMiniVolumeSlider: View {
-    let volume: Double // 0...100
-    let onDragActiveChanged: (Bool) -> Void
-    let onChange: (Double) -> Void
-
-    @ViewState private var isHovered: Bool = false
-    @ViewState private var isDragging: Bool = false
-
-    var body: some View {
-        GeometryReader { geo in
-            let w = max(geo.size.width, 1)
-            let ratio = min(max(volume / 100.0, 0), 1)
-            let trackH: CGFloat = (isHovered || isDragging) ? 5.5 : 4.0
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.24))
-                    .frame(height: trackH)
-
-                Capsule()
-                    .fill(Color.white.opacity(0.94))
-                    .frame(width: max(w * ratio, ratio > 0.01 ? trackH : 0), height: trackH)
-
-                if isHovered || isDragging {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 11, height: 11)
-                        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                        .offset(x: min(max(w * ratio - 5.5, 0), max(w - 11, 0)))
-                }
-            }
-            .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .onHover { isHovered = $0 }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        if !isDragging {
-                            isDragging = true
-                            onDragActiveChanged(true)
-                        }
-                        let pct = min(max(val.location.x / w, 0), 1) * 100.0
-                        onChange(pct)
-                    }
-                    .onEnded { _ in
-                        isDragging = false
-                        onDragActiveChanged(false)
-                    }
-            )
-        }
-    }
-}
-
-// MARK: - Continuous Timeline Scrubber with Trickplay BIF / Chapter Thumbnail Card & Chapter Tick Anchors
-
-private struct AppleTVTimelineScrubber: View {
-    let uiScale: CGFloat
-    let isMiniPlayer: Bool
-    let currentTime: Double
-    let bufferedTime: Double
-    let duration: Double
-    @ObservedObject var trickplay: TrickplayController
-    @Binding var isDragging: Bool
-    let onDragChanged: (Double) -> Void
-    let onSeekCommitted: (Double) -> Void
-
-    @ViewState private var isHovered = false
-    @ViewState private var hoverX: CGFloat = 0
-
-    var body: some View {
-        GeometryReader { geo in
-            let width = max(geo.size.width, 1)
-            let safeDur = max(duration, 1)
-            let progressRatio = min(max(currentTime / safeDur, 0), 1)
-            let bufferedRatio = min(max(bufferedTime / safeDur, 0), 1)
-            let hoverRatio = min(max(hoverX / width, 0), 1)
-            let hoverTime = hoverRatio * safeDur
-            let barHeight: CGFloat = (isHovered || isDragging) ? 6.0 : 4.0
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.white.opacity(0.22))
-                    .frame(height: barHeight)
-
-                if bufferedRatio > progressRatio {
-                    Capsule()
-                        .fill(Color.white.opacity(0.38))
-                        .frame(width: width * bufferedRatio, height: barHeight)
-                }
-
-                Capsule()
-                    .fill(Color.white.opacity(0.95))
-                    .frame(width: max(width * progressRatio, barHeight), height: barHeight)
-
-                // Chapter tick markers along the timeline bar
-                if safeDur > 60 && width > 180 {
-                    ForEach(trickplay.chapterMarkers) { ch in
-                        let r = ch.startSeconds / safeDur
-                        if r > 0.015 && r < 0.985 {
-                            let overPlayed = r <= progressRatio
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(overPlayed ? Color.black.opacity(0.52) : Color.white.opacity(0.68))
-                                .frame(width: 2, height: barHeight)
-                                .offset(x: round(width * r) - 1)
-                        }
-                    }
-                }
-
-                if isHovered || isDragging {
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 12, height: 12)
-                        .shadow(color: .black.opacity(0.42), radius: 4, y: 1)
-                        .offset(x: min(max(width * progressRatio - 6, 0), max(width - 12, 0)))
-                }
-            }
-            .frame(height: 16)
-            .overlay(alignment: .topLeading) {
-                if isHovered || isDragging {
-                    let targetSec = isDragging ? currentTime : hoverTime
-                    let rawX = isDragging ? (width * progressRatio) : hoverX
-                    let activeCh = trickplay.activeChapter(at: targetSec)
-                    let bifImg = isMiniPlayer ? nil : trickplay.bifThumbnail(at: targetSec)
-                    let chapterImgURL = (bifImg == nil && !isMiniPlayer) ? activeCh?.imageURL : nil
-                    let hasRichPreview = !isMiniPlayer && (bifImg != nil || chapterImgURL != nil)
-                    let podTopY = -round(58 * uiScale)
-
-                    if hasRichPreview {
-                        let cardW: CGFloat = 168
-                        let clampedX = min(max(rawX, cardW * 0.5 - 6), max(width - cardW * 0.5 + 6, cardW * 0.5))
-                        let hasChTitle = (activeCh?.title.isEmpty == false)
-                        let cardHalfH: CGFloat = hasChTitle ? 66 : 58
-
-                        VStack(spacing: 5) {
-                            ZStack {
-                                if let bifImg {
-                                    Image(nsImage: bifImg)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fill)
-                                } else if let chapterImgURL {
-                                    CachedRemoteImage(url: chapterImgURL, maxPixelSize: 360) {
-                                        Color.white.opacity(0.08)
-                                    }
-                                }
-                            }
-                            .frame(width: cardW, height: 94)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
-                            )
-
-                            VStack(spacing: 1.5) {
-                                if let chTitle = activeCh?.title, !chTitle.isEmpty {
-                                    Text(chTitle)
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.78))
-                                        .lineLimit(1)
-                                        .frame(maxWidth: cardW - 8)
-                                }
-                                Text(CinemaPlayerView.formatTime(targetSec))
-                                    .font(.system(size: 11, weight: .bold).monospacedDigit())
-                                    .foregroundStyle(.white)
-                            }
-                        }
-                        .padding(5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(Color.black.opacity(0.84))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6)
-                                )
-                        )
-                        .shadow(color: .black.opacity(0.55), radius: 14, y: 5)
-                        .fixedSize()
-                        .position(x: clampedX, y: podTopY - 12 - cardHalfH)
-                        .allowsHitTesting(false)
-                    } else if !isMiniPlayer, let chTitle = activeCh?.title, !chTitle.isEmpty {
-                        let clampedX = min(max(rawX, 58), max(width - 58, 58))
-                        HStack(spacing: 5) {
-                            Text(chTitle)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.80))
-                                .lineLimit(1)
-                                .frame(maxWidth: 130)
-                            Text("·")
-                                .foregroundStyle(.white.opacity(0.45))
-                            Text(CinemaPlayerView.formatTime(targetSec))
-                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(Color.black.opacity(0.84), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.6))
-                        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
-                        .fixedSize()
-                        .position(x: clampedX, y: podTopY - 18)
-                        .allowsHitTesting(false)
-                    } else {
-                        let clampedCenterX = min(max(rawX, 30), max(width - 30, 30))
-                        Text(CinemaPlayerView.formatTime(targetSec))
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7.5)
-                            .padding(.vertical, 2.5)
-                            .background(Color.black.opacity(0.82), in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
-                            .fixedSize()
-                            .position(x: clampedCenterX, y: -9)
-                            .allowsHitTesting(false)
-                    }
-                }
-            }
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let loc):
-                    if !isHovered { isHovered = true }
-                    if abs(hoverX - loc.x) > 1.5 { hoverX = loc.x }
-                case .ended:
-                    isHovered = false
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        let ratio = min(max(val.location.x / width, 0), 1)
-                        if !isDragging { isDragging = true }
-                        onDragChanged(ratio * safeDur)
-                    }
-                    .onEnded { val in
-                        let ratio = min(max(val.location.x / width, 0), 1)
-                        isDragging = false
-                        onSeekCommitted(ratio * safeDur)
-                    }
-            )
-        }
-        .frame(height: 16)
-    }
-}
-
-// MARK: - In-Player Floating Liquid Glass Episode Picker Drawer
-
-private struct EpisodeQuickDrawer: View {
-    let episodes: [EmbyItem]
-    let currentEpisodeId: String
-    @ObservedObject var emby: EmbyService
-    let onSelectEpisode: (EmbyItem) -> Void
-    let onClose: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("选集（\(episodes.count)）")
-                    .font(.system(size: 14.5, weight: .bold))
-                    .foregroundStyle(.white)
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.65))
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 8) {
-                        ForEach(episodes) { ep in
-                            let isPlaying = (ep.Id == currentEpisodeId)
-                            Button {
-                                onSelectEpisode(ep)
-                            } label: {
-                                HStack(spacing: 12) {
-                                    CachedRemoteImage(url: emby.wideCardURL(for: ep, maxWidth: 260), maxPixelSize: 260) {
-                                        RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.08))
-                                    }
-                                    .frame(width: 92, height: 52)
-                                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        HStack(spacing: 5) {
-                                            if !isPlaying && !ep.isPlayed && ep.progressRatio <= 0.005 {
-                                                Circle()
-                                                    .fill(Color.white.opacity(0.92))
-                                                    .frame(width: 5.5, height: 5.5)
-                                            }
-                                            Text(ep.IndexNumber.map { "第 \($0) 集" } ?? (ep.episodeShortCode ?? ""))
-                                                .font(.system(size: 11, weight: .semibold))
-                                                .foregroundStyle(.white.opacity(0.60))
-                                        }
-
-                                        Text(ep.Name)
-                                            .font(.system(size: 13, weight: isPlaying ? .bold : .medium))
-                                            .foregroundStyle(.white.opacity(isPlaying ? 1.0 : 0.88))
-                                            .lineLimit(1)
-                                    }
-
-                                    Spacer(minLength: 4)
-
-                                    if isPlaying {
-                                        Image(systemName: "waveform")
-                                            .font(.system(size: 12, weight: .bold))
-                                            .foregroundStyle(.white)
-                                    }
-                                }
-                                .padding(8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .fill(isPlaying ? Color.white.opacity(0.16) : Color.white.opacity(0.03))
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .id(ep.Id)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 14)
-                }
-                .onAppear {
-                    proxy.scrollTo(currentEpisodeId, anchor: .center)
-                }
-            }
-        }
-        .frame(width: 320)
-        .frame(maxHeight: 440)
-        .liquidGlassRounded(cornerRadius: 22)
-        .shadow(color: .black.opacity(0.55), radius: 22, y: 8)
-    }
-}
-
-// MARK: - Top-Right 3-Tier Floating Liquid Glass Playback Info Card
-
-private struct TopRightPlaybackInfoCard: View {
-    let sourceFileName: String
-    let modeDescription: String
-    let specBadges: [String]
-    @ObservedObject var timeline: MPVTimelineState
-
-    private var cleanConnectionLabel: String {
-        if modeDescription.localizedCaseInsensitiveContains("HLS") {
-            return "HLS"
-        }
-        return "Direct Play"
-    }
-
-    private var allBadges: [String] {
-        var list = specBadges
-        list.append(cleanConnectionLabel)
-        return list
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !sourceFileName.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "film")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.62))
-
-                    Text(sourceFileName)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.95))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-
-            Rectangle()
-                .fill(Color.white.opacity(0.10))
-                .frame(height: 0.6)
-
-            HStack(spacing: 5) {
-                ForEach(allBadges, id: \.self) { badge in
-                    Text(badge)
-                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.90))
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.white.opacity(0.12))
-                        )
-                }
-            }
-
-            let bufferAhead = max(Int(round(timeline.cachedUntilTime - timeline.currentTime)), 0)
-            HStack(spacing: 14) {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "arrow.down")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.55))
-                    Text(CinemaPlayerView.formatNetSpeed(timeline.cacheSpeedBytesPerSec))
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.75))
-                }
-
-                Spacer(minLength: 12)
-
-                Text("缓冲 +\(bufferAhead)s")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(minWidth: 230, maxWidth: 320, alignment: .leading)
-        .liquidGlassRounded(cornerRadius: 16)
-        .shadow(color: .black.opacity(0.42), radius: 14, y: 5)
-    }
-}
-
-// MARK: - Pre-Roll Curtain (Strictly Viewport-Bounded!) & Mid-Stream Buffer Badge
-
-private struct StartupPreRollCurtain: View {
-    let item: EmbyItem
-    @ObservedObject var emby: EmbyService
-    let viewportSize: CGSize
-    let isResolvingStream: Bool
-    @ObservedObject var timeline: MPVTimelineState
-
-    var body: some View {
-        ZStack {
-            CachedRemoteImage(
-                url: emby.backdropURL(for: item, maxWidth: 1280) ?? emby.posterURL(for: item, maxWidth: 500),
-                maxPixelSize: 640
-            ) {
-                Color.black
-            }
-            .frame(width: viewportSize.width, height: viewportSize.height)
-            .blur(radius: 28)
-            .scaleEffect(1.08)
-            .overlay(Color.black.opacity(0.68))
-            .frame(width: viewportSize.width, height: viewportSize.height)
-            .clipped()
-
-            VStack(spacing: 18) {
-                if let logoURL = emby.logoURL(for: item, maxWidth: 640) {
-                    CachedRemoteImage(url: logoURL, contentMode: .fit, maxPixelSize: 640) {
-                        Text(item.displayTitle)
-                            .font(.system(size: 30, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(maxWidth: 320, maxHeight: 88)
-                } else {
-                    Text(item.displayTitle)
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-
-                if item.isEpisode {
-                    Text("\(item.episodeShortCode ?? "") · \(item.Name)")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.70))
-                }
-
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(.white)
-                    Text(
-                        isResolvingStream
-                            ? "正在准备播放..."
-                            : (timeline.cacheSpeedBytesPerSec > 0
-                                ? "正在加载 · \(CinemaPlayerView.formatNetSpeed(timeline.cacheSpeedBytesPerSec))"
-                                : "正在连接媒体服务器...")
-                    )
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.88))
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 9)
-                .liquidGlassCapsule()
-            }
-        }
-        .frame(width: viewportSize.width, height: viewportSize.height)
-        .clipped()
-    }
-}
-
-private struct MidPlaybackBufferBadge: View {
-    @ObservedObject var timeline: MPVTimelineState
-
-    var body: some View {
-        VStack(spacing: 10) {
-            ProgressView()
-                .controlSize(.large)
-                .tint(.white)
-            if timeline.cacheSpeedBytesPerSec > 0 {
-                Text(CinemaPlayerView.formatNetSpeed(timeline.cacheSpeedBytesPerSec))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-        }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 16)
-        .liquidGlassRounded(cornerRadius: 18)
     }
 }

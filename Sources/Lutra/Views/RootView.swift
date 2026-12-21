@@ -14,6 +14,7 @@ struct RootView: View {
     @ViewState private var isWindowFullscreen: Bool = false
     @ViewState private var didPerformColdLaunchSync: Bool = false
     @ViewState private var mouseBackMonitor: Any? = nil
+    private let maxDetailStackDepth = 8
 
     private var canNavigateBack: Bool {
         !detailStack.isEmpty || openedLibrary != nil
@@ -306,7 +307,7 @@ struct RootView: View {
                             // Sibling episode switch replaces current episode slot instead of stacking infinitely
                             detailStack[detailStack.count - 1] = .item(nextItem)
                         } else {
-                            detailStack.append(.item(nextItem))
+                            appendRouteWithDepthCap(.item(nextItem))
                         }
                     }
                 },
@@ -324,7 +325,7 @@ struct RootView: View {
                         Task {
                             if let series = await emby.fetchItemDetail(itemId: seriesId) {
                                 withAnimation(.easeInOut(duration: 0.22)) {
-                                    detailStack.append(.item(series))
+                                    appendRouteWithDepthCap(.item(series))
                                 }
                             }
                         }
@@ -332,7 +333,7 @@ struct RootView: View {
                 },
                 onOpenPerson: { personRoute in
                     withAnimation(.easeInOut(duration: 0.22)) {
-                        detailStack.append(.person(personRoute))
+                        appendRouteWithDepthCap(.person(personRoute))
                     }
                 }
             )
@@ -355,7 +356,14 @@ struct RootView: View {
 
     private func pushDetailItem(_ item: EmbyItem) {
         withAnimation(.easeInOut(duration: 0.22)) {
-            detailStack.append(.item(item))
+            appendRouteWithDepthCap(.item(item))
+        }
+    }
+
+    private func appendRouteWithDepthCap(_ route: DetailNavigationRoute) {
+        detailStack.append(route)
+        if detailStack.count > maxDetailStackDepth {
+            detailStack.removeFirst(detailStack.count - maxDetailStackDepth)
         }
     }
 
