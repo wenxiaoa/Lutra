@@ -236,7 +236,9 @@ struct LibraryGridView: View {
                                     }
                                 },
                                 onRefreshRequested: {
-                                    Task { await reloadFromScratch() }
+                                    if isFavoriteOnly || watchedFilter != .all {
+                                        Task { await reloadFromScratch() }
+                                    }
                                 }
                             )
                             .onAppear {

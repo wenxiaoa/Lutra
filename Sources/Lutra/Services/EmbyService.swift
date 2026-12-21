@@ -63,6 +63,16 @@ final class EmbyService: ObservableObject {
     @Published var favoritesRevision: Int = 0
     @Published var cachedFavoriteItems: [EmbyItem] = []
 
+    // Authoritative cross-view UserData overlay sets (fixes CDN-cached /Items/Latest & /Items list endpoints returning zeroed UserData)
+    @Published private(set) var favoriteItemIds: Set<String> = []
+    @Published private(set) var playedItemIds: Set<String> = []
+    private var explicitlyUnfavoritedIds: Set<String> = []
+    private var explicitlyUnplayedIds: Set<String> = []
+    private var verifiedUserDataIds: Set<String> = []
+    private var inFlightUserDataProbeIds: Set<String> = []
+    private var movieDetailMemoryCache: [String: EmbyItem] = [:]
+    private var franchiseCollectionCache: [String: (title: String, items: [EmbyItem])] = [:]
+
     // Graceful Cmd+Q termination hook for active playback session
     struct ActivePlaybackSessionHook {
         let item: EmbyItem
@@ -201,8 +211,201 @@ final class EmbyService: ObservableObject {
         if let idx = savedServers.firstIndex(where: { $0.id == profile.id }), savedServers[idx].accessToken != resolvedToken {
             savedServers[idx].accessToken = resolvedToken
         }
+        explicitlyUnfavoritedIds.removeAll()
+        explicitlyUnplayedIds.removeAll()
+        verifiedUserDataIds.removeAll()
+        inFlightUserDataProbeIds.removeAll()
+        movieDetailMemoryCache.removeAll()
+        franchiseCollectionCache.removeAll()
+        loadKnownUserDataSets(for: profile.id)
         persistProfiles()
         loadCachedHomeSnapshot(for: profile.id)
+    }
+
+    // MARK: - Per-Profile Known Played & Favorite State Overlay Persistence
+
+    private static func favoriteIdsStorageKey(for profileId: String) -> String {
+        "emby_known_fav_ids_v1_\(profileId)"
+    }
+
+    private static func playedIdsStorageKey(for profileId: String) -> String {
+        "emby_known_played_ids_v1_\(profileId)"
+    }
+
+    private func loadKnownUserDataSets(for profileId: String) {
+        let favArr = UserDefaults.standard.stringArray(forKey: Self.favoriteIdsStorageKey(for: profileId)) ?? []
+        let playedArr = UserDefaults.standard.stringArray(forKey: Self.playedIdsStorageKey(for: profileId)) ?? []
+        self.favoriteItemIds = Set(favArr)
+        self.playedItemIds = Set(playedArr)
+    }
+
+    private func persistKnownUserDataSets() {
+        guard let pid = activeProfileId, !pid.isEmpty else { return }
+        UserDefaults.standard.set(Array(favoriteItemIds), forKey: Self.favoriteIdsStorageKey(for: pid))
+        UserDefaults.standard.set(Array(playedItemIds), forKey: Self.playedIdsStorageKey(for: pid))
+    }
+
+    private static func deleteKnownUserDataSets(for profileId: String) {
+        UserDefaults.standard.removeObject(forKey: favoriteIdsStorageKey(for: profileId))
+        UserDefaults.standard.removeObject(forKey: playedIdsStorageKey(for: profileId))
+    }
+
+    func isEffectivelyPlayed(_ item: EmbyItem) -> Bool {
+        if let snap = localPlaybackSnapshots[item.Id],
+           Date().timeIntervalSince(snap.updatedAt) <= 25 {
+            return item.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration).isPlayed
+        }
+        if playedItemIds.contains(item.Id) { return true }
+        if explicitlyUnplayedIds.contains(item.Id) { return false }
+        return item.isPlayed
+    }
+
+    func isEffectivelyFavorite(_ item: EmbyItem) -> Bool {
+        if favoriteItemIds.contains(item.Id) { return true }
+        if explicitlyUnfavoritedIds.contains(item.Id) { return false }
+        return item.isFavorite
+    }
+
+    func hasVerifiedUserData(for itemId: String) -> Bool {
+        verifiedUserDataIds.contains(itemId)
+    }
+
+    func overlayLiveUserData(on item: EmbyItem) -> EmbyItem {
+        var result = item
+        if let snap = localPlaybackSnapshots[item.Id],
+           Date().timeIntervalSince(snap.updatedAt) <= 25 {
+            result = result.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration)
+        }
+        let effPlayed = isEffectivelyPlayed(result)
+        let effFav = isEffectivelyFavorite(result)
+        if result.UserData?.Played != effPlayed || result.UserData?.IsFavorite != effFav {
+            var ud = result.UserData ?? EmbyUserData()
+            ud.Played = effPlayed
+            ud.IsFavorite = effFav
+            if effPlayed {
+                ud.PlaybackPositionTicks = 0
+                ud.PlayedPercentage = 100
+            }
+            result.UserData = ud
+        }
+        return result
+    }
+
+    private func harvestPositiveUserData(from items: [EmbyItem]) {
+        var didChange = false
+        for item in items {
+            if item.UserData?.IsFavorite == true && !explicitlyUnfavoritedIds.contains(item.Id) {
+                if favoriteItemIds.insert(item.Id).inserted {
+                    didChange = true
+                }
+            }
+            if item.UserData?.Played == true && !explicitlyUnplayedIds.contains(item.Id) {
+                if playedItemIds.insert(item.Id).inserted {
+                    didChange = true
+                }
+            }
+        }
+        if didChange {
+            persistKnownUserDataSets()
+        }
+    }
+
+    private func applyAuthoritativeItemUserData(_ item: EmbyItem) {
+        verifiedUserDataIds.insert(item.Id)
+        var didChange = false
+
+        let hasRecentLocalSnap: Bool = {
+            guard let snap = localPlaybackSnapshots[item.Id] else { return false }
+            return Date().timeIntervalSince(snap.updatedAt) <= 25
+        }()
+
+        if !hasRecentLocalSnap {
+            if item.UserData?.Played == true {
+                explicitlyUnplayedIds.remove(item.Id)
+                if playedItemIds.insert(item.Id).inserted { didChange = true }
+            } else {
+                explicitlyUnplayedIds.insert(item.Id)
+                if playedItemIds.remove(item.Id) != nil { didChange = true }
+            }
+        }
+
+        if item.UserData?.IsFavorite == true {
+            explicitlyUnfavoritedIds.remove(item.Id)
+            if favoriteItemIds.insert(item.Id).inserted { didChange = true }
+        } else {
+            explicitlyUnfavoritedIds.insert(item.Id)
+            if favoriteItemIds.remove(item.Id) != nil { didChange = true }
+        }
+
+        if didChange {
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: item.Id)
+        }
+    }
+
+    private func propagateUserDataIntoLoadedCollections(for itemId: String) {
+        var touchedHome = false
+
+        for idx in resumeItems.indices where resumeItems[idx].Id == itemId {
+            resumeItems[idx] = overlayLiveUserData(on: resumeItems[idx])
+            touchedHome = true
+        }
+        for idx in nextUpItems.indices where nextUpItems[idx].Id == itemId {
+            nextUpItems[idx] = overlayLiveUserData(on: nextUpItems[idx])
+            touchedHome = true
+        }
+        for idx in latestMovies.indices where latestMovies[idx].Id == itemId {
+            latestMovies[idx] = overlayLiveUserData(on: latestMovies[idx])
+            touchedHome = true
+        }
+        for idx in latestShows.indices where latestShows[idx].Id == itemId {
+            latestShows[idx] = overlayLiveUserData(on: latestShows[idx])
+            touchedHome = true
+        }
+        for sIdx in librarySections.indices {
+            var updatedItems = librarySections[sIdx].items
+            var sectionModified = false
+            for iIdx in updatedItems.indices where updatedItems[iIdx].Id == itemId {
+                updatedItems[iIdx] = overlayLiveUserData(on: updatedItems[iIdx])
+                sectionModified = true
+            }
+            if sectionModified {
+                librarySections[sIdx].items = updatedItems
+                touchedHome = true
+            }
+        }
+        for idx in cachedFavoriteItems.indices where cachedFavoriteItems[idx].Id == itemId {
+            cachedFavoriteItems[idx] = overlayLiveUserData(on: cachedFavoriteItems[idx])
+        }
+
+        if touchedHome, let pid = activeProfileId {
+            persistCurrentHomeSnapshot(for: pid)
+        }
+    }
+
+    /// Lightweight metadata-only UserData verification for a single item (never opens PlaybackInfo or media streams).
+    /// Memoized per session so each item is probed at most once on card hover or Home favorite intersection.
+    func probeItemUserDataIfNeeded(itemId: String) async {
+        guard isLoggedIn,
+              !itemId.isEmpty,
+              !verifiedUserDataIds.contains(itemId),
+              !inFlightUserDataProbeIds.contains(itemId),
+              let url = endpointURL("/Users/\(userId)/Items/\(itemId)") else {
+            return
+        }
+        inFlightUserDataProbeIds.insert(itemId)
+        defer { inFlightUserDataProbeIds.remove(itemId) }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        guard let (data, res) = try? await session.data(for: req),
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(EmbyItem.self, from: data) else {
+            return
+        }
+        applyAuthoritativeItemUserData(decoded)
     }
 
     // MARK: - Local SWR Home Snapshot Cache (< 15ms Cold Launch)
@@ -230,13 +433,17 @@ final class EmbyService: ObservableObject {
         let hiddenLibs = loadHiddenLibraryIds()
         let orderedViews = sortLibrariesByUserOrder(cached.libraries)
         self.libraries = orderedViews
-        self.resumeItems = cached.resumeItems.filter { !hiddenResume.contains($0.Id) }
-        self.nextUpItems = cached.nextUpItems.filter { !hiddenResume.contains($0.Id) }
-        self.latestMovies = cached.latestMovies
-        self.latestShows = cached.latestShows
+        self.resumeItems = cached.resumeItems
+            .filter { !hiddenResume.contains($0.Id) }
+            .map { overlayLiveUserData(on: $0) }
+        self.nextUpItems = cached.nextUpItems
+            .filter { !hiddenResume.contains($0.Id) }
+            .map { overlayLiveUserData(on: $0) }
+        self.latestMovies = cached.latestMovies.map { overlayLiveUserData(on: $0) }
+        self.latestShows = cached.latestShows.map { overlayLiveUserData(on: $0) }
         var sections = cached.sections
             .filter { !hiddenLibs.contains($0.library.Id) }
-            .map { (library: $0.library, items: $0.items) }
+            .map { (library: $0.library, items: $0.items.map { self.overlayLiveUserData(on: $0) }) }
         let orderedIds = loadOrderedLibraryIds()
         if !orderedIds.isEmpty {
             var rank: [String: Int] = [:]
@@ -494,26 +701,34 @@ final class EmbyService: ObservableObject {
 
         let updatedItem = item.withLocalPosition(seconds: seconds, knownDurationSeconds: knownDuration)
         if updatedItem.isPlayed {
+            explicitlyUnplayedIds.remove(item.Id)
+            if playedItemIds.insert(item.Id).inserted {
+                persistKnownUserDataSets()
+            }
             resumeItems.removeAll { $0.Id == item.Id }
+            propagateUserDataIntoLoadedCollections(for: item.Id)
         } else {
+            explicitlyUnplayedIds.insert(item.Id)
+            if playedItemIds.remove(item.Id) != nil {
+                persistKnownUserDataSets()
+            }
+            let liveUpdated = overlayLiveUserData(on: updatedItem)
             if let existingIdx = resumeItems.firstIndex(where: { $0.Id == item.Id }) {
                 resumeItems.remove(at: existingIdx)
             }
-            resumeItems.insert(updatedItem, at: 0)
+            resumeItems.insert(liveUpdated, at: 0)
+            propagateUserDataIntoLoadedCollections(for: item.Id)
         }
     }
 
     func overlayFreshLocalProgress(on item: EmbyItem) -> EmbyItem {
-        guard let snap = localPlaybackSnapshots[item.Id] else { return item }
-        if Date().timeIntervalSince(snap.updatedAt) <= 25 {
-            return item.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration)
-        }
-        return item
+        overlayLiveUserData(on: item)
     }
 
     func deleteServerProfile(_ profile: SavedServerProfile) {
         KeychainStore.deleteToken(for: profile.id)
         Self.deleteCachedHomeSnapshot(for: profile.id)
+        Self.deleteKnownUserDataSets(for: profile.id)
         savedServers.removeAll { $0.id == profile.id }
         if activeProfileId == profile.id {
             if let next = savedServers.first {
@@ -538,6 +753,14 @@ final class EmbyService: ObservableObject {
         latestShows = []
         librarySections = []
         cachedFavoriteItems = []
+        favoriteItemIds = []
+        playedItemIds = []
+        explicitlyUnfavoritedIds = []
+        explicitlyUnplayedIds = []
+        verifiedUserDataIds = []
+        inFlightUserDataProbeIds = []
+        movieDetailMemoryCache = [:]
+        franchiseCollectionCache = [:]
         UserDefaults.standard.removeObject(forKey: "emby_active_profile_id")
     }
 
@@ -775,6 +998,7 @@ final class EmbyService: ObservableObject {
         defer { isLoadingHome = false }
 
         async let viewsTask = fetchViews()
+        async let favoritesTask: Void = syncFavoritesRegistryFromServer()
         async let resumeTask = fetchItems(
             path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
         )
@@ -783,6 +1007,7 @@ final class EmbyService: ObservableObject {
         )
 
         let fetchedViews = await viewsTask
+        _ = await favoritesTask
         let fetchedResume = await resumeTask
         let fetchedNextUp = await nextUpTask
 
@@ -823,7 +1048,7 @@ final class EmbyService: ObservableObject {
         }
         let sections = indexedSections
             .sorted { $0.0 < $1.0 }
-            .map { (library: $0.1, items: $0.2) }
+            .map { (library: $0.1, items: $0.2.map { self.overlayLiveUserData(on: $0) }) }
 
         // Populate Hero Showcase pools from movie & series sections BEFORE publishing Home state so Hero never flashes Resume items!
         let movieSectionItems = sections
@@ -853,16 +1078,67 @@ final class EmbyService: ObservableObject {
 
         withAnimation(.easeOut(duration: 0.32)) {
             self.libraries = orderedViews
-            self.resumeItems = filteredResume
-            self.nextUpItems = filteredNextUp
+            self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }
+            self.nextUpItems = filteredNextUp.map { overlayLiveUserData(on: $0) }
             self.librarySections = sections
-            self.latestMovies = resolvedMovies
-            self.latestShows = resolvedShows
+            self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
+            self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
         }
 
         if let pid = activeProfileId {
             persistCurrentHomeSnapshot(for: pid)
         }
+
+        // Gently verify single-item Played status for any favorited items visible on Home shelves
+        // (since custom CDN backends strip Played=false even on Filters=IsFavorite & /Items/Latest)
+        var homeVisibleIds: [String] = []
+        var seenVisible = Set<String>()
+        for sec in sections {
+            for it in sec.items where seenVisible.insert(it.Id).inserted {
+                homeVisibleIds.append(it.Id)
+            }
+        }
+        for it in (resolvedMovies + resolvedShows) where seenVisible.insert(it.Id).inserted {
+            homeVisibleIds.append(it.Id)
+        }
+        let homeFavoriteCandidates = homeVisibleIds
+            .filter { favoriteItemIds.contains($0) && !verifiedUserDataIds.contains($0) }
+            .prefix(8)
+
+        if !homeFavoriteCandidates.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for id in homeFavoriteCandidates {
+                    guard !Task.isCancelled else { break }
+                    await self.probeItemUserDataIfNeeded(itemId: id)
+                }
+            }
+        }
+    }
+
+    private func syncFavoritesRegistryFromServer() async {
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "Recursive", value: "true"),
+            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
+            URLQueryItem(name: "Filters", value: "IsFavorite"),
+            URLQueryItem(name: "SortBy", value: "DateCreated,SortName"),
+            URLQueryItem(name: "SortOrder", value: "Descending"),
+            URLQueryItem(name: "Limit", value: "300"),
+            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
+            URLQueryItem(name: "Fields", value: standardItemFields)
+        ]
+        let q = comps.percentEncodedQuery ?? ""
+        let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)")
+        guard outcome.didSucceed else { return }
+
+        let serverFavIds = Set(outcome.items.map(\.Id))
+        let effectiveFavs = serverFavIds.subtracting(explicitlyUnfavoritedIds)
+        if favoriteItemIds != effectiveFavs {
+            favoriteItemIds = effectiveFavs
+            persistKnownUserDataSets()
+        }
+        self.cachedFavoriteItems = outcome.items.map { overlayLiveUserData(on: $0) }
     }
 
     func fetchViews() async -> [EmbyItem] {
@@ -951,7 +1227,10 @@ final class EmbyService: ObservableObject {
             let (data, res) = try await session.data(for: req)
             if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) { return nil }
             let decoded = try JSONDecoder().decode(EmbyItem.self, from: data)
-            return overlayFreshLocalProgress(on: decoded)
+            applyAuthoritativeItemUserData(decoded)
+            let overlaid = overlayLiveUserData(on: decoded)
+            movieDetailMemoryCache[overlaid.Id] = overlaid
+            return overlaid
         } catch {
             return nil
         }
@@ -979,7 +1258,270 @@ final class EmbyService: ObservableObject {
     func fetchCollectionItems(boxSetId: String) async -> [EmbyItem] {
         let path = "/Users/\(userId)/Items?ParentId=\(boxSetId)&SortBy=ProductionYear,PremiereDate,SortName&SortOrder=Ascending&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
         let children = await fetchItems(path: path)
-        return children.map { overlayFreshLocalProgress(on: $0) }
+        return children.map { overlayLiveUserData(on: $0) }
+    }
+
+    // MARK: - Automatic Movie Series / Franchise Collection Discovery (Works With or Without Server BoxSets!)
+
+    /// Resolves all sibling movies belonging to the same film series as `movie` (e.g.《钢铁侠》-> 钢铁侠 1 / 2 / 3),
+    /// trying official Emby BoxSet membership first, then smart title-stem + live-action/animation & cast/director verification.
+    func fetchMovieSeriesCollection(for movie: EmbyItem) async -> (title: String, items: [EmbyItem])? {
+        guard movie.isMovie else { return nil }
+
+        if let cached = franchiseCollectionCache[movie.Id] {
+            return (title: cached.title, items: cached.items.map { overlayLiveUserData(on: $0) })
+        }
+
+        // Tier 1: Official Emby BoxSet parent (on servers that maintain BoxSet collections)
+        let boxCandidates = await fetchItems(
+            path: "/Users/\(userId)/Items?Recursive=true&IncludeItemTypes=BoxSet&ItemIds=\(movie.Id)&Limit=5&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+        ).filter { $0.itemType == "BoxSet" }
+
+        if let parentBox = boxCandidates.first {
+            let children = await fetchCollectionItems(boxSetId: parentBox.Id).filter { $0.isMovie }
+            if children.count >= 2 {
+                let entry = (title: parentBox.Name, items: children)
+                for m in children { franchiseCollectionCache[m.Id] = entry }
+                return entry
+            }
+        }
+
+        // Tier 2: Smart Franchise Stem + Cast/Director & Animation Parity Discovery (for servers without BoxSet items)
+        let stems = Self.extractFranchiseStems(from: movie.Name)
+        guard !stems.isEmpty else { return nil }
+
+        let seedDetail: EmbyItem
+        if movie.Genres != nil || movie.People != nil {
+            seedDetail = overlayLiveUserData(on: movie)
+        } else if let cachedSeed = movieDetailMemoryCache[movie.Id] {
+            seedDetail = overlayLiveUserData(on: cachedSeed)
+        } else if let loadedSeed = await fetchItemDetail(itemId: movie.Id) {
+            seedDetail = loadedSeed
+        } else {
+            seedDetail = overlayLiveUserData(on: movie)
+        }
+
+        let seedAnimated = Self.isAnimatedMovie(seedDetail)
+        let seedPeopleKeys = Self.peopleIdentityKeys(for: seedDetail)
+
+        for stem in stems {
+            var comps = URLComponents()
+            comps.queryItems = [
+                URLQueryItem(name: "Recursive", value: "true"),
+                URLQueryItem(name: "SearchTerm", value: stem),
+                URLQueryItem(name: "IncludeItemTypes", value: "Movie"),
+                URLQueryItem(name: "Limit", value: "24"),
+                URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
+                URLQueryItem(name: "Fields", value: "\(standardItemFields),People")
+            ]
+            let q = comps.percentEncodedQuery ?? ""
+            let rawCandidates = await fetchItems(path: "/Users/\(userId)/Items?\(q)").filter(\.isMovie)
+
+            var prelim: [(item: EmbyItem, isNumberedSequel: Bool)] = []
+            var seenIds = Set<String>()
+
+            for cand in rawCandidates {
+                if cand.Id == seedDetail.Id {
+                    if seenIds.insert(cand.Id).inserted {
+                        prelim.append((seedDetail, true))
+                    }
+                    continue
+                }
+                let check = Self.isValidFranchiseContinuation(candidateName: cand.Name, stem: stem)
+                if check.matches, seenIds.insert(cand.Id).inserted {
+                    prelim.append((cand, check.isNumberedSequel))
+                }
+            }
+
+            if !seenIds.contains(seedDetail.Id) {
+                prelim.insert((seedDetail, true), at: 0)
+            }
+
+            guard prelim.count >= 2 else { continue }
+
+            // Hydrate up to 10 candidate details concurrently so Genres, People & UserData are authoritative
+            let cappedPrelim = Array(prelim.prefix(10))
+            var hydrated: [(item: EmbyItem, isNumberedSequel: Bool)] = []
+            await withTaskGroup(of: (EmbyItem?, Bool).self) { group in
+                for entry in cappedPrelim {
+                    let cand = entry.item
+                    let isNum = entry.isNumberedSequel
+                    if cand.Id == seedDetail.Id {
+                        hydrated.append((seedDetail, isNum))
+                    } else if cand.Genres != nil && cand.People != nil {
+                        hydrated.append((overlayLiveUserData(on: cand), isNum))
+                    } else if let mem = movieDetailMemoryCache[cand.Id] {
+                        hydrated.append((overlayLiveUserData(on: mem), isNum))
+                    } else {
+                        group.addTask { [weak self] in
+                            let det = await self?.fetchItemDetail(itemId: cand.Id)
+                            return (det, isNum)
+                        }
+                    }
+                }
+                for await (detOpt, isNum) in group {
+                    if let det = detOpt {
+                        hydrated.append((det, isNum))
+                    }
+                }
+            }
+
+            var verified: [EmbyItem] = []
+            let cleanSeedTitle = seedDetail.Name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            for (det, isNum) in hydrated {
+                if det.Id == seedDetail.Id {
+                    verified.append(det)
+                    continue
+                }
+                // Live-action movies never mix with animated spin-offs, and vice versa
+                if Self.isAnimatedMovie(det) != seedAnimated {
+                    continue
+                }
+                let candPeopleKeys = Self.peopleIdentityKeys(for: det)
+                let sharesCastOrDirector = !seedPeopleKeys.isEmpty && !candPeopleKeys.isEmpty && !seedPeopleKeys.isDisjoint(with: candPeopleKeys)
+                let isDistinctNumberedSequel = isNum && det.Name.trimmingCharacters(in: .whitespacesAndNewlines) != cleanSeedTitle
+
+                if sharesCastOrDirector || isDistinctNumberedSequel || (seedPeopleKeys.isEmpty && candPeopleKeys.isEmpty) {
+                    verified.append(det)
+                }
+            }
+
+            // Deduplicate multi-version server duplicates sharing identical Name + ProductionYear
+            var dedupedByTitleYear: [String: EmbyItem] = [:]
+            for m in verified {
+                let key = "\(m.Name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(m.ProductionYear ?? 0)"
+                if let existing = dedupedByTitleYear[key] {
+                    if m.Id == seedDetail.Id {
+                        dedupedByTitleYear[key] = m
+                    } else if existing.Id != seedDetail.Id, (m.CommunityRating ?? 0) > (existing.CommunityRating ?? 0) {
+                        dedupedByTitleYear[key] = m
+                    }
+                } else {
+                    dedupedByTitleYear[key] = m
+                }
+            }
+
+            let sortedSeries = dedupedByTitleYear.values.sorted { lhs, rhs in
+                let y1 = lhs.ProductionYear ?? 9999
+                let y2 = rhs.ProductionYear ?? 9999
+                if y1 != y2 { return y1 < y2 }
+                let d1 = lhs.PremiereDate ?? "9999"
+                let d2 = rhs.PremiereDate ?? "9999"
+                if d1 != d2 { return d1 < d2 }
+                return lhs.Name.localizedStandardCompare(rhs.Name) == .orderedAscending
+            }.map { overlayLiveUserData(on: $0) }
+
+            if sortedSeries.count >= 2 {
+                let title = "\(stem) · 系列合集"
+                let result = (title: title, items: sortedSeries)
+                for m in sortedSeries {
+                    franchiseCollectionCache[m.Id] = result
+                }
+                return result
+            }
+        }
+
+        return nil
+    }
+
+    private static func isAnimatedMovie(_ item: EmbyItem) -> Bool {
+        (item.Genres ?? []).contains { g in
+            g.contains("动画") || g.lowercased() == "animation"
+        }
+    }
+
+    private static func peopleIdentityKeys(for item: EmbyItem) -> Set<String> {
+        var keys = Set<String>()
+        for person in (item.People ?? []).prefix(14) {
+            if let pid = person.Id, !pid.isEmpty {
+                keys.insert("id:\(pid)")
+            }
+            let trimmed = person.Name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                keys.insert("name:\(trimmed)")
+            }
+        }
+        return keys
+    }
+
+    private static func extractFranchiseStems(from rawTitle: String) -> [String] {
+        var s = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count >= 2 else { return [] }
+
+        for sep in ["：", ":", " - "] {
+            if let range = s.range(of: sep) {
+                let prefix = String(s[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if prefix.count >= 2 {
+                    s = prefix
+                    break
+                }
+            }
+        }
+
+        let partPattern = #"([（(](上|下|中|上篇|下篇|前篇|后篇|终章|完结篇|剧场版|电影版)[)）]|(上篇|下篇|前篇|后篇|终章|完结篇))$"#
+        if let stripped = s.replacingOccurrences(of: partPattern, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines) as String?, stripped.count >= 2 {
+            s = stripped
+        }
+
+        let chapterPattern = #"第[一二三四五六七八九十百0-9]+[部章集篇]$"#
+        if let stripped = s.replacingOccurrences(of: chapterPattern, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines) as String?, stripped.count >= 2 {
+            s = stripped
+        }
+
+        let romanPattern = #"\s+(II|III|IV|V|VI|VII|VIII|IX|X)$"#
+        if let stripped = s.replacingOccurrences(of: romanPattern, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines) as String?, stripped.count >= 2 {
+            s = stripped
+        }
+
+        if let numRange = s.range(of: #"[\s·]*[0-9]{1,2}$"#, options: .regularExpression) {
+            let prefix = String(s[..<numRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefix.count >= 2 && !prefix.allSatisfy(\.isNumber) {
+                s = prefix
+            }
+        }
+
+        var stems: [String] = []
+        if let yuRange = s.range(of: "与") {
+            let beforeYu = String(s[..<yuRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if beforeYu.count >= 2 {
+                stems.append(beforeYu)
+            }
+        }
+        if s.count >= 2 && !stems.contains(s) {
+            stems.append(s)
+        }
+        return stems
+    }
+
+    private static func isValidFranchiseContinuation(candidateName: String, stem: String) -> (matches: Bool, isNumberedSequel: Bool) {
+        let trimmed = candidateName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(stem) else { return (false, false) }
+        let rem = String(trimmed.dropFirst(stem.count))
+
+        let noiseTokens = ["幕后", "花絮", "特辑", "纪录", "制作", "周年", "重聚", "解说"]
+        if noiseTokens.contains(where: { rem.contains($0) }) {
+            return (false, false)
+        }
+
+        if rem.isEmpty {
+            return (true, true)
+        }
+
+        let seqPattern = #"^\s*([0-9]{1,2}|II|III|IV|V|VI|VII|VIII|IX|X|第[一二三四五六七八九十0-9]+[部章篇])($|[：:\s（(·\-])"#
+        if rem.range(of: seqPattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            return (true, true)
+        }
+
+        let subtitleConnectors = ["：", ":", " - ", "（", "(", "与", "·"]
+        if subtitleConnectors.contains(where: { rem.hasPrefix($0) }) {
+            return (true, false)
+        }
+
+        return (false, false)
     }
 
     func bifTrickplayURLs(itemId: String, mediaSourceId: String?) -> [URL] {
@@ -1009,40 +1551,118 @@ final class EmbyService: ObservableObject {
         comps.queryItems = [
             URLQueryItem(name: "Recursive", value: "true"),
             URLQueryItem(name: "SearchTerm", value: trimmed),
-            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode"),
+            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
             URLQueryItem(name: "Limit", value: "40"),
             URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
             URLQueryItem(name: "Fields", value: standardItemFields)
         ]
         let q = comps.percentEncodedQuery ?? ""
         return await fetchItems(path: "/Users/\(userId)/Items?\(q)")
+            .filter { $0.itemType != "CollectionFolder" }
     }
 
     // MARK: - Favorite & Watched State Actions
 
     func setPlayed(itemId: String, played: Bool) async -> Bool {
-        localPlaybackSnapshots.removeValue(forKey: itemId)
         guard let url = endpointURL("/Users/\(userId)/PlayedItems/\(itemId)") else { return false }
+
+        let previousSnap = localPlaybackSnapshots.removeValue(forKey: itemId)
+        let wasInPlayed = playedItemIds.contains(itemId)
+        let wasExplicitUnplayed = explicitlyUnplayedIds.contains(itemId)
+        let removedResumeItems = played ? resumeItems.filter { $0.Id == itemId } : []
+
+        // Optimistic UI update across Home, Library, Favorites & Detail
+        verifiedUserDataIds.insert(itemId)
+        if played {
+            explicitlyUnplayedIds.remove(itemId)
+            playedItemIds.insert(itemId)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                resumeItems.removeAll { $0.Id == itemId }
+            }
+        } else {
+            playedItemIds.remove(itemId)
+            explicitlyUnplayedIds.insert(itemId)
+        }
+        persistKnownUserDataSets()
+        propagateUserDataIntoLoadedCollections(for: itemId)
+
         var req = URLRequest(url: url)
         req.httpMethod = played ? "POST" : "DELETE"
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         guard let (_, res) = try? await session.data(for: req),
-              let http = res as? HTTPURLResponse else { return false }
-        return (200...299).contains(http.statusCode)
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            // Roll back on failure
+            if let previousSnap { localPlaybackSnapshots[itemId] = previousSnap }
+            if wasInPlayed { playedItemIds.insert(itemId) } else { playedItemIds.remove(itemId) }
+            if wasExplicitUnplayed { explicitlyUnplayedIds.insert(itemId) } else { explicitlyUnplayedIds.remove(itemId) }
+            if !removedResumeItems.isEmpty {
+                resumeItems.insert(contentsOf: removedResumeItems, at: 0)
+            }
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: itemId)
+            return false
+        }
+
+        // If an episode was marked watched, silently refresh Next Up so the following episode appears seamlessly
+        if played && removedResumeItems.contains(where: \.isEpisode) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let hiddenIds = self.loadHiddenResumeIds()
+                let resumeIds = Set(self.resumeItems.map(\.Id))
+                let freshNextUp = await self.fetchItems(
+                    path: "/Shows/NextUp?UserId=\(self.userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(self.standardItemFields)"
+                )
+                self.nextUpItems = freshNextUp
+                    .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
+                    .map { self.overlayLiveUserData(on: $0) }
+                if let pid = self.activeProfileId {
+                    self.persistCurrentHomeSnapshot(for: pid)
+                }
+            }
+        }
+        return true
     }
 
-    func setFavorite(itemId: String, favorite: Bool) async -> Bool {
+    func setFavorite(itemId: String, favorite: Bool, itemSnapshot: EmbyItem? = nil) async -> Bool {
         guard let url = endpointURL("/Users/\(userId)/FavoriteItems/\(itemId)") else { return false }
+
+        let wasInFav = favoriteItemIds.contains(itemId)
+        let wasExplicitUnfav = explicitlyUnfavoritedIds.contains(itemId)
+        let previousCachedFavorites = cachedFavoriteItems
+
+        // Optimistic UI update across Home, Library, Search, Favorites & Detail
+        verifiedUserDataIds.insert(itemId)
+        if favorite {
+            explicitlyUnfavoritedIds.remove(itemId)
+            favoriteItemIds.insert(itemId)
+            if let snap = itemSnapshot, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
+                cachedFavoriteItems.insert(overlayLiveUserData(on: snap), at: 0)
+            }
+        } else {
+            favoriteItemIds.remove(itemId)
+            explicitlyUnfavoritedIds.insert(itemId)
+            cachedFavoriteItems.removeAll { $0.Id == itemId }
+        }
+        persistKnownUserDataSets()
+        propagateUserDataIntoLoadedCollections(for: itemId)
+        favoritesRevision &+= 1
+
         var req = URLRequest(url: url)
         req.httpMethod = favorite ? "POST" : "DELETE"
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         guard let (_, res) = try? await session.data(for: req),
               let http = res as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else { return false }
-        if !favorite {
-            cachedFavoriteItems.removeAll { $0.Id == itemId }
+              (200...299).contains(http.statusCode) else {
+            // Roll back on failure
+            if wasInFav { favoriteItemIds.insert(itemId) } else { favoriteItemIds.remove(itemId) }
+            if wasExplicitUnfav { explicitlyUnfavoritedIds.insert(itemId) } else { explicitlyUnfavoritedIds.remove(itemId) }
+            cachedFavoriteItems = previousCachedFavorites
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: itemId)
+            favoritesRevision &+= 1
+            return false
         }
-        favoritesRevision &+= 1
         return true
     }
 
@@ -1051,15 +1671,13 @@ final class EmbyService: ObservableObject {
         sortOrder: String = "Descending",
         watchedFilter: Bool? = nil
     ) async -> [EmbyItem] {
-        var filters = ["IsFavorite"]
-        if let watchedFilter {
-            filters.append(watchedFilter ? "IsPlayed" : "IsUnplayed")
-        }
+        // Note: Only pass Filters=IsFavorite to the server and apply watchedFilter locally via isEffectivelyPlayed,
+        // because custom CDN Emby backends strip Played=false on Filters=IsFavorite responses!
         var comps = URLComponents()
         comps.queryItems = [
             URLQueryItem(name: "Recursive", value: "true"),
             URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
-            URLQueryItem(name: "Filters", value: filters.joined(separator: ",")),
+            URLQueryItem(name: "Filters", value: "IsFavorite"),
             URLQueryItem(name: "SortBy", value: sortBy),
             URLQueryItem(name: "SortOrder", value: sortOrder),
             URLQueryItem(name: "Limit", value: "300"),
@@ -1067,12 +1685,24 @@ final class EmbyService: ObservableObject {
             URLQueryItem(name: "Fields", value: standardItemFields)
         ]
         let q = comps.percentEncodedQuery ?? ""
-        let fetched = await fetchItems(path: "/Users/\(userId)/Items?\(q)")
-            .map { overlayFreshLocalProgress(on: $0) }
-        if watchedFilter == nil && sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
-            self.cachedFavoriteItems = fetched
+        let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)")
+        if outcome.didSucceed {
+            let serverFavIds = Set(outcome.items.map(\.Id)).subtracting(explicitlyUnfavoritedIds)
+            if favoriteItemIds != serverFavIds {
+                favoriteItemIds = serverFavIds
+                persistKnownUserDataSets()
+            }
         }
-        return fetched
+        let overlaid = outcome.items
+            .filter { !explicitlyUnfavoritedIds.contains($0.Id) }
+            .map { overlayLiveUserData(on: $0) }
+        if sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
+            self.cachedFavoriteItems = overlaid
+        }
+        if let watchedFilter {
+            return overlaid.filter { isEffectivelyPlayed($0) == watchedFilter }
+        }
+        return overlaid
     }
 
     /// Removes an item from "继续观看" immediately and syncs HideFromResume with Emby server
@@ -1448,7 +2078,12 @@ final class EmbyService: ObservableObject {
     }
 
     private func fetchItemsWithCount(path: String) async -> (items: [EmbyItem], total: Int) {
-        guard let url = endpointURL(path) else { return ([], 0) }
+        let res = await fetchItemsWithStatus(path: path)
+        return (res.items, res.total)
+    }
+
+    private func fetchItemsWithStatus(path: String) async -> (items: [EmbyItem], total: Int, didSucceed: Bool) {
+        guard let url = endpointURL(path) else { return ([], 0, false) }
         var req = URLRequest(url: url)
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
@@ -1458,18 +2093,22 @@ final class EmbyService: ObservableObject {
                 if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 429 {
                     self.errorMessage = describeHTTPError(statusCode: http.statusCode)
                 }
-                return ([], 0)
+                return ([], 0, false)
             }
             if let wrapped = try? JSONDecoder().decode(EmbyItemsResponse.self, from: data) {
-                return (wrapped.Items, wrapped.TotalRecordCount ?? wrapped.Items.count)
+                harvestPositiveUserData(from: wrapped.Items)
+                let overlaid = wrapped.Items.map { overlayLiveUserData(on: $0) }
+                return (overlaid, wrapped.TotalRecordCount ?? overlaid.count, true)
             }
             if let array = try? JSONDecoder().decode([EmbyItem].self, from: data) {
-                return (array, array.count)
+                harvestPositiveUserData(from: array)
+                let overlaid = array.map { overlayLiveUserData(on: $0) }
+                return (overlaid, overlaid.count, true)
             }
         } catch {
             // Silently return empty on transient cancellations
         }
-        return ([], 0)
+        return ([], 0, false)
     }
 
     // MARK: - Device Profiles

@@ -28,20 +28,30 @@ struct FavoritesView: View {
     @ViewState private var isLoading: Bool = false
     @ViewState private var hasLoadedOnce: Bool = false
 
+    private var activeFavoriteItems: [EmbyItem] {
+        items.filter { item in
+            guard emby.isEffectivelyFavorite(item) else { return false }
+            if let wantPlayed = watchedFilter.boolValue {
+                return emby.isEffectivelyPlayed(item) == wantPlayed
+            }
+            return true
+        }
+    }
+
     private var favoriteMovies: [EmbyItem] {
-        items.filter { $0.isMovie }
+        activeFavoriteItems.filter { $0.isMovie }
     }
 
     private var favoriteSeries: [EmbyItem] {
-        items.filter { $0.isSeries }
+        activeFavoriteItems.filter { $0.isSeries }
     }
 
     private var favoriteEpisodes: [EmbyItem] {
-        items.filter { $0.isEpisode }
+        activeFavoriteItems.filter { $0.isEpisode }
     }
 
     private var favoriteOthers: [EmbyItem] {
-        items.filter { !$0.isMovie && !$0.isSeries && !$0.isEpisode }
+        activeFavoriteItems.filter { !$0.isMovie && !$0.isSeries && !$0.isEpisode }
     }
 
     private var visibleCategoryTabs: [FavoriteCategoryTab] {
@@ -54,7 +64,7 @@ struct FavoritesView: View {
     private var hasAnyVisibleItems: Bool {
         switch categoryTab {
         case .all:
-            return !items.isEmpty
+            return !activeFavoriteItems.isEmpty
         case .movies:
             return !favoriteMovies.isEmpty
         case .series:

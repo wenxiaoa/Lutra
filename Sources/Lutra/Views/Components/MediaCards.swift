@@ -40,6 +40,9 @@ struct UpNextWideCard: View {
     @ViewState private var isHovered = false
 
     var body: some View {
+        let liveItem = emby.overlayLiveUserData(on: item)
+        let effectivePlayed = emby.isEffectivelyPlayed(liveItem)
+
         VStack(alignment: .leading, spacing: 9) {
             ZStack(alignment: .bottomLeading) {
                 wideArtworkSurface(width: 308, height: 173)
@@ -61,7 +64,7 @@ struct UpNextWideCard: View {
                 // Bottom Overlay: Episode Badge + Dedicated Play Button + Progress Bar
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .bottom) {
-                        if let code = item.episodeShortCode {
+                        if let code = liveItem.episodeShortCode {
                             Text(code)
                                 .font(.system(size: 10.5, weight: .bold, design: .rounded))
                                 .foregroundStyle(.white.opacity(0.96))
@@ -93,15 +96,15 @@ struct UpNextWideCard: View {
                                 .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
                         }
                         .buttonStyle(.plain)
-                        .help(item.resumeSeconds > 15 ? "直接继续播放" : "直接播放")
+                        .help(!effectivePlayed && liveItem.resumeSeconds > 15 ? "直接继续播放" : "直接播放")
                     }
 
-                    if item.progressRatio > 0 {
+                    if !effectivePlayed && liveItem.progressRatio > 0 {
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.white.opacity(0.28))
                                 Capsule().fill(Color.white)
-                                    .frame(width: max(geo.size.width * item.progressRatio, 6))
+                                    .frame(width: max(geo.size.width * liveItem.progressRatio, 6))
                             }
                         }
                         .frame(height: 4)
@@ -131,6 +134,12 @@ struct UpNextWideCard: View {
             // Clicking anywhere on the card (outside the Play button) opens the Detail Page!
             .onTapGesture(perform: onOpenDetail)
             .onHover { isHovered = $0 }
+            .task(id: isHovered) {
+                guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
+            }
 
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(item.displayTitle)
@@ -314,6 +323,12 @@ struct LandscapeShowcaseCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             .onTapGesture(perform: onSelect)
             .onHover { isHovered = $0 }
+            .task(id: isHovered) {
+                guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
+            }
         }
         .contextMenu {
             MediaItemContextMenu(
@@ -374,6 +389,7 @@ struct PosterCardView: View {
     let item: EmbyItem
     @ObservedObject var emby: EmbyService
     var width: CGFloat = 168
+    var isCurrentViewing: Bool = false
     let onSelect: () -> Void
     let onPlayDirect: () -> Void
     var onRefreshRequested: (() -> Void)? = nil
@@ -430,7 +446,15 @@ struct PosterCardView: View {
 
                         Spacer()
 
-                        if item.isSeries, let count = item.UserData?.UnplayedItemCount, count > 0 {
+                        if isCurrentViewing {
+                            Text("当前查看")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 7.5)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.96), in: Capsule())
+                                .shadow(color: .black.opacity(0.5), radius: 4, y: 2)
+                        } else if item.isSeries, let count = item.UserData?.UnplayedItemCount, count > 0 {
                             Text("\(count)")
                                 .font(.system(size: 10.5, weight: .bold, design: .rounded))
                                 .foregroundStyle(.black)
@@ -473,14 +497,15 @@ struct PosterCardView: View {
                 }
 
                 // Bottom Progress Bar if Partially Watched (Monochrome Apple TV White)
-                if item.progressRatio > 0 && !item.isPlayed {
+                let liveItem = emby.overlayLiveUserData(on: item)
+                if liveItem.progressRatio > 0 && !emby.isEffectivelyPlayed(liveItem) {
                     VStack {
                         Spacer()
                         GeometryReader { geo in
                             ZStack(alignment: .leading) {
                                 Capsule().fill(Color.black.opacity(0.62))
                                 Capsule().fill(Color.white.opacity(0.95))
-                                    .frame(width: max(geo.size.width * item.progressRatio, 5))
+                                    .frame(width: max(geo.size.width * liveItem.progressRatio, 5))
                             }
                         }
                         .frame(height: 4)
@@ -495,11 +520,14 @@ struct PosterCardView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [.white.opacity(isHovered ? 0.45 : 0.20), .white.opacity(isHovered ? 0.14 : 0.05)],
+                            colors: [
+                                .white.opacity(isCurrentViewing ? 0.62 : (isHovered ? 0.45 : 0.20)),
+                                .white.opacity(isCurrentViewing ? 0.28 : (isHovered ? 0.14 : 0.05))
+                            ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1
+                        lineWidth: isCurrentViewing ? 1.4 : 1
                     )
             )
             .shadow(color: .black.opacity(isHovered ? 0.55 : 0.28), radius: isHovered ? 18 : 7, y: isHovered ? 10 : 5)
@@ -509,6 +537,12 @@ struct PosterCardView: View {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .onTapGesture(perform: onSelect)
             .onHover { isHovered = $0 }
+            .task(id: isHovered) {
+                guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
+            }
 
             // Fixed-Height Crisp Typography Footer (Guaranteed Baseline Alignment Across Row!)
             VStack(alignment: .leading, spacing: 2.5) {
@@ -560,9 +594,13 @@ struct MediaItemContextMenu: View {
     var onRefreshRequested: (() -> Void)?
 
     var body: some View {
-        if !item.isSeries {
+        let liveItem = emby.overlayLiveUserData(on: item)
+        let effectivePlayed = emby.isEffectivelyPlayed(liveItem)
+        let effectiveFavorite = emby.isEffectivelyFavorite(liveItem)
+
+        if !liveItem.isSeries {
             Button(action: onPlay) {
-                Label(item.resumeSeconds > 15 ? "继续播放" : "立即播放", systemImage: "play.fill")
+                Label(!effectivePlayed && liveItem.resumeSeconds > 15 ? "继续播放" : "立即播放", systemImage: "play.fill")
             }
         }
 
@@ -574,20 +612,20 @@ struct MediaItemContextMenu: View {
 
         Button {
             Task {
-                _ = await emby.setPlayed(itemId: item.Id, played: !item.isPlayed)
+                _ = await emby.setPlayed(itemId: item.Id, played: !effectivePlayed)
                 onRefreshRequested?()
             }
         } label: {
-            Label(item.isPlayed ? "标记为未观看" : "标记为已观看", systemImage: item.isPlayed ? "eye.slash" : "checkmark.circle")
+            Label(effectivePlayed ? "标记为未观看" : "标记为已观看", systemImage: effectivePlayed ? "eye.slash" : "checkmark.circle")
         }
 
         Button {
             Task {
-                _ = await emby.setFavorite(itemId: item.Id, favorite: !item.isFavorite)
+                _ = await emby.setFavorite(itemId: item.Id, favorite: !effectiveFavorite, itemSnapshot: liveItem)
                 onRefreshRequested?()
             }
         } label: {
-            Label(item.isFavorite ? "取消收藏" : "加入收藏", systemImage: item.isFavorite ? "heart.slash" : "heart")
+            Label(effectiveFavorite ? "取消收藏" : "加入收藏", systemImage: effectiveFavorite ? "heart.slash" : "heart")
         }
 
         if let onRemoveFromContinueWatching {

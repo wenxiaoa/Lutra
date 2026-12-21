@@ -293,9 +293,17 @@ struct RootView: View {
                 },
                 onOpenItem: { nextItem in
                     withAnimation(.easeInOut(duration: 0.22)) {
-                        // Sibling episode switch replaces current episode slot instead of stacking infinitely
-                        if detailItem.isEpisode && nextItem.isEpisode && detailItem.SeriesId != nil && detailItem.SeriesId == nextItem.SeriesId,
-                           !detailStack.isEmpty {
+                        // If target item is already earlier in the stack (e.g. switching between Iron Man 1 <-> 2), unwind to it cleanly
+                        if let existingIdx = detailStack.lastIndex(where: {
+                            if case .item(let it) = $0 { return it.Id == nextItem.Id }
+                            return false
+                        }) {
+                            if existingIdx + 1 < detailStack.count {
+                                detailStack.removeSubrange((existingIdx + 1)...)
+                            }
+                        } else if detailItem.isEpisode && nextItem.isEpisode && detailItem.SeriesId != nil && detailItem.SeriesId == nextItem.SeriesId,
+                                  !detailStack.isEmpty {
+                            // Sibling episode switch replaces current episode slot instead of stacking infinitely
                             detailStack[detailStack.count - 1] = .item(nextItem)
                         } else {
                             detailStack.append(.item(nextItem))

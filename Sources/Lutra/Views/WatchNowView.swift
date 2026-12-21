@@ -100,9 +100,6 @@ struct WatchNowView: View {
                             },
                             onRemoveFromContinueWatching: {
                                 Task { await emby.removeFromContinueWatching(itemId: item.Id) }
-                            },
-                            onRefreshRequested: {
-                                Task { await emby.fetchHomeContent(force: true) }
                             }
                         )
                     }
@@ -146,8 +143,7 @@ struct WatchNowView: View {
                                 item: item,
                                 emby: emby,
                                 onSelect: { onOpenItem(item) },
-                                onPlayDirect: { onPlayItem(PlaybackLaunchRequest(item: item)) },
-                                onRefreshRequested: { Task { await emby.fetchHomeContent(force: true) } }
+                                onPlayDirect: { onPlayItem(PlaybackLaunchRequest(item: item)) }
                             )
                         }
                     }
@@ -157,8 +153,7 @@ struct WatchNowView: View {
                                 item: item,
                                 emby: emby,
                                 onSelect: { onOpenItem(item) },
-                                onPlayDirect: { onOpenItem(item) },
-                                onRefreshRequested: { Task { await emby.fetchHomeContent(force: true) } }
+                                onPlayDirect: { onOpenItem(item) }
                             )
                         }
                     }
@@ -188,9 +183,6 @@ struct WatchNowView: View {
                                     } else {
                                         onPlayItem(PlaybackLaunchRequest(item: item))
                                     }
-                                },
-                                onRefreshRequested: {
-                                    Task { await emby.fetchHomeContent(force: true) }
                                 }
                             )
                         }
@@ -210,9 +202,6 @@ struct WatchNowView: View {
                                     } else {
                                         onPlayItem(PlaybackLaunchRequest(item: item))
                                     }
-                                },
-                                onRefreshRequested: {
-                                    Task { await emby.fetchHomeContent(force: true) }
                                 }
                             )
                         }

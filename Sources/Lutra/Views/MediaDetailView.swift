@@ -15,6 +15,7 @@ struct MediaDetailView: View {
     @ViewState private var selectedSeasonId: String?
     @ViewState private var episodes: [EmbyItem] = []
     @ViewState private var collectionItems: [EmbyItem] = []
+    @ViewState private var collectionSectionTitle: String = "合集收录作品"
     @ViewState private var similarItems: [EmbyItem] = []
     @ViewState private var isLoadingEpisodes = false
     @ViewState private var isLoadingCollection = false
@@ -80,10 +81,10 @@ struct MediaDetailView: View {
 
     private var primaryPlayableEpisode: EmbyItem? {
         guard item.isSeries else { return nil }
-        if let inProgress = episodes.first(where: { $0.resumeSeconds > 15 && !$0.isPlayed }) {
+        if let inProgress = episodes.first(where: { $0.resumeSeconds > 15 && !emby.isEffectivelyPlayed($0) }) {
             return inProgress
         }
-        if let nextUnplayed = episodes.first(where: { !$0.isPlayed }) {
+        if let nextUnplayed = episodes.first(where: { !emby.isEffectivelyPlayed($0) }) {
             return nextUnplayed
         }
         return episodes.first
@@ -92,10 +93,10 @@ struct MediaDetailView: View {
     private var primaryPlayableCollectionItem: EmbyItem? {
         guard item.isBoxSet else { return nil }
         let playableMovies = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
-        if let inProgress = playableMovies.first(where: { $0.resumeSeconds > 15 && !$0.isPlayed }) {
+        if let inProgress = playableMovies.first(where: { $0.resumeSeconds > 15 && !emby.isEffectivelyPlayed($0) }) {
             return inProgress
         }
-        if let nextUnplayed = playableMovies.first(where: { !$0.isPlayed }) {
+        if let nextUnplayed = playableMovies.first(where: { !emby.isEffectivelyPlayed($0) }) {
             return nextUnplayed
         }
         return playableMovies.first
@@ -143,8 +144,8 @@ struct MediaDetailView: View {
                 overviewAndPureValuesSection
                     .padding(.horizontal, 44)
 
-                // 4. TV Series / Sibling Episodes OR BoxSet Collection Movies Browser
-                if item.isBoxSet {
+                // 4. TV Series / Sibling Episodes OR BoxSet / Movie Franchise Series Collection
+                if item.isBoxSet || (item.isMovie && !collectionItems.isEmpty) {
                     collectionItemsSection
                 } else if item.isSeries || (item.isEpisode && !episodes.isEmpty) {
                     seasonsAndEpisodesSection
@@ -181,13 +182,25 @@ struct MediaDetailView: View {
             await loadFullDetails()
         }
         .onReceive(emby.$localPlaybackSnapshots) { _ in
-            self.item = emby.overlayFreshLocalProgress(on: self.item)
+            self.item = emby.overlayLiveUserData(on: self.item)
             if !self.episodes.isEmpty {
-                self.episodes = self.episodes.map { emby.overlayFreshLocalProgress(on: $0) }
+                self.episodes = self.episodes.map { emby.overlayLiveUserData(on: $0) }
             }
             if !self.collectionItems.isEmpty {
-                self.collectionItems = self.collectionItems.map { emby.overlayFreshLocalProgress(on: $0) }
+                self.collectionItems = self.collectionItems.map { emby.overlayLiveUserData(on: $0) }
             }
+        }
+        .onReceive(emby.$playedItemIds) { _ in
+            self.item = emby.overlayLiveUserData(on: self.item)
+            if !self.episodes.isEmpty {
+                self.episodes = self.episodes.map { emby.overlayLiveUserData(on: $0) }
+            }
+            if !self.collectionItems.isEmpty {
+                self.collectionItems = self.collectionItems.map { emby.overlayLiveUserData(on: $0) }
+            }
+        }
+        .onReceive(emby.$favoriteItemIds) { _ in
+            self.item = emby.overlayLiveUserData(on: self.item)
         }
         .onChange(of: primaryPlayableEpisode?.Id) { _, _ in
             syncDefaultTracksForActiveSource()
@@ -451,13 +464,15 @@ struct MediaDetailView: View {
                                     )
                                 }
                             } else {
-                                let hasResume = item.resumeSeconds > 15 || item.progressRatio > 0.01
-                                let pctText = Int(round(item.progressRatio * 100))
+                                let liveItem = emby.overlayLiveUserData(on: item)
+                                let effectivePlayed = emby.isEffectivelyPlayed(liveItem)
+                                let hasResume = !effectivePlayed && (liveItem.resumeSeconds > 15 || liveItem.progressRatio > 0.01)
+                                let pctText = Int(round(liveItem.progressRatio * 100))
                                 LiquidGlassProgressPlayButton(
                                     title: hasResume
-                                        ? "继续播放 · \(pctText)%（\(item.resumeTimeFormatted)）"
+                                        ? "继续播放 · \(pctText)%（\(liveItem.resumeTimeFormatted)）"
                                         : "立即播放",
-                                    progress: hasResume ? item.progressRatio : 0,
+                                    progress: hasResume ? liveItem.progressRatio : 0,
                                     action: {
                                         launchPlayback(fromBeginning: false)
                                     }
@@ -481,13 +496,14 @@ struct MediaDetailView: View {
                                 }
                             }
 
+                            let itemIsPlayed = emby.isEffectivelyPlayed(item)
                             DetailCircleToggleButton(
                                 icon: "checkmark",
-                                isActive: item.isPlayed,
-                                helpText: item.isPlayed ? "标记为未观看" : "标记为已观看",
+                                isActive: itemIsPlayed,
+                                helpText: itemIsPlayed ? "标记为未观看" : "标记为已观看",
                                 action: {
                                     Task {
-                                        let target = !item.isPlayed
+                                        let target = !emby.isEffectivelyPlayed(item)
                                         if await emby.setPlayed(itemId: item.Id, played: target),
                                            let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
                                             self.item = refreshed
@@ -496,14 +512,15 @@ struct MediaDetailView: View {
                                 }
                             )
 
+                            let itemIsFavorite = emby.isEffectivelyFavorite(item)
                             DetailCircleToggleButton(
-                                icon: item.isFavorite ? "heart.fill" : "heart",
-                                isActive: item.isFavorite,
-                                helpText: item.isFavorite ? "取消收藏" : "加入收藏",
+                                icon: itemIsFavorite ? "heart.fill" : "heart",
+                                isActive: itemIsFavorite,
+                                helpText: itemIsFavorite ? "取消收藏" : "加入收藏",
                                 action: {
                                     Task {
-                                        let target = !item.isFavorite
-                                        if await emby.setFavorite(itemId: item.Id, favorite: target),
+                                        let target = !emby.isEffectivelyFavorite(item)
+                                        if await emby.setFavorite(itemId: item.Id, favorite: target, itemSnapshot: item),
                                            let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
                                             self.item = refreshed
                                         }
@@ -757,59 +774,89 @@ struct MediaDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - BoxSet Movie Collection Section
+    // MARK: - BoxSet & Movie Franchise Series Collection Section
 
     private var collectionItemsSection: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("合集收录作品")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.96))
+        let playableQueue = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
 
-                Spacer()
+        return Group {
+            if item.isBoxSet {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(collectionSectionTitle)
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.96))
 
-                if !collectionItems.isEmpty {
-                    Text("共 \(collectionItems.count) 部 · 按上映年份排序")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.5))
-                }
-            }
-            .padding(.horizontal, 44)
+                        Spacer()
 
-            if isLoadingCollection && collectionItems.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView("加载合集作品...")
-                        .tint(.white)
-                    Spacer()
-                }
-                .padding(.vertical, 36)
-            } else if !collectionItems.isEmpty {
-                let playableQueue = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 168, maximum: 196), spacing: 22)],
-                    spacing: 28
-                ) {
-                    ForEach(collectionItems) { child in
-                        PosterCardView(
-                            item: child,
-                            emby: emby,
-                            width: 168,
-                            onSelect: { onOpenItem(child) },
-                            onPlayDirect: {
-                                if child.isSeries || child.isBoxSet {
-                                    onOpenItem(child)
-                                } else {
-                                    onPlay(PlaybackLaunchRequest(
-                                        item: child,
-                                        episodeQueue: playableQueue
-                                    ))
-                                }
+                        if !collectionItems.isEmpty {
+                            Text("共 \(collectionItems.count) 部 · 按上映年份排序")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                    }
+                    .padding(.horizontal, 44)
+
+                    if isLoadingCollection && collectionItems.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView("加载合集作品...")
+                                .tint(.white)
+                            Spacer()
+                        }
+                        .padding(.vertical, 36)
+                    } else if !collectionItems.isEmpty {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 168, maximum: 196), spacing: 22)],
+                            spacing: 28
+                        ) {
+                            ForEach(collectionItems) { child in
+                                PosterCardView(
+                                    item: child,
+                                    emby: emby,
+                                    width: 168,
+                                    onSelect: { onOpenItem(child) },
+                                    onPlayDirect: {
+                                        if child.isSeries || child.isBoxSet {
+                                            onOpenItem(child)
+                                        } else {
+                                            onPlay(PlaybackLaunchRequest(
+                                                item: child,
+                                                episodeQueue: playableQueue
+                                            ))
+                                        }
+                                    }
+                                )
                             }
-                        )
+                        }
+                        .padding(.horizontal, 44)
                     }
                 }
-                .padding(.horizontal, 44)
+            } else {
+                // On individual Movie Detail pages (e.g.《钢铁侠》), render the sibling movie series shelf!
+                MediaShelfSection(
+                    title: collectionSectionTitle,
+                    subtitle: "共 \(collectionItems.count) 部 · 按上映年份排序",
+                    items: collectionItems
+                ) { child in
+                    PosterCardView(
+                        item: child,
+                        emby: emby,
+                        width: 168,
+                        isCurrentViewing: child.Id == item.Id,
+                        onSelect: {
+                            if child.Id != item.Id {
+                                onOpenItem(child)
+                            }
+                        },
+                        onPlayDirect: {
+                            onPlay(PlaybackLaunchRequest(
+                                item: child,
+                                episodeQueue: playableQueue
+                            ))
+                        }
+                    )
+                }
             }
         }
     }
@@ -890,7 +937,7 @@ struct MediaDetailView: View {
                             },
                             onTogglePlayed: {
                                 Task {
-                                    let target = !ep.isPlayed
+                                    let target = !emby.isEffectivelyPlayed(ep)
                                     if await emby.setPlayed(itemId: ep.Id, played: target) {
                                         let sid = item.isSeries ? item.Id : (item.SeriesId ?? "")
                                         if !sid.isEmpty {
@@ -966,6 +1013,7 @@ struct MediaDetailView: View {
 
     private func launchPlayback(fromBeginning: Bool) {
         let chosenSaved = selectedSavedSubtitle
+        let movieSeriesQueue = item.isMovie ? collectionItems.filter(\.isMovie) : episodes
         onPlay(PlaybackLaunchRequest(
             item: item,
             mediaSourceId: activeMediaSource?.Id,
@@ -974,7 +1022,7 @@ struct MediaDetailView: View {
             preferredLocalSubtitlePath: chosenSaved.map { subtitleService.localFileURL(for: $0, itemId: item.Id).path },
             preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
             startFromBeginning: fromBeginning,
-            episodeQueue: episodes
+            episodeQueue: movieSeriesQueue
         ))
     }
 
@@ -1027,12 +1075,28 @@ struct MediaDetailView: View {
             await loadEpisodes(seriesId: seriesId, seasonId: targetSeason)
         } else if item.isBoxSet {
             isLoadingCollection = true
+            self.collectionSectionTitle = "合集收录作品"
             self.collectionItems = await emby.fetchCollectionItems(boxSetId: item.Id)
             isLoadingCollection = false
         }
 
         let simTargetId = (item.isEpisode ? item.SeriesId : item.Id) ?? item.Id
-        self.similarItems = await emby.fetchSimilar(itemId: simTargetId)
+        if item.isMovie {
+            async let simTask = emby.fetchSimilar(itemId: simTargetId)
+            async let seriesTask = emby.fetchMovieSeriesCollection(for: item)
+            let (fetchedSimilar, franchise) = await (simTask, seriesTask)
+            if let franchise, franchise.items.count >= 2 {
+                self.collectionSectionTitle = franchise.title
+                self.collectionItems = franchise.items
+                let seriesIds = Set(franchise.items.map(\.Id))
+                self.similarItems = fetchedSimilar.filter { !seriesIds.contains($0.Id) }
+            } else {
+                self.collectionItems = []
+                self.similarItems = fetchedSimilar
+            }
+        } else {
+            self.similarItems = await emby.fetchSimilar(itemId: simTargetId)
+        }
     }
 
     private func loadEpisodes(seriesId: String, seasonId: String?) async {
@@ -1059,8 +1123,12 @@ private struct EpisodeCardRow: View {
     private let thumbWidth: CGFloat = 210
     private let thumbHeight: CGFloat = 118
 
+    private var effectiveEpisodePlayed: Bool {
+        emby.isEffectivelyPlayed(episode)
+    }
+
     private var isCompletelyUnwatched: Bool {
-        !episode.isPlayed && episode.progressRatio <= 0.005
+        !effectiveEpisodePlayed && episode.progressRatio <= 0.005
     }
 
     var body: some View {
@@ -1099,11 +1167,11 @@ private struct EpisodeCardRow: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 10)
-                .padding(.bottom, (episode.progressRatio > 0 && !episode.isPlayed) ? 14 : 10)
+                .padding(.bottom, (episode.progressRatio > 0 && !effectiveEpisodePlayed) ? 14 : 10)
                 .help("立即播放本集")
 
                 // Watch Progress Bar pinned strictly inside thumbnail width (only when partially watched)
-                if episode.progressRatio > 0 && !episode.isPlayed {
+                if episode.progressRatio > 0 && !effectiveEpisodePlayed {
                     let barTrackWidth = thumbWidth - 16
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.black.opacity(0.62))
@@ -1202,7 +1270,7 @@ private struct EpisodeCardRow: View {
         .animation(.easeOut(duration: 0.16), value: isHovered)
         .contextMenu {
             Button(action: onPlayDirect) {
-                Label(episode.resumeSeconds > 15 ? "继续播放本集" : "立即播放本集", systemImage: "play.fill")
+                Label(!effectiveEpisodePlayed && episode.resumeSeconds > 15 ? "继续播放本集" : "立即播放本集", systemImage: "play.fill")
             }
             if !isCurrentViewing {
                 Button(action: onOpenEpisodeDetail) {
@@ -1213,8 +1281,8 @@ private struct EpisodeCardRow: View {
                 Divider()
                 Button(action: onTogglePlayed) {
                     Label(
-                        episode.isPlayed ? "标记为未观看" : "标记为已观看",
-                        systemImage: episode.isPlayed ? "eye.slash" : "checkmark.circle"
+                        effectiveEpisodePlayed ? "标记为未观看" : "标记为已观看",
+                        systemImage: effectiveEpisodePlayed ? "eye.slash" : "checkmark.circle"
                     )
                 }
             }

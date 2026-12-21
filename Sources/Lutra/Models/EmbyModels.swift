@@ -296,7 +296,7 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var isSeason: Bool { itemType == "Season" }
     var isEpisode: Bool { itemType == "Episode" }
     var isMovie: Bool { itemType == "Movie" }
-    var isBoxSet: Bool { itemType == "BoxSet" || (CollectionType ?? "").lowercased() == "boxsets" }
+    var isBoxSet: Bool { itemType == "BoxSet" }
 
     var hasBackdrop: Bool {
         if let tags = BackdropImageTags, !tags.isEmpty { return true }
