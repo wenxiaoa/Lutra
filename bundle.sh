@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="Lutra"
-VERSION="${LUTRA_VERSION:-1.2.2}"
-BUILD_NUM="${LUTRA_BUILD:-13}"
+VERSION="${LUTRA_VERSION:-1.3.0}"
+BUILD_NUM="${LUTRA_BUILD:-14}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -22,8 +22,19 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
-echo "==> 3/6 Bundling self-contained libmpv Frameworks closure..."
+echo "==> 3/6 Bundling self-contained libmpv + MoltenVK Frameworks closure..."
 python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}"
+mkdir -p "${RESOURCES_DIR}/vulkan/icd.d"
+cat > "${RESOURCES_DIR}/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "../../../Frameworks/libMoltenVK.dylib",
+        "api_version": "1.4.0",
+        "is_portability_driver": true
+    }
+}
+EOF
 
 echo "==> 4/6 Generating native Lutra AppIcon.icns..."
 ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"

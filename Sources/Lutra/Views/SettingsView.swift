@@ -17,8 +17,11 @@ struct SettingsView: View {
     @ViewState private var isCheckingUpdate: Bool = false
     @ViewState private var updateStatusText: String? = nil
     @ViewState private var latestReleaseURL: URL? = nil
+    @ViewState private var bufferProfile: PlaybackBufferProfile = PlaybackBufferProfile(
+        rawValue: UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? ""
+    ) ?? .peakEvening
 
-    private static let currentAppVersion = "1.2.2"
+    private static let currentAppVersion = "1.3.0"
 
     var body: some View {
         ZStack {
@@ -255,6 +258,83 @@ struct SettingsView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+                    }
+                    .padding(22)
+                    .liquidGlassRounded(cornerRadius: 20)
+
+                    // 3b. Compliant Single-Stream Readahead Buffer Card ("网络缓冲与晚高峰抗卡顿")
+                    VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("网络缓冲与晚高峰抗卡顿")
+                                .font(.system(size: 15.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.95))
+                            Text("采用官方允许的播放器单连接顺序内存预读策略，播放中也可在控制栏「更多选项」随时无感切换")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.52))
+                        }
+
+                        VStack(spacing: 8) {
+                            ForEach(PlaybackBufferProfile.allCases) { profile in
+                                let isChosen = (bufferProfile == profile)
+                                Button {
+                                    bufferProfile = profile
+                                    UserDefaults.standard.set(profile.rawValue, forKey: PlaybackBufferProfile.storageKey)
+                                } label: {
+                                    HStack(alignment: .top, spacing: 12) {
+                                        Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(isChosen ? .white : .white.opacity(0.4))
+                                            .padding(.top, 1)
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            HStack(spacing: 8) {
+                                                Text(profile.shortLabel)
+                                                    .font(.system(size: 13.5, weight: isChosen ? .semibold : .medium))
+                                                    .foregroundStyle(.white.opacity(isChosen ? 0.96 : 0.78))
+                                                if profile == .peakEvening {
+                                                    Text("默认推荐")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                        .foregroundStyle(.black)
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.white.opacity(0.92), in: Capsule())
+                                                }
+                                            }
+                                            Text(profile.settingsSubtitle)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.white.opacity(0.50))
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        }
+
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(isChosen ? Color.white.opacity(0.10) : Color.white.opacity(0.035))
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: "shield.lefthalf.filled.badge.checkmark")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.76))
+                                .padding(.top, 1)
+                            Text("合规防封提示：服务端明确严禁使用下载工具离线缓存或批量拉取视频文件（触发流量风控将自动封号）。大内存单流顺序预读完全符合单设备 1 路并发规范——周末晚高峰开场暂停片刻即可提前缓冲数十分钟正片；若使用国内直连/中转线路，请确保代理规则配置为 DIRECT 直连。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.white.opacity(0.56))
+                                .lineSpacing(2)
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(Color.white.opacity(0.04))
+                        )
                     }
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)

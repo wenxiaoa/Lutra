@@ -3,7 +3,65 @@ import AppKit
 import QuartzCore
 import CMPV
 
-// MARK: - Persistent ASS Render Mode & Discovered Track Models
+// MARK: - Persistent ASS Render Mode, Compliant Readahead Buffer Profile & Discovered Track Models
+
+enum PlaybackBufferProfile: String, CaseIterable, Identifiable {
+    case standard = "standard"       // 256 MB (日常均衡)
+    case peakEvening = "evening"     // 1 GB (周末晚高峰抗抖动)
+    case ultraCinema = "ultra"       // 2 GB (重度单流预读)
+
+    static let storageKey = "lutra_buffer_profile_v1"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .standard: return "标准缓冲 · 256 MB"
+        case .peakEvening: return "晚高峰抗卡顿 · 1 GB"
+        case .ultraCinema: return "重度单流预读 · 2 GB"
+        }
+    }
+
+    var settingsSubtitle: String {
+        switch self {
+        case .standard: return "适合网络顺畅时段，内存占用低（前向缓存 256 MB）"
+        case .peakEvening: return "推荐周末晚间开启：通过合法单流顺序预读 1 GB（约 25 分钟 1080p）熨平代理瞬时掉速"
+        case .ultraCinema: return "大内存 Mac 专享：单连接顺序预读最高 2 GB，开场暂停片刻即可缓冲大半部电影，零封号风险"
+        }
+    }
+
+    var demuxerMaxBytesOption: String {
+        switch self {
+        case .standard: return "256MiB"
+        case .peakEvening: return "1024MiB"
+        case .ultraCinema: return "2048MiB"
+        }
+    }
+
+    var demuxerMaxBackBytesOption: String {
+        switch self {
+        case .standard: return "64MiB"
+        case .peakEvening: return "160MiB"
+        case .ultraCinema: return "256MiB"
+        }
+    }
+
+    var cacheSecsOption: String {
+        switch self {
+        case .standard: return "120"
+        case .peakEvening: return "900"
+        case .ultraCinema: return "1800"
+        }
+    }
+
+    var readaheadSecsOption: String {
+        switch self {
+        case .standard: return "40"
+        case .peakEvening: return "180"
+        case .ultraCinema: return "360"
+        }
+    }
+}
 
 enum ASSRenderMode: String, CaseIterable, Identifiable {
     case nativeEffects = "native"   // 默认：原版特效 (libass)
@@ -107,11 +165,12 @@ struct MPVVideoSurface: NSViewRepresentable, Equatable {
 
 final class MPVHostView: NSView {
     private weak var controller: MPVPlayerController?
-    private let renderBridge = CMPVRenderBridge()
+    private let renderBridge: CMPVRenderBridge
     private var windowObservers: [NSObjectProtocol] = []
 
     init(controller: MPVPlayerController) {
         self.controller = controller
+        self.renderBridge = controller.renderBridge
         super.init(frame: .zero)
         autoresizingMask = [.width, .height]
         wantsLayer = true
@@ -180,7 +239,7 @@ final class MPVHostView: NSView {
 
     private func syncScaleAndRedraw() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        renderBridge.setContentsScaleFactor(scale)
+        renderBridge.syncDrawableFrame(bounds, scale: scale)
         renderBridge.markForceRedraw()
     }
 }
@@ -190,6 +249,7 @@ final class MPVHostView: NSView {
 private final class MPVAsyncEngine {
     private let queue = DispatchQueue(label: "com.embytv.mpv.engine", qos: .userInitiated)
     private var mpv: OpaquePointer?
+    private var retainedBridge: CMPVRenderBridge?
     private var isShuttingDown = false
     private var lastTimePublish: CFAbsoluteTime = 0
 
@@ -199,6 +259,7 @@ private final class MPVAsyncEngine {
     enum MPVEngineSnapshotUpdate {
         case pause(Bool)
         case buffering(Bool)
+        case firstFrameReady
         case timePos(Double)
         case duration(Double)
         case cachedUntil(Double)
@@ -227,13 +288,24 @@ private final class MPVAsyncEngine {
     private var pendingAudioOrdinal: Int?
     private var pendingEmbeddedSubOrdinal: Int? // 0 = Off, >0 = 1-based embedded sub track
 
-    func start() {
+    func start(renderBridge: CMPVRenderBridge, bufferProfile: PlaybackBufferProfile) {
+        let useMetalVulkan = renderBridge.usesNativeMetalVulkan
+        let metalWid = renderBridge.metalLayerWid
         queue.async { [weak self] in
-            self?.initializeOnQueue()
+            self?.retainedBridge = renderBridge
+            self?.initializeOnQueue(
+                useMetalVulkan: useMetalVulkan,
+                metalWid: metalWid,
+                bufferProfile: bufferProfile
+            )
         }
     }
 
-    private func initializeOnQueue() {
+    private func initializeOnQueue(
+        useMetalVulkan: Bool,
+        metalWid: Int64,
+        bufferProfile: PlaybackBufferProfile
+    ) {
         guard !isShuttingDown else { return }
         guard let handle = mpv_create() else {
             emit(.error("无法创建 libmpv 实例"))
@@ -241,7 +313,20 @@ private final class MPVAsyncEngine {
         }
         self.mpv = handle
 
-        setOption(handle, "vo", "libmpv")
+        if useMetalVulkan && metalWid != 0 {
+            // Native Apple Metal (CAMetalLayer + MoltenVK + libplacebo vo=gpu-next):
+            // Unlocks zero-copy VK_EXT_metal_objects, VK_EXT_hdr_metadata, and full Dolby Vision Profile 5/8 dynamic RPU reshaping!
+            var widVal = metalWid
+            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
+            setOption(handle, "vo", "gpu-next")
+            setOption(handle, "gpu-api", "vulkan")
+            setOption(handle, "gpu-context", "macvk")
+            setOption(handle, "tone-mapping", "spline")
+            setOption(handle, "hdr-compute-peak", "yes")
+        } else {
+            setOption(handle, "vo", "libmpv")
+        }
+
         setOption(handle, "hwdec", "videotoolbox")
         setOption(handle, "hwdec-codecs", "all")
         setOption(handle, "vd-lavc-dr", "yes")
@@ -251,31 +336,26 @@ private final class MPVAsyncEngine {
         setOption(handle, "sub-auto", "fuzzy")
         setOption(handle, "sub-codepage", "auto")
 
-        // Hybrid Dual-Engine Subtitle Pipeline:
-        // - PGS/DVD bitmap tracks & .ass/.ssa tracks (in default "原版特效" mode) render natively via libass at full Retina resolution
-        //   with Apple PingFang SC CoreText fallback for Windows fonts.
-        // - .srt/.vtt tracks & .ass/.ssa tracks (in "极简重排" mode) use AST-sanitized SwiftUI rendering with Control-Pod lift.
         setOption(handle, "sub-font", "PingFang SC")
         setOption(handle, "sub-ass-override", "scale")
         setOption(handle, "sub-visibility", "no")
         setOption(handle, "sub-pos", "100")
 
-        // Proxy readahead cache + automatic transient network drop reconnect
+        // Compliant Single-Connection Sequential Readahead Cache + Automatic Transient Reconnect
         setOption(handle, "cache", "yes")
-        setOption(handle, "cache-secs", "90")
-        setOption(handle, "demuxer-readahead-secs", "30")
-        setOption(handle, "demuxer-max-bytes", "220MiB")
-        setOption(handle, "demuxer-max-back-bytes", "64MiB")
+        setOption(handle, "cache-secs", bufferProfile.cacheSecsOption)
+        setOption(handle, "demuxer-readahead-secs", bufferProfile.readaheadSecsOption)
+        setOption(handle, "demuxer-max-bytes", bufferProfile.demuxerMaxBytesOption)
+        setOption(handle, "demuxer-max-back-bytes", bufferProfile.demuxerMaxBackBytesOption)
         setOption(handle, "network-timeout", "25")
         setOption(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
 
-        // 16-bit Float Extended Dynamic Range (EDR / HDR10 / Dolby Vision) precision
+        // 16-bit Float Extended Dynamic Range (EDR / HDR10 / Dolby Vision) + Apple Silicon High-Precision Upscaling
         setOption(handle, "target-colorspace-hint", "yes")
         setOption(handle, "dither-depth", "auto")
-
-        setOption(handle, "profile", "fast")
-        setOption(handle, "scale", "bilinear")
-        setOption(handle, "dscale", "bilinear")
+        setOption(handle, "scale", "spline36")
+        setOption(handle, "cscale", "spline36")
+        setOption(handle, "dscale", "mitchell")
 
         let status = mpv_initialize(handle)
         if status < 0 {
@@ -302,6 +382,7 @@ private final class MPVAsyncEngine {
         mpv_observe_property(handle, 16, "video-params/gamma", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 17, "video-params/primaries", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 18, "sub-text-ass", MPV_FORMAT_STRING)
+        mpv_observe_property(handle, 19, "vo-configured", MPV_FORMAT_FLAG)
 
         let retainedSelf = Unmanaged.passUnretained(self).toOpaque()
         mpv_set_wakeup_callback(handle, { ctx in
@@ -399,6 +480,8 @@ private final class MPVAsyncEngine {
                 mpv_terminate_destroy(handle)
                 self.mpv = nil
             }
+            // Release CAMetalLayer bridge AFTER mpv_terminate_destroy finishes tearing down MoltenVK swapchain!
+            self.retainedBridge = nil
         }
     }
 
@@ -445,6 +528,9 @@ private final class MPVAsyncEngine {
                 }
                 emit(.fileLoaded)
             }
+
+        case MPV_EVENT_PLAYBACK_RESTART:
+            emit(.firstFrameReady)
 
         case MPV_EVENT_END_FILE:
             if let endPtr = ev.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
@@ -615,6 +701,14 @@ private final class MPVAsyncEngine {
             }
             emit(.subtitlePayload(plain: cachedSubPlain, ass: cachedSubAss))
 
+        case "vo-configured":
+            if prop.format == MPV_FORMAT_FLAG,
+               let ptr = prop.data?.assumingMemoryBound(to: CInt.self),
+               ptr.pointee != 0,
+               hasFileLoaded {
+                emit(.firstFrameReady)
+            }
+
         default:
             break
         }
@@ -735,6 +829,7 @@ private final class MPVAsyncEngine {
 final class MPVPlayerController: ObservableObject {
     let timeline = MPVTimelineState()
     let subtitleState = MPVSubtitleState()
+    let renderBridge = CMPVRenderBridge()
 
     @Published var isPlaying: Bool = true
     @Published var isBuffering: Bool = true
@@ -744,6 +839,7 @@ final class MPVPlayerController: ObservableObject {
     @Published var subtitleScale: Double = 1.0
     @Published var subtitleDelay: Double = 0.0
     @Published var assRenderMode: ASSRenderMode = .nativeEffects
+    @Published var bufferProfile: PlaybackBufferProfile = .standard
     /// Optional extra upward offset (in points) when controls are hidden (0 = crisp Apple TV bottom 24pt default)
     @Published var subtitleExtraLiftPt: Double = 0.0
     @Published var isCropToFill: Bool = false
@@ -781,10 +877,13 @@ final class MPVPlayerController: ObservableObject {
         let savedScale = UserDefaults.standard.object(forKey: "emby_sub_scale") as? Double ?? 1.0
         let savedIdleLift = UserDefaults.standard.object(forKey: "emby_sub_idle_lift_pt") as? Double ?? 0.0
         let savedASSModeRaw = UserDefaults.standard.string(forKey: ASSRenderMode.storageKey) ?? ASSRenderMode.nativeEffects.rawValue
+        let savedBufRaw = UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? PlaybackBufferProfile.peakEvening.rawValue
         self.volume = min(max(savedVol, 0), 130)
         self.subtitleScale = min(max(savedScale, 0.5), 2.5)
         self.subtitleExtraLiftPt = min(max(savedIdleLift, 0), 60)
         self.assRenderMode = ASSRenderMode(rawValue: savedASSModeRaw) ?? .nativeEffects
+        self.bufferProfile = PlaybackBufferProfile(rawValue: savedBufRaw) ?? .peakEvening
+        self.attachedBridge = renderBridge
 
         engine.onReadyForRenderContext = { [weak self] handle in
             Task { @MainActor in
@@ -804,7 +903,16 @@ final class MPVPlayerController: ObservableObject {
             }
         }
 
-        engine.start()
+        engine.start(renderBridge: renderBridge, bufferProfile: bufferProfile)
+    }
+
+    func setBufferProfile(_ profile: PlaybackBufferProfile) {
+        bufferProfile = profile
+        UserDefaults.standard.set(profile.rawValue, forKey: PlaybackBufferProfile.storageKey)
+        engine.setProperty("cache-secs", profile.cacheSecsOption)
+        engine.setProperty("demuxer-readahead-secs", profile.readaheadSecsOption)
+        engine.setProperty("demuxer-max-bytes", profile.demuxerMaxBytesOption)
+        engine.setProperty("demuxer-max-back-bytes", profile.demuxerMaxBackBytesOption)
     }
 
     func attachBridge(_ bridge: CMPVRenderBridge) {
@@ -1136,6 +1244,9 @@ final class MPVPlayerController: ObservableObject {
             if self.isPlaying == paused { self.isPlaying = !paused }
         case .buffering(let buf):
             if self.isBuffering != buf { self.isBuffering = buf }
+        case .firstFrameReady:
+            if !self.hasFirstFrame { self.hasFirstFrame = true }
+            if self.isBuffering { self.isBuffering = false }
         case .timePos(let pos):
             if pos.isFinite && pos >= 0 {
                 latestSilentTimePos = pos

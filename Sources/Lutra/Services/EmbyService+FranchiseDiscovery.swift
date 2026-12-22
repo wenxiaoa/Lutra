@@ -26,12 +26,9 @@ extension EmbyService {
             }
         }
 
-        // Tier 2: Smart Franchise Stem + Cast/Director & Animation Parity Discovery (for servers without BoxSet items)
-        let stems = Self.extractFranchiseStems(from: movie.Name)
-        guard !stems.isEmpty else { return nil }
-
+        // Hydrate seed movie detail once (reused across Tier 2 title-stem discovery & Tier 3 Wikidata cross-title graph)
         let seedDetail: EmbyItem
-        if movie.Genres != nil || movie.People != nil {
+        if (movie.Genres != nil || movie.People != nil) && movie.ProviderIds != nil {
             seedDetail = overlayLiveUserData(on: movie)
         } else if let cachedSeed = movieDetailMemoryCache[movie.Id] {
             seedDetail = overlayLiveUserData(on: cachedSeed)
@@ -41,6 +38,8 @@ extension EmbyService {
             seedDetail = overlayLiveUserData(on: movie)
         }
 
+        // Tier 2: Smart Franchise Stem + Cast/Director & Animation Parity Discovery (for servers without BoxSet items)
+        let stems = Self.extractFranchiseStems(from: movie.Name)
         let seedAnimated = Self.isAnimatedMovie(seedDetail)
         let seedPeopleKeys = Self.peopleIdentityKeys(for: seedDetail)
 
@@ -159,7 +158,224 @@ extension EmbyService {
             }
         }
 
+        // Tier 3: Cross-Title Official Series Graph via TMDB ID -> Wikidata P179 (zero API key, exact tmdbId library match)
+        // Aggregates series without a shared title prefix (e.g.《皇家赌场 / 大破天幕杀机 / 无暇赴死》,《普罗米修斯 / 异形：契约》,《侠影之谜 / 黑暗骑士》)
+        if let crossTitleResult = await resolveCrossTitleCollectionViaWikidata(seedDetail: seedDetail) {
+            return crossTitleResult
+        }
+
         return nil
+    }
+
+    private struct WikidataSeriesGraph {
+        let seriesLabel: String
+        let siblingTmdbIds: Set<String>
+        let searchTerms: [String]
+    }
+
+    private static var wikidataSeriesMemo: [String: WikidataSeriesGraph?] = [:]
+
+    private func resolveCrossTitleCollectionViaWikidata(seedDetail: EmbyItem) async -> (title: String, items: [EmbyItem])? {
+        guard let seedTmdb = seedDetail.tmdbId, !seedTmdb.isEmpty else { return nil }
+
+        let graph: WikidataSeriesGraph
+        if let cachedOpt = Self.wikidataSeriesMemo[seedTmdb] {
+            guard let cachedGraph = cachedOpt else { return nil }
+            graph = cachedGraph
+        } else {
+            guard let fetchedGraph = await Self.queryWikidataSeriesGraph(forTmdbId: seedTmdb) else {
+                Self.wikidataSeriesMemo[seedTmdb] = nil
+                return nil
+            }
+            for id in fetchedGraph.siblingTmdbIds {
+                Self.wikidataSeriesMemo[id] = fetchedGraph
+            }
+            graph = fetchedGraph
+        }
+
+        var matchedByTmdb: [String: EmbyItem] = [seedTmdb: overlayLiveUserData(on: seedDetail)]
+        var unverifiedTitleMatches: [EmbyItem] = []
+        let targetTitlesLower = Set(graph.searchTerms.map { $0.lowercased() })
+
+        // Query Emby library in gentle small batches (max 3 concurrent searches) to respect Terminus rate limits
+        let terms = Array(graph.searchTerms.prefix(15))
+        var idx = 0
+        while idx < terms.count {
+            let batch = Array(terms[idx..<min(idx + 3, terms.count)])
+            idx += 3
+
+            await withTaskGroup(of: [EmbyItem].self) { group in
+                for term in batch {
+                    group.addTask { [weak self] in
+                        guard let self else { return [] }
+                        var comps = URLComponents()
+                        comps.queryItems = [
+                            URLQueryItem(name: "Recursive", value: "true"),
+                            URLQueryItem(name: "SearchTerm", value: term),
+                            URLQueryItem(name: "IncludeItemTypes", value: "Movie"),
+                            URLQueryItem(name: "Limit", value: "6"),
+                            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
+                            URLQueryItem(name: "Fields", value: self.standardItemFields)
+                        ]
+                        let q = comps.percentEncodedQuery ?? ""
+                        return await self.fetchItems(path: "/Users/\(self.userId)/Items?\(q)").filter(\.isMovie)
+                    }
+                }
+                for await found in group {
+                    for cand in found {
+                        if let cTmdb = cand.tmdbId {
+                            if graph.siblingTmdbIds.contains(cTmdb), matchedByTmdb[cTmdb] == nil {
+                                matchedByTmdb[cTmdb] = overlayLiveUserData(on: cand)
+                            }
+                        } else if targetTitlesLower.contains(cand.Name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ||
+                                  (cand.OriginalTitle.map { targetTitlesLower.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) } ?? false) {
+                            if !unverifiedTitleMatches.contains(where: { $0.Id == cand.Id }) {
+                                unverifiedTitleMatches.append(cand)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hydrate at most 6 candidates if the server stripped ProviderIds on list search responses
+        for cand in unverifiedTitleMatches.prefix(6) {
+            let detOpt: EmbyItem?
+            if let cached = movieDetailMemoryCache[cand.Id] {
+                detOpt = cached
+            } else {
+                detOpt = await fetchItemDetail(itemId: cand.Id)
+            }
+            if let det = detOpt,
+               let cTmdb = det.tmdbId,
+               graph.siblingTmdbIds.contains(cTmdb),
+               matchedByTmdb[cTmdb] == nil {
+                matchedByTmdb[cTmdb] = overlayLiveUserData(on: det)
+            }
+        }
+
+        guard matchedByTmdb.count >= 2 else { return nil }
+
+        let sortedMovies = matchedByTmdb.values.sorted { lhs, rhs in
+            let y1 = lhs.ProductionYear ?? 9999
+            let y2 = rhs.ProductionYear ?? 9999
+            if y1 != y2 { return y1 < y2 }
+            let d1 = lhs.PremiereDate ?? "9999"
+            let d2 = rhs.PremiereDate ?? "9999"
+            if d1 != d2 { return d1 < d2 }
+            return lhs.Name.localizedStandardCompare(rhs.Name) == .orderedAscending
+        }.map { overlayLiveUserData(on: $0) }
+
+        let cleanSeriesName = Self.cleanWikidataSeriesTitle(graph.seriesLabel, fallbackMovieName: seedDetail.Name)
+        let shelfTitle = "\(cleanSeriesName) · 系列合集"
+        let result = (title: shelfTitle, items: sortedMovies)
+        for m in sortedMovies {
+            franchiseCollectionCache[m.Id] = result
+        }
+        return result
+    }
+
+    private static func cleanWikidataSeriesTitle(_ raw: String, fallbackMovieName: String) -> String {
+        var title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty { title = fallbackMovieName }
+        for suffix in ["电影系列", "系列电影", "系列", " film series", " Tetralogy", " Trilogy", " film franchise"] {
+            if title.lowercased().hasSuffix(suffix.lowercased()), title.count > suffix.count + 1 {
+                title = String(title.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return title.isEmpty ? fallbackMovieName : title
+    }
+
+    private static func queryWikidataSeriesGraph(forTmdbId seedTmdb: String) async -> WikidataSeriesGraph? {
+        let sparql = """
+        SELECT ?series ?seriesZh ?seriesEn ?sibTmdb ?zh ?en WHERE {
+          ?seed wdt:P4947 "\(seedTmdb)" ; wdt:P179 ?series .
+          ?sib wdt:P179 ?series ; wdt:P4947 ?sibTmdb .
+          OPTIONAL { ?series rdfs:label ?seriesZh FILTER(LANG(?seriesZh) IN ("zh-hans","zh-cn","zh")) }
+          OPTIONAL { ?series rdfs:label ?seriesEn FILTER(LANG(?seriesEn) = "en") }
+          OPTIONAL { ?sib rdfs:label ?zh FILTER(LANG(?zh) IN ("zh-hans","zh-cn","zh")) }
+          OPTIONAL { ?sib rdfs:label ?en FILTER(LANG(?en) = "en") }
+        } LIMIT 160
+        """
+        var comps = URLComponents(string: "https://query.wikidata.org/sparql")
+        comps?.queryItems = [
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "query", value: sparql)
+        ]
+        guard let url = comps?.url else { return nil }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.5
+        req.setValue("application/sparql-results+json", forHTTPHeaderField: "Accept")
+        req.setValue("Lutra/1.3 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, res) = try? await URLSession.shared.data(for: req),
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = root["results"] as? [String: Any],
+              let bindings = results["bindings"] as? [[String: Any]] else {
+            return nil
+        }
+
+        struct GroupAccum {
+            var seriesZh: String?
+            var seriesEn: String?
+            var members: [String: (zh: String?, en: String?)] = [:]
+        }
+        var groups: [String: GroupAccum] = [:]
+
+        func val(_ row: [String: Any], _ key: String) -> String? {
+            ((row[key] as? [String: Any])?["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        for row in bindings {
+            guard let seriesURI = val(row, "series"),
+                  let sibTmdb = val(row, "sibTmdb"),
+                  !sibTmdb.isEmpty else { continue }
+            var g = groups[seriesURI] ?? GroupAccum()
+            if g.seriesZh == nil, let sz = val(row, "seriesZh"), !sz.isEmpty { g.seriesZh = sz }
+            if g.seriesEn == nil, let se = val(row, "seriesEn"), !se.isEmpty { g.seriesEn = se }
+            var mem = g.members[sibTmdb] ?? (zh: nil, en: nil)
+            if mem.zh == nil, let z = val(row, "zh"), !z.isEmpty { mem.zh = z }
+            if mem.en == nil, let e = val(row, "en"), !e.isEmpty { mem.en = e }
+            g.members[sibTmdb] = mem
+            groups[seriesURI] = g
+        }
+
+        // Select the most specific film series (2...28 entries — excludes sprawling 40+ film multi-series universes)
+        let eligible = groups.values.filter { $0.members.count >= 2 && $0.members.count <= 28 }
+        guard let best = eligible.min(by: { $0.members.count < $1.members.count }) else {
+            return nil
+        }
+
+        var searchTerms: [String] = []
+        var seenTerms = Set<String>()
+        for (tmdb, labels) in best.members where tmdb != seedTmdb {
+            if let zh = labels.zh, zh.count >= 2 {
+                let cleanZh = zh.replacingOccurrences(of: #"（[^）]*电影）$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanZh.isEmpty, seenTerms.insert(cleanZh.lowercased()).inserted {
+                    searchTerms.append(cleanZh)
+                    continue
+                }
+            }
+            if let en = labels.en, en.count >= 2 {
+                let cleanEn = en.replacingOccurrences(of: #"\s*\([^)]*film\)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanEn.isEmpty, seenTerms.insert(cleanEn.lowercased()).inserted {
+                    searchTerms.append(cleanEn)
+                }
+            }
+        }
+
+        guard !searchTerms.isEmpty else { return nil }
+        let label = best.seriesZh ?? best.seriesEn ?? ""
+        return WikidataSeriesGraph(
+            seriesLabel: label,
+            siblingTmdbIds: Set(best.members.keys),
+            searchTerms: searchTerms
+        )
     }
 
     private static func isAnimatedMovie(_ item: EmbyItem) -> Bool {

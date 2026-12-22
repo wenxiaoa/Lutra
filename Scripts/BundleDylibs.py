@@ -112,6 +112,19 @@ def main():
                 bundled[base] = real
                 queue.append((base, real))
 
+    # Also seed dynamically loaded Vulkan-on-Metal driver (libMoltenVK.dylib) for libplacebo vo=gpu-next
+    for mvk_cand in (
+        "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/opt/molten-vk/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+    ):
+        if os.path.exists(mvk_cand):
+            real_mvk = os.path.realpath(mvk_cand)
+            bundled["libMoltenVK.dylib"] = real_mvk
+            queue.append(("libMoltenVK.dylib", real_mvk))
+            break
+
     dylib_rewrites = {}
     while queue:
         base, real_path = queue.popleft()

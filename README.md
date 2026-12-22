@@ -3,10 +3,10 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.2.2-white?style=flat-square" alt="v1.2.2" />
+    <img src="https://img.shields.io/badge/Version-v1.3.0-white?style=flat-square" alt="v1.3.0" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
-    <img src="https://img.shields.io/badge/Engine-libmpv%2016--bit%20EDR%20%2B%20AVKit-000000?style=flat-square" alt="Engine" />
+    <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
   </p>
 </div>
@@ -28,9 +28,9 @@
 - **演职人员作品集与电影合集（BoxSet）穿透**：点击详情页任意导演或演员头像即可一键浏览其馆藏全部电影与剧集；点开系列电影合集自动按上映年份展示合集海报墙并支持顺序连播；非销毁式分层导航栈确保从详情页或播放器返回媒体库时 **0ms 原地保留原本的海报滚动位置**（支持 `Esc`、`⌘ + [` 与鼠标侧键返回）。
 - **零跳动搜索与分组式个人收藏**：搜索框全局居中锁定零位移，进入自动弹出输入光标并附带最近搜索胶囊；个人收藏默认按「电影 · 剧集 · 剧集单集」分栏分组清晰呈现。
 
-### 2. 16-bit 浮点 HDR/EDR 全格式原画直连（Direct Play First）
-- **16-bit Float EDR / HDR 高动态范围硬解管线**：底层采用 `RGBA16Float` + `extendedSRGB` + `wantsExtendedDynamicRangeContent` 桥接渲染管线，支持 `MKV / MP4 / MOV / AVI / TS / WebM`、4K HEVC 10-bit、**Dolby Vision / HDR10 / HLG** 原生高光直出与零暗部色带（Zero Banding），同时完整兼容 TrueHD / DTS-HD 多声道音轨。
-- **无感断流自动重连与多线路容灾**：底层开启 `stream-lavf-o` 流级自动重连，遭遇跨境网络瞬时抖动时自动保留精确秒数无感恢复播放；支持单服务器多条主备线路一键切换。
+### 2. 原生 Metal + `libplacebo` 16-bit 浮点 HDR/EDR 渲染管线（Direct Play First）
+- **Apple 原生 `CAMetalLayer` + `MoltenVK` + `libplacebo` (`vo=gpu-next`) 旗舰渲染架构**：全面告别已废弃的 `CAOpenGLLayer`，采用零拷贝 `VK_EXT_metal_objects` + `ExtendedLinearSRGB RGBA16Float` 原生 Metal 管线，完整支持**单层杜比视界（Dolby Vision Profile 5 / Profile 8）动态 RPU 色彩空间重塑**（彻底根治 P5 杜比视界偏紫偏绿问题），并启用 `spline36` 高阶亮度/色度放大与 `spline` 动态峰值色调映射。
+- **晚高峰抗卡顿大内存单流顺序预读缓冲（`256 MB / 1 GB / 2 GB`）**：针对跨境网络晚高峰瞬时波动，内置严格遵守单连接 1 路并发规范的可选大内存顺序预读档位（默认 `1 GB`，支持实时切换至 `2 GB`），配合底层 `stream-lavf-o` 流级断流自动重连与主备线路切换，零封号风险熨平网络抖动。
 - **可选 Apple 原生 `AVPlayer` 内核**：一键切换系统原生播放管线，支持隔空播放（AirPlay）。
 
 ### 3. 影院级播放交互、置顶小窗（PiP）与系统生态深度联动
@@ -75,7 +75,7 @@
 ## 安装说明 · Installation
 
 ### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.2.2-arm64.dmg`**（已内嵌完整 `libmpv` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
+1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.3.0-arm64.dmg`**（已内嵌完整 `libmpv` + `MoltenVK` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
 2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
    ```zsh
@@ -86,15 +86,15 @@
 环境要求：Apple Silicon Mac（`arm64`）、macOS 26.0+、Swift 5.10+、Homebrew `mpv`（用于首次提取动态库）。
 
 ```zsh
-# 1. 安装编译期依赖 libmpv
-brew install mpv
+# 1. 安装编译期依赖 libmpv 与 molten-vk
+brew install mpv molten-vk
 
 # 2. 克隆仓库并一键构建自包含 App 与 DMG 安装镜像
 git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.2.2-arm64.dmg`。
+编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.3.0-arm64.dmg`。
 
 ---
 
@@ -123,6 +123,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
+- **[v1.3.0](../../releases/tag/v1.3.0)**：原生 Metal / `libplacebo` 渲染管线与四大架构突破版——① **底层视频引擎跃迁至 Apple 原生 `CAMetalLayer` + 内嵌 `MoltenVK` + `libplacebo` (`vo=gpu-next`)**：支持单层杜比视界（Dolby Vision Profile 5 / Profile 8）动态 RPU 色彩重塑（彻底消除 P5 紫绿偏色）、`spline36` 高阶色度/亮度缩放、`hdr-compute-peak` 动态色调映射与 `ExtendedLinearSRGB RGBA16Float` 零拷贝直出；② **新增「网络缓冲与晚高峰抗卡顿」单流顺序预读档位（`256 MB / 1 GB / 2 GB`）**：在严格遵守服务端单路并发与防下载规则的前提下，允许通过大内存前向顺序缓冲熨平晚高峰代理抖动（设置页与播放页「更多选项」均可实时切换）；③ **视口令牌桶静音 `UserData` 校准队列**：海报卡片进入视口即以低频单连接令牌桶（播放期间自动挂起）静默校准 CDN 归零的 `Played / IsFavorite` 状态，无需先悬停即可获得 100% 准确的右键菜单状态；④ **跨片名官方系列电影合集图谱 & 片尾 15 秒单次流元数据预解析**：基于 `TMDB ID -> Wikidata P179` 免密钥图谱自动聚合无共同片名前缀的同系列电影（如《皇家赌场 / 大破天幕杀机 / 无暇赴死》、《普罗米修斯 / 异形：契约》、《黑暗骑士》三部曲），并在剧集剩余 15 秒时单次预解析下一集 `PlaybackInfo` 元数据（零提前拉流），实现 `< 0.2s` 瞬时无感连播切集。
 - **[v1.2.2](../../releases/tag/v1.2.2)**：架构模块化重构与观影细节精修版——① 修复控制栏自动隐藏（`showHUD == false`）期间直接按 `Esc` / `⌘+Q` 或自动切集时读取到冻结进度的问题（引入 `accuratePlaybackTime` 全链路实时校准）；② 修复 `Trickplay` 会话泄漏并将退出播放后的首页刷新精简为仅刷新「继续观看 / 待看」（减少 85% 冗余网络请求）；③ 剧集详情页新增**整季一键标记已观看 / 未观看**与**按剧集自动记忆多版本片源规格（如 4K DoVi vs 1080p）**；④ 优化系列电影连播时的「下一部 / 系列合集」专属文案、对齐 `AVPlayer` 模式跳过片头/滚轮音量/完播连播能力、新增 `M` 静音 / `C` 循环切字幕 / `, .` 逐帧步进快捷键，并将播放页与服务层拆分为高内聚模块化源码结构。
 - **[v1.2.1](../../releases/tag/v1.2.1)**：全局状态同步与系列电影智能合集升级版——① 修复部分 Emby 服务端在首页 `/Items/Latest` 及批量列表接口开启全局 CDN 缓存并归零 `UserData` 导致已看/已收藏影片在首页右键菜单仍显示「标记为已观看 / 加入收藏」的问题，新增按账号持久化的全局响应式 `UserData` 覆盖层、首页并发收藏同步、悬停防抖单条目状态静默校准与跨视图 0ms 乐观联动；② 针对未配置服务端 `BoxSet` 合集的片库，新增**单部电影详情页「同系列电影合集」智能聚合**（如进入《钢铁侠》自动按上映年份聚合展示《钢铁侠 1 / 2 / 3》、《指环王》三部曲、《哈利·波特》全系列，精准剔除动画衍生番外与幕后花絮并支持系列连播）。
 - **[v1.2.0](../../releases/tag/v1.2.0)**：观影闭环与进阶交互大版本——新增进度条 BIF / 章节画面缩略图悬停预览与章节刻度锚点、对接 Emby `IntroStart / IntroEnd / CreditsStart` 片头片尾标记并支持按剧集自定义/自动跳片头与提前切集、按剧集（`SeriesId`）跨次自动记忆倍速/音轨/字幕偏好与延迟、首页/搜索/收藏直点单集自动补全同季选集队列、重构分层保活导航栈实现返回片库 0ms 原地保留滚动位置（新增 `⌘+[` 与鼠标侧键返回）、完整支持 `BoxSet` 电影合集详情页顺序连播，并在设置页加入一键检查更新。

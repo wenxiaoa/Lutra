@@ -289,6 +289,17 @@ struct EmbyItem: Codable, Identifiable, Hashable {
         return nil
     }
 
+    var tmdbId: String? {
+        guard let map = ProviderIds else { return nil }
+        for (k, v) in map where k.lowercased() == "tmdb" {
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed.allSatisfy(\.isNumber) {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
     var id: String { Id }
 
     var itemType: String { `Type` ?? "" }
@@ -905,11 +916,13 @@ struct PlaybackLaunchRequest: Identifiable, Equatable {
     var startFromBeginning: Bool = false
     var episodeQueue: [EmbyItem] = []
 
-    // Same-series cross-episode session inheritance
+    // Same-series cross-episode session inheritance & last-15s single-shot stream pre-resolution
     var inheritedSpeed: Double? = nil
     var inheritedAudioLang: String? = nil
     var inheritedSubLang: String? = nil
     var inheritedSubDisabled: Bool = false
+    var preResolvedDetail: EmbyItem? = nil
+    var preResolvedStream: ResolvedPlaybackStream? = nil
 
     static func == (lhs: PlaybackLaunchRequest, rhs: PlaybackLaunchRequest) -> Bool {
         lhs.id == rhs.id

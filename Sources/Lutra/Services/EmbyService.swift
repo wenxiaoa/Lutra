@@ -22,7 +22,7 @@ enum PlayerEnginePreference: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .universalMetal: return "全格式硬解引擎（支持 MKV / 杜比视界 / ASS 字幕）"
+        case .universalMetal: return "原生 Metal + libplacebo 硬解引擎（杜比视界 P5/P8 色彩重塑 / MKV / ASS 特效）"
         case .nativeAVKit: return "Apple 原生 AVPlayer（适合 MP4 / 支持系统画中画与隔空播放）"
         }
     }
@@ -69,6 +69,8 @@ final class EmbyService: ObservableObject {
     var explicitlyUnplayedIds: Set<String> = []
     var verifiedUserDataIds: Set<String> = []
     var inFlightUserDataProbeIds: Set<String> = []
+    var pendingViewportProbeIds: [String] = []
+    var viewportProbeWorkerTask: Task<Void, Never>? = nil
     var movieDetailMemoryCache: [String: EmbyItem] = [:]
     var franchiseCollectionCache: [String: (title: String, items: [EmbyItem])] = [:]
 
@@ -212,6 +214,9 @@ final class EmbyService: ObservableObject {
         explicitlyUnplayedIds.removeAll()
         verifiedUserDataIds.removeAll()
         inFlightUserDataProbeIds.removeAll()
+        viewportProbeWorkerTask?.cancel()
+        viewportProbeWorkerTask = nil
+        pendingViewportProbeIds.removeAll()
         movieDetailMemoryCache.removeAll()
         franchiseCollectionCache.removeAll()
         loadKnownUserDataSets(for: profile.id)
@@ -536,6 +541,9 @@ final class EmbyService: ObservableObject {
         explicitlyUnplayedIds = []
         verifiedUserDataIds = []
         inFlightUserDataProbeIds = []
+        viewportProbeWorkerTask?.cancel()
+        viewportProbeWorkerTask = nil
+        pendingViewportProbeIds = []
         movieDetailMemoryCache = [:]
         franchiseCollectionCache = [:]
         UserDefaults.standard.removeObject(forKey: "emby_active_profile_id")

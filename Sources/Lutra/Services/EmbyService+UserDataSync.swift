@@ -219,6 +219,42 @@ extension EmbyService {
         applyAuthoritativeItemUserData(decoded)
     }
 
+    /// Low-rate, single-connection viewport token-bucket queue (~2.3 req/s, max concurrency 1, auto-paused during active playback).
+    /// Silently calibrates authoritative `Played / IsFavorite` state for visible cards on CDN-stripped servers before hover or instant right-click.
+    func enqueueViewportUserDataCalibration(itemId: String) {
+        guard isLoggedIn,
+              !itemId.isEmpty,
+              !verifiedUserDataIds.contains(itemId),
+              !inFlightUserDataProbeIds.contains(itemId) else {
+            return
+        }
+
+        pendingViewportProbeIds.removeAll { $0 == itemId }
+        pendingViewportProbeIds.insert(itemId, at: 0)
+        if pendingViewportProbeIds.count > 36 {
+            pendingViewportProbeIds.removeLast(pendingViewportProbeIds.count - 36)
+        }
+
+        guard viewportProbeWorkerTask == nil else { return }
+        viewportProbeWorkerTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.isLoggedIn {
+                if self.activeSessionHook != nil {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    continue
+                }
+                while let front = self.pendingViewportProbeIds.first,
+                      self.verifiedUserDataIds.contains(front) || self.inFlightUserDataProbeIds.contains(front) {
+                    self.pendingViewportProbeIds.removeFirst()
+                }
+                guard !self.pendingViewportProbeIds.isEmpty else { break }
+                let nextId = self.pendingViewportProbeIds.removeFirst()
+                await self.probeItemUserDataIfNeeded(itemId: nextId)
+                try? await Task.sleep(nanoseconds: 430_000_000)
+            }
+            self?.viewportProbeWorkerTask = nil
+        }
+    }
+
     func syncFavoritesRegistryFromServer() async {
         var comps = URLComponents()
         comps.queryItems = [

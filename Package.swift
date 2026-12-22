@@ -15,6 +15,7 @@ let package = Package(
             path: "Sources/CMPV",
             publicHeadersPath: "include",
             linkerSettings: [
+                .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("OpenGL"),
                 .linkedFramework("CoreGraphics")

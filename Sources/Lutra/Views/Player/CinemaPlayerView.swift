@@ -236,6 +236,8 @@ struct CinemaPlayerView: View {
     @ViewState private var showVolumeToast: Bool = false
     @ViewState private var autoReconnectCount: Int = 0
     @ViewState private var isAutoReconnecting: Bool = false
+    @ViewState private var preResolvedNextCache: (itemId: String, detail: EmbyItem, stream: ResolvedPlaybackStream, resolvedAt: Date)? = nil
+    @ViewState private var inFlightPreResolveNextId: String? = nil
 
     @ViewState private var hasReportedStart: Bool = false
     @ViewState private var keyDownMonitor: Any?
@@ -1122,7 +1124,9 @@ struct CinemaPlayerView: View {
         activeIntroEndSeconds = nil
         showUpNextPill = false
 
-        if fullDetailItem == nil && request.item.MediaSources == nil {
+        if !preserveCurrentPosition, fullDetailItem == nil, let preDetail = request.preResolvedDetail {
+            self.fullDetailItem = preDetail
+        } else if fullDetailItem == nil && request.item.MediaSources == nil {
             if let det = await emby.fetchItemDetail(itemId: request.item.Id) {
                 self.fullDetailItem = det
             }
@@ -1148,17 +1152,35 @@ struct CinemaPlayerView: View {
 
         cleanupAVPlayer()
 
-        guard let resolved = await emby.resolvePlaybackStream(
-            for: item,
-            preferredMediaSourceId: selectedMediaSourceId,
-            useUniversalEngine: !useAVPlayerMode,
-            audioStreamIndex: request.preferredAudioStreamIndex,
-            subtitleStreamIndex: request.preferredSubtitleStreamIndex
-        ) else {
+        let preStreamMatch: ResolvedPlaybackStream? = {
+            guard !preserveCurrentPosition, let pre = request.preResolvedStream else { return nil }
+            if selectedMediaSourceId == nil || selectedMediaSourceId == pre.mediaSource?.Id {
+                return pre
+            }
+            return nil
+        }()
+
+        let resolvedOpt: ResolvedPlaybackStream?
+        if let preStreamMatch {
+            resolvedOpt = preStreamMatch
+        } else {
+            resolvedOpt = await emby.resolvePlaybackStream(
+                for: item,
+                preferredMediaSourceId: selectedMediaSourceId,
+                useUniversalEngine: !useAVPlayerMode,
+                audioStreamIndex: request.preferredAudioStreamIndex,
+                subtitleStreamIndex: request.preferredSubtitleStreamIndex
+            )
+        }
+
+        guard let resolved = resolvedOpt else {
             streamError = "无法解析视频流地址，请检查网络或切换备用线路"
             isResolvingStream = false
             return
         }
+
+        self.preResolvedNextCache = nil
+        self.inFlightPreResolveNextId = nil
 
         self.resolvedStream = resolved
         if self.selectedMediaSourceId == nil {
@@ -1486,14 +1508,23 @@ struct CinemaPlayerView: View {
             }
         }
 
-        if nextEpisodeInQueue != nil {
+        if let nextEp = nextEpisodeInQueue {
             let total = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
             let outroStart = resolvedOutroStartSeconds(totalDuration: total)
-            let wantUpNext = total > 180 && seconds >= outroStart && (total - seconds) > 0.5
+            let remaining = total - seconds
+            let wantUpNext = total > 180 && seconds >= outroStart && remaining > 0.5
             if showUpNextPill != wantUpNext {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     showUpNextPill = wantUpNext
                 }
+            }
+            // Compliant single-shot PlaybackInfo metadata pre-resolution in the final 15s (opens zero video byte streams!)
+            if total > 120,
+               remaining <= 15.0,
+               remaining > 0.4,
+               preResolvedNextCache?.itemId != nextEp.Id,
+               inFlightPreResolveNextId != nextEp.Id {
+                preResolveNextEpisodeMetadataOnce(nextEp)
             }
         } else if showUpNextPill {
             showUpNextPill = false
@@ -1583,6 +1614,15 @@ struct CinemaPlayerView: View {
         let currentSubOff = !useAVPlayerMode && mpvController.selectedSubtitleId == 0
         let currentSubLang = mpvController.subtitleTracks.first(where: \.isSelected)?.lang
 
+        let validPreResolved: (detail: EmbyItem, stream: ResolvedPlaybackStream)? = {
+            guard let pre = preResolvedNextCache,
+                  pre.itemId == nextEp.Id,
+                  Date().timeIntervalSince(pre.resolvedAt) < 90 else {
+                return nil
+            }
+            return (pre.detail, pre.stream)
+        }()
+
         teardownEngines()
 
         Task {
@@ -1602,8 +1642,45 @@ struct CinemaPlayerView: View {
             inheritedSpeed: currentSpeed,
             inheritedAudioLang: currentAudioLang,
             inheritedSubLang: currentSubLang,
-            inheritedSubDisabled: currentSubOff
+            inheritedSubDisabled: currentSubOff,
+            preResolvedDetail: validPreResolved?.detail,
+            preResolvedStream: validPreResolved?.stream
         ))
+    }
+
+    private func preResolveNextEpisodeMetadataOnce(_ nextEp: EmbyItem) {
+        inFlightPreResolveNextId = nextEp.Id
+        let useUniversal = !useAVPlayerMode
+        let rememberedSig = nextEp.isEpisode ? seriesMemory.profile(for: nextEp.SeriesId)?.preferredVideoSpecSignature : nil
+
+        Task {
+            let detail: EmbyItem
+            if nextEp.MediaSources != nil {
+                detail = nextEp
+            } else if let fetched = await emby.fetchItemDetail(itemId: nextEp.Id) {
+                detail = fetched
+            } else {
+                detail = nextEp
+            }
+
+            let chosenSourceId: String? = {
+                guard let sources = detail.MediaSources, !sources.isEmpty else { return nil }
+                return (EmbyMediaSource.preferredSource(in: sources, matchingSignature: rememberedSig) ?? sources[0]).Id
+            }()
+
+            if let stream = await emby.resolvePlaybackStream(
+                for: detail,
+                preferredMediaSourceId: chosenSourceId,
+                useUniversalEngine: useUniversal
+            ) {
+                self.preResolvedNextCache = (
+                    itemId: nextEp.Id,
+                    detail: detail,
+                    stream: stream,
+                    resolvedAt: Date()
+                )
+            }
+        }
     }
 
     private func cleanupAVPlayer() {

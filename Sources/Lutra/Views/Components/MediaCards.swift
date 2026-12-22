@@ -133,6 +133,7 @@ struct UpNextWideCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             // Clicking anywhere on the card (outside the Play button) opens the Detail Page!
             .onTapGesture(perform: onOpenDetail)
+            .onAppear { emby.enqueueViewportUserDataCalibration(itemId: item.Id) }
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
@@ -322,6 +323,7 @@ struct LandscapeShowcaseCard: View {
             .animation(.spring(response: 0.26, dampingFraction: 0.8), value: isHovered)
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             .onTapGesture(perform: onSelect)
+            .onAppear { emby.enqueueViewportUserDataCalibration(itemId: item.Id) }
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
@@ -536,6 +538,7 @@ struct PosterCardView: View {
             .animation(.spring(response: 0.26, dampingFraction: 0.78), value: isHovered)
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .onTapGesture(perform: onSelect)
+            .onAppear { emby.enqueueViewportUserDataCalibration(itemId: item.Id) }
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }

@@ -415,6 +415,19 @@ struct AppleTVFloatingControlPod: View {
                                         }
                                     }
 
+                                    builder.addSubmenu(title: "网络缓冲档位", symbolName: "memorychip") { sub in
+                                        for profile in PlaybackBufferProfile.allCases {
+                                            sub.addItem(
+                                                title: profile.shortLabel,
+                                                checked: controller.bufferProfile == profile
+                                            ) {
+                                                onUserInteract()
+                                                controller.setBufferProfile(profile)
+                                                onShowSubtitleToast("已切换缓冲档位：\(profile.shortLabel)")
+                                            }
+                                        }
+                                    }
+
                                     builder.addSeparator()
                                     builder.addItem(
                                         title: showPlaybackStats ? "隐藏右上角播放信息" : "显示右上角播放信息",
