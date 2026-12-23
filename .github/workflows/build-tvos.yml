@@ -14,8 +14,8 @@ on:
 
 jobs:
   build-tvos-ipa:
-    runs-on: macos-15
-    timeout-minutes: 35
+    runs-on: macos-26-intel
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,12 +42,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/tvOS/SourcePackages
-          key: ${{ runner.os }}-tvos-spm-${{ hashFiles('tvOS/project.yml') }}
+          key: ${{ runner.os }}-intel-tvos-spm-${{ hashFiles('tvOS/project.yml') }}
           restore-keys: |
-            ${{ runner.os }}-tvos-spm-
+            ${{ runner.os }}-intel-tvos-spm-
 
       - name: Resolve Swift Packages (with live progress)
-        timeout-minutes: 12
+        timeout-minutes: 20
         run: |
           set -o pipefail
           (while true; do
