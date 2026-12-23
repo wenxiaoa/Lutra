@@ -235,14 +235,14 @@ final class TrickplayController: ObservableObject {
             return cached
         }
         decodeTask?.cancel()
-        decodeTask = Task.detached(priority: .userInitiated) { [weak self] in
-            guard !Task.isCancelled, let decoded = archive.decodeImage(at: idx) else { return }
-            await MainActor.run {
-                guard let self, !Task.isCancelled else { return }
-                self.decodedFrameCache.setObject(decoded, forKey: key)
-                self.lastDecodedImage = decoded
-                self.decodedRevision &+= 1
-            }
+        decodeTask = Task { [weak self] in
+            let decoded = await Task.detached(priority: .userInitiated) {
+                archive.decodeImage(at: idx)
+            }.value
+            guard let self, !Task.isCancelled, let decoded else { return }
+            self.decodedFrameCache.setObject(decoded, forKey: key)
+            self.lastDecodedImage = decoded
+            self.decodedRevision &+= 1
         }
         return lastDecodedImage
     }

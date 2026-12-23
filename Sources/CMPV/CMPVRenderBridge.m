@@ -188,6 +188,26 @@ static void cmpv_render_update_callback(void *ctx) {
     return [super copyCGLPixelFormatForDisplayMask:mask];
 }
 
+- (CGLContextObj)copyCGLContextForPixelFormat:(CGLPixelFormatObj)pf {
+    os_unfair_lock_lock(&_stateLock);
+    if (_initContext != NULL && !_isDestroyed) {
+        CGLContextObj retained = CGLRetainContext(_initContext);
+        os_unfair_lock_unlock(&_stateLock);
+        return retained;
+    }
+    os_unfair_lock_unlock(&_stateLock);
+
+    CGLContextObj created = [super copyCGLContextForPixelFormat:pf];
+    if (created != NULL) {
+        os_unfair_lock_lock(&_stateLock);
+        if (_initContext == NULL && !_isDestroyed) {
+            _initContext = CGLRetainContext(created);
+        }
+        os_unfair_lock_unlock(&_stateLock);
+    }
+    return created;
+}
+
 - (BOOL)hasActiveRenderContext {
     os_unfair_lock_lock(&_stateLock);
     BOOL active = (_renderContext != NULL && !_isDestroyed);
@@ -200,13 +220,31 @@ static void cmpv_render_update_callback(void *ctx) {
         return;
     }
 
-    CGLPixelFormatObj pf = [self copyCGLPixelFormatForDisplayMask:CGMainDisplayID()];
-    CGLContextObj ctx = [self copyCGLContextForPixelFormat:pf];
+    os_unfair_lock_lock(&_renderLock);
     os_unfair_lock_lock(&_stateLock);
-    _initPixelFormat = pf;
-    _initContext = ctx;
+    if (_renderContext != NULL) {
+        os_unfair_lock_unlock(&_stateLock);
+        os_unfair_lock_unlock(&_renderLock);
+        return;
+    }
     _isDestroyed = NO;
+    CGLContextObj ctx = _initContext;
     os_unfair_lock_unlock(&_stateLock);
+
+    if (ctx == NULL) {
+        CGLPixelFormatObj pf = [self copyCGLPixelFormatForDisplayMask:CGMainDisplayID()];
+        ctx = [super copyCGLContextForPixelFormat:pf];
+        os_unfair_lock_lock(&_stateLock);
+        _initPixelFormat = pf;
+        _initContext = ctx;
+        os_unfair_lock_unlock(&_stateLock);
+    }
+
+    if (ctx == NULL) {
+        os_unfair_lock_unlock(&_renderLock);
+        return;
+    }
+
     CGLSetCurrentContext(ctx);
 
     mpv_opengl_init_params glInitParams = {
@@ -224,6 +262,8 @@ static void cmpv_render_update_callback(void *ctx) {
 
     mpv_render_context *created = NULL;
     int err = mpv_render_context_create(&created, mpv, params);
+    CGLSetCurrentContext(NULL);
+
     if (err >= 0 && created != NULL) {
         os_unfair_lock_lock(&_stateLock);
         _renderContext = created;
@@ -232,6 +272,7 @@ static void cmpv_render_update_callback(void *ctx) {
 
         mpv_render_context_set_update_callback(created, cmpv_render_update_callback, (__bridge void *)self);
     }
+    os_unfair_lock_unlock(&_renderLock);
 }
 
 - (void)notifyMPVHasUpdate {
@@ -402,7 +443,12 @@ static void cmpv_render_update_callback(void *ctx) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _usesNativeMetalVulkan = cmpv_configure_moltenvk_icd_if_available();
+        // Stock Homebrew libmpv (macvk) does not embed into a host CAMetalLayer* wid
+        // and opens a separate Cocoa window. Default to embedded vo=libmpv (_CMPVEDRLayer)
+        // unless explicitly opted in for a custom-patched libmpv build.
+        const char *optIn = getenv("LUTRA_ENABLE_MACVK_EMBED");
+        BOOL wantsExperimentalMacVK = (optIn != NULL && strcmp(optIn, "1") == 0);
+        _usesNativeMetalVulkan = wantsExperimentalMacVK && cmpv_configure_moltenvk_icd_if_available();
         if (_usesNativeMetalVulkan) {
             CAMetalLayer *ml = [CAMetalLayer layer];
             ml.device = cmpv_shared_metal_device();
