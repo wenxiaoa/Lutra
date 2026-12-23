@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_DIR"
+
+echo "==> 1/3 推送 LutraTV 代码与 GitHub Actions 工作流到远程仓库..."
+git push -u origin fix/full-audit-remediation
+
+echo "==> 2/3 在 otter 服务器部署 atvloadly 自动续签服务（端口 5533）..."
+STACK_ROOT=$(ssh -o ConnectTimeout=8 otter 'for d in /opt/stacks /srv/stacks "$HOME/stacks" "$HOME/dockge/stacks"; do [ -d "$d" ] && echo "$d" && break; done || echo "$HOME/stacks"')
+TARGET_DIR="${STACK_ROOT}/atvloadly"
+
+ssh otter "mkdir -p '${TARGET_DIR}/data'"
+scp "$REPO_DIR/deploy/atvloadly/docker-compose.yml" "otter:${TARGET_DIR}/compose.yaml"
+
+ssh otter "set -e
+cd '${TARGET_DIR}'
+echo 'Stack directory: ${TARGET_DIR}'
+systemctl is-active avahi-daemon || echo 'WARNING: avahi-daemon is not active'
+if ! docker compose pull; then
+  sed -i 's|docker.1ms.run/|docker.xuanyuan.me/|g' compose.yaml
+  docker compose pull
+fi
+docker compose up -d
+sleep 3
+docker ps --filter name=atvloadly --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+curl -sI --max-time 5 127.0.0.1:5533 | head -n 5 || true
+"
+
+echo ""
+echo "==> 3/3 全部部署就绪："
+echo "  1) 浏览器打开 atvloadly 自动续签后台：10.0.1.167:5533"
+echo "  2) 打开 GitHub 仓库 Actions 页面，下载 Build LutraTV 产出的 LutraTV-1.3.1-tvOS.ipa"
