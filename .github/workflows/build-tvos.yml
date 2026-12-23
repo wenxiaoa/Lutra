@@ -14,23 +14,60 @@ on:
 
 jobs:
   build-tvos-ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-15
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Xcode 26 and tvOS SDK
+      - name: Select Xcode 26 and verify tvOS SDK
         run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
           xcodebuild -version
           xcodebuild -showsdks | grep -i appletvos
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install xcodegen
 
       - name: Generate tvOS Xcode project
         run: xcodegen generate --spec tvOS/project.yml
 
-      - name: Build LutraTV Release (unsigned for atvloadly)
+      - name: Cache SwiftPM SourcePackages
+        uses: actions/cache@v4
+        with:
+          path: build/tvOS/SourcePackages
+          key: ${{ runner.os }}-tvos-spm-${{ hashFiles('tvOS/project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-tvos-spm-
+
+      - name: Resolve Swift Packages (with live progress)
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          (while true; do
+            sleep 15
+            SZ=$(du -sh build/tvOS/SourcePackages 2>/dev/null | awk '{print $1}')
+            CNT=$(find build/tvOS/SourcePackages/artifacts -maxdepth 2 -type d 2>/dev/null | wc -l | tr -d ' ')
+            echo "[progress] $(date +%H:%M:%S) SourcePackages=${SZ:-0} artifacts=${CNT:-0}"
+          done) &
+          MON_PID=$!
+          trap "kill $MON_PID 2>/dev/null || true" EXIT
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project tvOS/LutraTV.xcodeproj \
+            -scheme LutraTV \
+            -derivedDataPath build/tvOS \
+            -scmProvider system
+          kill $MON_PID 2>/dev/null || true
+
+      - name: Build LutraTV Release (unsigned)
+        timeout-minutes: 15
         run: |
           set -o pipefail
           xcodebuild \
@@ -39,6 +76,7 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=tvOS' \
             -derivedDataPath build/tvOS \
+            -skipPackageUpdates \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
