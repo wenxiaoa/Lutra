@@ -21,7 +21,7 @@ struct SettingsView: View {
         rawValue: UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? ""
     ) ?? .peakEvening
 
-    private static let currentAppVersion = "1.3.0"
+    private static let currentAppVersion = "1.3.1"
 
     var body: some View {
         ZStack {

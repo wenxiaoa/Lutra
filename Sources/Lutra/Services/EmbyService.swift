@@ -121,7 +121,7 @@ final class EmbyService: ObservableObject {
         config.timeoutIntervalForRequest = 25
         config.httpMaximumConnectionsPerHost = 4 // Gentle request rate for Terminus firewall protection
         config.httpAdditionalHeaders = [
-            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
         ]
         self.session = URLSession(configuration: config)
 
@@ -599,7 +599,7 @@ final class EmbyService: ObservableObject {
         var h: [String: String] = [
             "X-Emby-Authorization": clientAuthHeaderValue,
             "Accept": "application/json",
-            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
         ]
         if !accessToken.isEmpty {
             h["X-Emby-Token"] = accessToken
@@ -609,7 +609,7 @@ final class EmbyService: ObservableObject {
 
     var redirectSafeStreamHeaders: [String: String] {
         [
-            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
         ]
     }
 

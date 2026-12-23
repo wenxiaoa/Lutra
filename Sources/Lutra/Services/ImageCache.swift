@@ -30,7 +30,7 @@ final class ImagePipeline {
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 6
         config.httpAdditionalHeaders = [
-            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
         ]
         self.session = URLSession(configuration: config)
     }
