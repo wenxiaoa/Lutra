@@ -1,0 +1,63 @@
+name: Build LutraTV (tvOS 26 IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main", "fix/full-audit-remediation"]
+    paths:
+      - "tvOS/**"
+      - "Sources/Lutra/Models/**"
+      - "Sources/Lutra/Services/**"
+      - "Sources/Lutra/StateAlias.swift"
+      - "Sources/Lutra/Views/Player/VTTParser.swift"
+      - ".github/workflows/build-tvos.yml"
+
+jobs:
+  build-tvos-ipa:
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode 26 and tvOS SDK
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i appletvos
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate tvOS Xcode project
+        run: xcodegen generate --spec tvOS/project.yml
+
+      - name: Build LutraTV Release (unsigned for atvloadly)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project tvOS/LutraTV.xcodeproj \
+            -scheme LutraTV \
+            -configuration Release \
+            -destination 'generic/platform=tvOS' \
+            -derivedDataPath build/tvOS \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package LutraTV-1.3.1-tvOS.ipa
+        run: |
+          APP_PATH="build/tvOS/Build/Products/Release-appletvos/LutraTV.app"
+          test -d "$APP_PATH"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -qry LutraTV-1.3.1-tvOS.ipa Payload
+          rm -rf Payload
+          ls -lh LutraTV-1.3.1-tvOS.ipa
+
+      - name: Upload LutraTV IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LutraTV-1.3.1-tvOS-IPA
+          path: dist/LutraTV-1.3.1-tvOS.ipa
+          retention-days: 30

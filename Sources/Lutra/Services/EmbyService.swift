@@ -232,10 +232,16 @@ final class EmbyService: ObservableObject {
     // MARK: - Local SWR Home Snapshot Cache (< 15ms Cold Launch)
 
     static func homeSnapshotFileURL(for profileId: String) -> URL? {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+        #if os(tvOS)
+        guard let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let cacheDir = appSupport.appendingPathComponent("Lutra/HomeCache", isDirectory: true)
+        #else
+        guard let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        #endif
+        let cacheDir = baseDir.appendingPathComponent("Lutra/HomeCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let safeFileName = Data(profileId.utf8).base64EncodedString()
             .replacingOccurrences(of: "/", with: "_")
@@ -588,7 +594,12 @@ final class EmbyService: ObservableObject {
     }
 
     var clientAuthHeaderValue: String {
-        let base = "MediaBrowser Client=\"CineTV\", Device=\"Mac\", DeviceId=\"\(deviceId)\", Version=\"1.0.0\""
+        #if os(tvOS)
+        let deviceName = "Apple TV"
+        #else
+        let deviceName = "Mac"
+        #endif
+        let base = "MediaBrowser Client=\"CineTV\", Device=\"\(deviceName)\", DeviceId=\"\(deviceId)\", Version=\"1.0.0\""
         if accessToken.isEmpty {
             return base
         }
@@ -596,10 +607,15 @@ final class EmbyService: ObservableObject {
     }
 
     var standardHeaders: [String: String] {
+        #if os(tvOS)
+        let ua = "LutraTV/1.3.1 (AppleTV; arm64)"
+        #else
+        let ua = "Lutra/1.3.1 (Macintosh; arm64)"
+        #endif
         var h: [String: String] = [
             "X-Emby-Authorization": clientAuthHeaderValue,
             "Accept": "application/json",
-            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
+            "User-Agent": ua
         ]
         if !accessToken.isEmpty {
             h["X-Emby-Token"] = accessToken
@@ -608,9 +624,11 @@ final class EmbyService: ObservableObject {
     }
 
     var redirectSafeStreamHeaders: [String: String] {
-        [
-            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
-        ]
+        #if os(tvOS)
+        ["User-Agent": "LutraTV/1.3.1 (AppleTV; arm64)"]
+        #else
+        ["User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"]
+        #endif
     }
 
     nonisolated static func redactSensitiveTokens(in raw: String) -> String {

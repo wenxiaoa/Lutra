@@ -1,5 +1,11 @@
 import SwiftUI
+#if canImport(AppKit)
 import AppKit
+typealias PlatformImage = NSImage
+#elseif canImport(UIKit)
+import UIKit
+typealias PlatformImage = UIImage
+#endif
 import ImageIO
 import CryptoKit
 
@@ -8,19 +14,30 @@ import CryptoKit
 final class ImagePipeline {
     static let shared = ImagePipeline()
 
-    private let memoryCache = NSCache<NSString, NSImage>()
+    private let memoryCache = NSCache<NSString, PlatformImage>()
     private let diskCache: URLCache
     private let session: URLSession
-    private var inFlightTasks: [String: (id: UUID, task: Task<NSImage?, Never>)] = [:]
+    private var inFlightTasks: [String: (id: UUID, task: Task<PlatformImage?, Never>)] = [:]
     private let lock = NSLock()
 
     private init() {
+        #if os(tvOS)
+        memoryCache.countLimit = 180
+        memoryCache.totalCostLimit = 96 * 1024 * 1024 // 96 MB safe budget for 3 GB Apple TV 4K
+        let memCap = 16 * 1024 * 1024
+        let diskCap = 256 * 1024 * 1024
+        let ua = "LutraTV/1.3.1 (AppleTV; arm64)"
+        #else
         memoryCache.countLimit = 600
         memoryCache.totalCostLimit = 320 * 1024 * 1024 // 320 MB pre-decoded bitmap cache
+        let memCap = 48 * 1024 * 1024
+        let diskCap = 640 * 1024 * 1024
+        let ua = "Lutra/1.3.1 (Macintosh; arm64)"
+        #endif
 
         let cache = URLCache(
-            memoryCapacity: 48 * 1024 * 1024,
-            diskCapacity: 640 * 1024 * 1024,
+            memoryCapacity: memCap,
+            diskCapacity: diskCap,
             diskPath: "LutraArtworkCache"
         )
         self.diskCache = cache
@@ -30,7 +47,7 @@ final class ImagePipeline {
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 6
         config.httpAdditionalHeaders = [
-            "User-Agent": "Lutra/1.3.1 (Macintosh; arm64)"
+            "User-Agent": ua
         ]
         self.session = URLSession(configuration: config)
     }
@@ -44,12 +61,12 @@ final class ImagePipeline {
         return "\(url.absoluteString)#\(maxPixelSize)#\(digest)"
     }
 
-    func cachedImage(for url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) -> NSImage? {
+    func cachedImage(for url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) -> PlatformImage? {
         memoryCache.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize, headers: headers) as NSString)
     }
 
-    /// Releases up to 320 MB of decoded poster/backdrop bitmaps from RAM during 4K video playback
-    /// while preserving 100% of the 640 MB on-disk cache for instant reload upon exiting the player.
+    /// Releases decoded poster/backdrop bitmaps from RAM during 4K video playback
+    /// while preserving the on-disk cache for instant reload upon exiting the player.
     func trimMemoryCache() {
         memoryCache.removeAllObjects()
     }
@@ -63,19 +80,19 @@ final class ImagePipeline {
         diskCache.removeAllCachedResponses()
     }
 
-    func loadImage(from url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) async -> NSImage? {
+    func loadImage(from url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) async -> PlatformImage? {
         let key = cacheKey(url: url, maxPixelSize: maxPixelSize, headers: headers)
         if let hit = memoryCache.object(forKey: key as NSString) {
             return hit
         }
 
         // Atomically check and register the in-flight task under a single lock acquisition.
-        let (taskId, task): (UUID, Task<NSImage?, Never>) = lock.withLock {
+        let (taskId, task): (UUID, Task<PlatformImage?, Never>) = lock.withLock {
             if let existing = inFlightTasks[key] {
                 return existing
             }
             let newId = UUID()
-            let newTask = Task.detached(priority: .utility) { [weak self] () -> NSImage? in
+            let newTask = Task.detached(priority: .utility) { [weak self] () -> PlatformImage? in
                 guard let self else { return nil }
                 var request = URLRequest(url: url)
                 request.cachePolicy = .returnCacheDataElseLoad
@@ -113,13 +130,17 @@ final class ImagePipeline {
         return result
     }
 
-    private static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> (NSImage, Int)? {
+    private static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> (PlatformImage, Int)? {
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, srcOptions as CFDictionary) else {
-            guard let fallback = NSImage(data: data) else { return nil }
+            guard let fallback = PlatformImage(data: data) else { return nil }
+            #if canImport(AppKit)
             let cost = fallback.representations.reduce(0) { acc, rep in
                 acc + max(rep.pixelsWide, 1) * max(rep.pixelsHigh, 1) * 4
             }
+            #else
+            let cost = Int(fallback.size.width * fallback.scale * fallback.size.height * fallback.scale) * 4
+            #endif
             return (fallback, cost)
         }
 
@@ -132,12 +153,20 @@ final class ImagePipeline {
 
         if let cgImg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
             let cost = cgImg.bytesPerRow * cgImg.height
+            #if canImport(AppKit)
             return (NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height)), cost)
+            #else
+            return (UIImage(cgImage: cgImg), cost)
+            #endif
         }
-        guard let fallback = NSImage(data: data) else { return nil }
+        guard let fallback = PlatformImage(data: data) else { return nil }
+        #if canImport(AppKit)
         let cost = fallback.representations.reduce(0) { acc, rep in
             acc + max(rep.pixelsWide, 1) * max(rep.pixelsHigh, 1) * 4
         }
+        #else
+        let cost = Int(fallback.size.width * fallback.scale * fallback.size.height * fallback.scale) * 4
+        #endif
         return (fallback, cost)
     }
 }
@@ -150,15 +179,21 @@ struct CachedRemoteImage<Placeholder: View>: View {
     var maxPixelSize: Int = 900
     @ViewBuilder var placeholder: () -> Placeholder
 
-    @ViewState private var loadedImage: NSImage?
+    @ViewState private var loadedImage: PlatformImage?
     @ViewState private var loadedURL: URL?
 
     var body: some View {
         ZStack {
             if let img = displayImage {
+                #if canImport(AppKit)
                 Image(nsImage: img)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
+                #else
+                Image(uiImage: img)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+                #endif
             } else {
                 placeholder()
             }
@@ -188,7 +223,7 @@ struct CachedRemoteImage<Placeholder: View>: View {
         }
     }
 
-    private var displayImage: NSImage? {
+    private var displayImage: PlatformImage? {
         guard let url else { return nil }
         if let syncHit = ImagePipeline.shared.cachedImage(for: url, maxPixelSize: maxPixelSize) {
             return syncHit

@@ -1,6 +1,9 @@
 import CryptoKit
 import CoreFoundation
 import Foundation
+#if canImport(ZIPFoundation)
+import ZIPFoundation
+#endif
 
 // MARK: - Multi-Source Online Subtitle Search, UTF-8 Normalizer & Per-Item Persistence
 
@@ -78,9 +81,14 @@ final class OnlineSubtitleService: ObservableObject {
         cfg.timeoutIntervalForResource = 18
         self.urlSession = URLSession(configuration: cfg)
 
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        #if os(tvOS)
+        let baseDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        #else
+        let baseDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
-        self.rootDirectory = appSupport
+        #endif
+        self.rootDirectory = baseDir
             .appendingPathComponent("Lutra", isDirectory: true)
             .appendingPathComponent("DownloadedSubtitles", isDirectory: true)
         try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
@@ -923,6 +931,39 @@ final class OnlineSubtitleService: ObservableObject {
     }
 
     private nonisolated static func extractSubtitleFromZipData(_ zipData: Data) -> (Data, String)? {
+        #if canImport(ZIPFoundation)
+        guard let archive = try? Archive(data: zipData, accessMode: .read) else { return nil }
+        var candidates: [Entry] = []
+        var totalUncompressed: UInt64 = 0
+        let maxTotalBytes: UInt64 = 20 * 1024 * 1024
+        for entry in archive {
+            guard entry.type == .file else { continue }
+            let path = entry.path
+            if path.contains("..") || path.hasPrefix("/") { continue }
+            totalUncompressed &+= entry.uncompressedSize
+            if totalUncompressed > maxTotalBytes { return nil }
+            let ext = (path as NSString).pathExtension.lowercased()
+            if ["ass", "ssa", "srt", "vtt"].contains(ext) {
+                candidates.append(entry)
+            }
+        }
+        candidates.sort { a, b in
+            let aExt = (a.path as NSString).pathExtension.lowercased()
+            let bExt = (b.path as NSString).pathExtension.lowercased()
+            let aAss = ["ass", "ssa"].contains(aExt)
+            let bAss = ["ass", "ssa"].contains(bExt)
+            if aAss != bAss { return aAss }
+            return a.path.count < b.path.count
+        }
+        guard let chosen = candidates.first, chosen.uncompressedSize <= 10 * 1024 * 1024 else { return nil }
+        var outData = Data()
+        guard (try? archive.extract(chosen, consumer: { chunk in
+            if outData.count + chunk.count <= 10 * 1024 * 1024 {
+                outData.append(chunk)
+            }
+        })) != nil, !outData.isEmpty else { return nil }
+        return (outData, normalizedFormat((chosen.path as NSString).pathExtension))
+        #elseif os(macOS)
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("lutra_zip_\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: workDir) }
@@ -975,6 +1016,9 @@ final class OnlineSubtitleService: ObservableObject {
               let bytes = try? Data(contentsOf: chosen),
               bytes.count <= 10 * 1024 * 1024 else { return nil }
         return (bytes, normalizedFormat(chosen.pathExtension))
+        #else
+        return nil
+        #endif
     }
 
     // MARK: - Formatting & Classification Helpers

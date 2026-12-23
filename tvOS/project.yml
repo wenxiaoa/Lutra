@@ -1,0 +1,66 @@
+name: LutraTV
+options:
+  bundleIdPrefix: com.local.lutra
+  deploymentTarget:
+    tvOS: "26.0"
+  xcodeVersion: "26.0"
+  defaultConfig: Release
+
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    from: "0.40.0"
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    from: "0.9.19"
+
+targets:
+  LutraTV:
+    type: application
+    platform: tvOS
+    deploymentTarget: "26.0"
+    info:
+      path: Info.plist
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+      - path: ../Sources/Lutra/StateAlias.swift
+      - path: ../Sources/Lutra/Models/EmbyModels.swift
+      - path: ../Sources/Lutra/Services/EmbyService.swift
+      - path: ../Sources/Lutra/Services/EmbyService+Playback.swift
+      - path: ../Sources/Lutra/Services/EmbyService+UserDataSync.swift
+      - path: ../Sources/Lutra/Services/EmbyService+FranchiseDiscovery.swift
+      - path: ../Sources/Lutra/Services/ImageCache.swift
+      - path: ../Sources/Lutra/Services/KeychainStore.swift
+      - path: ../Sources/Lutra/Services/NowPlayingManager.swift
+      - path: ../Sources/Lutra/Services/OnlineSubtitleService.swift
+      - path: ../Sources/Lutra/Services/SeriesPlaybackMemory.swift
+      - path: ../Sources/Lutra/Services/TrickplayService.swift
+      - path: ../Sources/Lutra/Views/Player/VTTParser.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.lutra.tv
+        PRODUCT_NAME: LutraTV
+        MARKETING_VERSION: "1.3.1"
+        CURRENT_PROJECT_VERSION: "15"
+        SWIFT_VERSION: "5.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+        TARGETED_DEVICE_FAMILY: "3"
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        SWIFT_STRICT_CONCURRENCY: minimal
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+      - package: ZIPFoundation
+        product: ZIPFoundation
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: MediaPlayer.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: Security.framework
+      - sdk: CryptoKit.framework
+      - sdk: ImageIO.framework

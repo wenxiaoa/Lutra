@@ -163,6 +163,7 @@ extension EmbyService {
     // MARK: - Automatic Silent macOS System Proxy Passthrough
 
     func detectProxy(for targetURL: URL) -> String? {
+        #if os(macOS)
         guard let unmanagedSettings = CFNetworkCopySystemProxySettings() else { return nil }
         let settings = unmanagedSettings.takeRetainedValue()
         let unmanagedProxies = CFNetworkCopyProxiesForURL(targetURL as CFURL, settings)
@@ -181,6 +182,18 @@ extension EmbyService {
             }
         }
         return nil
+        #else
+        let raw = (UserDefaults.standard.string(forKey: "lutra_tv_manual_proxy_url") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty,
+              let parsed = URL(string: raw),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              parsed.host != nil else {
+            return nil
+        }
+        return raw
+        #endif
     }
 
     // MARK: - Playback Session Progress Sync (Start / Progress / Stopped)

@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 import MediaPlayer
 
 // MARK: - macOS System Media Center Integration (AirPods, Physical Media Keys & Control Center Now Playing)
@@ -56,11 +60,11 @@ final class NowPlayingManager {
             if let artworkURL {
                 Task { [weak self] in
                     guard let self else { return }
-                    if let nsImage = await ImagePipeline.shared.loadImage(from: artworkURL, maxPixelSize: 600),
+                    if let image = await ImagePipeline.shared.loadImage(from: artworkURL, maxPixelSize: 600),
                        self.currentArtworkURL == artworkURL,
                        self.handlers != nil {
-                        let size = nsImage.size
-                        self.currentArtwork = MPMediaItemArtwork(boundsSize: size) { _ in nsImage }
+                        let size = image.size
+                        self.currentArtwork = MPMediaItemArtwork(boundsSize: size) { _ in image }
                         self.publishInfo(
                             duration: self.lastDuration,
                             elapsed: self.lastElapsed,

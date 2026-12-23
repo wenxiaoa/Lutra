@@ -1,4 +1,8 @@
+#if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 import Foundation
 import ImageIO
 
@@ -89,15 +93,19 @@ struct BIFArchive: Sendable {
         return max(min(hi, frames.count - 1), 0)
     }
 
-    func decodeImage(at index: Int) -> NSImage? {
+    func decodeImage(at index: Int) -> PlatformImage? {
         guard index >= 0, index < frames.count else { return nil }
         let slice = frames[index]
         let subData = rawData.subdata(in: slice.offset ..< (slice.offset + slice.length))
         guard let source = CGImageSourceCreateWithData(subData as CFData, nil),
               let cgImg = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-            return NSImage(data: subData)
+            return PlatformImage(data: subData)
         }
+        #if canImport(AppKit)
         return NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+        #else
+        return UIImage(cgImage: cgImg)
+        #endif
     }
 }
 
@@ -115,13 +123,17 @@ final class TrickplayController: ObservableObject {
     @Published private(set) var decodedRevision: Int = 0
 
     private var archive: BIFArchive?
-    private let decodedFrameCache = NSCache<NSNumber, NSImage>()
+    private let decodedFrameCache = NSCache<NSNumber, PlatformImage>()
     private var loadTask: Task<Void, Never>?
     private var decodeTask: Task<Void, Never>?
-    private var lastDecodedImage: NSImage?
+    private var lastDecodedImage: PlatformImage?
 
     init() {
+        #if os(tvOS)
+        decodedFrameCache.countLimit = 20
+        #else
         decodedFrameCache.countLimit = 36
+        #endif
     }
 
     func reset() {
@@ -226,7 +238,7 @@ final class TrickplayController: ObservableObject {
     }
 
     /// Returns a cached BIF thumbnail immediately, scheduling off-main-thread JPEG decoding on cache miss.
-    func bifThumbnail(at seconds: Double) -> NSImage? {
+    func bifThumbnail(at seconds: Double) -> PlatformImage? {
         _ = decodedRevision
         guard let archive, let idx = archive.frameIndex(for: seconds) else { return nil }
         let key = NSNumber(value: idx)
