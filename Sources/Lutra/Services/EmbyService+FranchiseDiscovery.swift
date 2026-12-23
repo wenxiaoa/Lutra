@@ -307,7 +307,7 @@ extension EmbyService {
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.5
         req.setValue("application/sparql-results+json", forHTTPHeaderField: "Accept")
-        req.setValue("Lutra/1.3 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Lutra/1.3.1 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
 
         guard let (data, res) = try? await URLSession.shared.data(for: req),
               let http = res as? HTTPURLResponse,

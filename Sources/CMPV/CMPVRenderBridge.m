@@ -9,7 +9,9 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <dlfcn.h>
 #import <os/lock.h>
+#import <stdio.h>
 #import <stdlib.h>
+#import <string.h>
 
 static id<MTLDevice> cmpv_shared_metal_device(void) {
     static id<MTLDevice> sharedDevice = nil;
@@ -232,7 +234,8 @@ static void cmpv_render_update_callback(void *ctx) {
     os_unfair_lock_unlock(&_stateLock);
 
     if (ctx == NULL) {
-        CGLPixelFormatObj pf = [self copyCGLPixelFormatForDisplayMask:CGMainDisplayID()];
+        CGOpenGLDisplayMask displayMask = CGDisplayIDToOpenGLDisplayMask(CGMainDisplayID());
+        CGLPixelFormatObj pf = [self copyCGLPixelFormatForDisplayMask:displayMask];
         ctx = [super copyCGLContextForPixelFormat:pf];
         os_unfair_lock_lock(&_stateLock);
         _initPixelFormat = pf;
@@ -271,6 +274,8 @@ static void cmpv_render_update_callback(void *ctx) {
         os_unfair_lock_unlock(&_stateLock);
 
         mpv_render_context_set_update_callback(created, cmpv_render_update_callback, (__bridge void *)self);
+    } else {
+        fprintf(stderr, "[CMPVRenderBridge] mpv_render_context_create failed (%d): %s\n", err, mpv_error_string(err));
     }
     os_unfair_lock_unlock(&_renderLock);
 }

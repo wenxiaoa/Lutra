@@ -77,7 +77,15 @@ extension EmbyService {
         if useUniversalEngine || (chosenSource?.SupportsDirectPlay == true) || chosenSource == nil {
             let msId = chosenSource?.Id ?? preferredMediaSourceId ?? item.Id
             let ext = chosenSource?.Container.map { ".\($0)" } ?? ""
-            let rawPath = "/Videos/\(item.Id)/stream\(ext)?static=true&MediaSourceId=\(msId)&DeviceId=\(deviceId)&api_key=\(accessToken)"
+            var streamComps = URLComponents()
+            streamComps.queryItems = [
+                URLQueryItem(name: "static", value: "true"),
+                URLQueryItem(name: "MediaSourceId", value: msId),
+                URLQueryItem(name: "DeviceId", value: deviceId),
+                URLQueryItem(name: "api_key", value: accessToken)
+            ]
+            let streamQuery = streamComps.percentEncodedQuery ?? ""
+            let rawPath = "/Videos/\(item.Id)/stream\(ext)?\(streamQuery)"
             if let fullURL = endpointURL(rawPath) {
                 return ResolvedPlaybackStream(
                     url: fullURL,
@@ -107,7 +115,12 @@ extension EmbyService {
             )
         }
 
-        let fallbackPath = "/Videos/\(item.Id)/stream?static=true&api_key=\(accessToken)"
+        var fbComps = URLComponents()
+        fbComps.queryItems = [
+            URLQueryItem(name: "static", value: "true"),
+            URLQueryItem(name: "api_key", value: accessToken)
+        ]
+        let fallbackPath = "/Videos/\(item.Id)/stream?\(fbComps.percentEncodedQuery ?? "")"
         guard let fallbackURL = endpointURL(fallbackPath) else { return nil }
         return ResolvedPlaybackStream(
             url: fallbackURL,
