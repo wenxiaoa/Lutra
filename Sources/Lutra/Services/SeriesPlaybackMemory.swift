@@ -21,10 +21,11 @@ struct SeriesPlaybackProfile: Codable, Equatable {
 final class SeriesPlaybackMemoryStore: ObservableObject {
     static let shared = SeriesPlaybackMemoryStore()
 
-    private static let storageKey = "lutra_series_playback_memory_v1"
+    private nonisolated static let storageKey = "lutra_series_playback_memory_v1"
     private static let maxStoredSeries = 240
 
     @Published private(set) var profiles: [String: SeriesPlaybackProfile] = [:]
+    private var persistTask: Task<Void, Never>?
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: Self.storageKey),
@@ -44,17 +45,24 @@ final class SeriesPlaybackMemoryStore: ObservableObject {
         mutate(&entry)
         entry.updatedAt = Date()
         profiles[seriesId] = entry
-        pruneAndPersist()
-    }
-
-    private func pruneAndPersist() {
         if profiles.count > Self.maxStoredSeries {
             let sortedKeys = profiles.sorted { $0.value.updatedAt > $1.value.updatedAt }.map(\.key)
             let keep = Set(sortedKeys.prefix(Self.maxStoredSeries))
             profiles = profiles.filter { keep.contains($0.key) }
         }
-        if let data = try? JSONEncoder().encode(profiles) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        schedulePersist()
+    }
+
+    private func schedulePersist() {
+        persistTask?.cancel()
+        let snapshot = profiles
+        let key = Self.storageKey
+        persistTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 }

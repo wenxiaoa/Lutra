@@ -22,7 +22,7 @@ extension EmbyService {
             if children.count >= 2 {
                 let entry = (title: parentBox.Name, items: children)
                 for m in children { franchiseCollectionCache[m.Id] = entry }
-                return entry
+                return (title: entry.title, items: entry.items.map { overlayLiveUserData(on: $0) })
             }
         }
 
@@ -184,7 +184,6 @@ extension EmbyService {
             graph = cachedGraph
         } else {
             guard let fetchedGraph = await Self.queryWikidataSeriesGraph(forTmdbId: seedTmdb) else {
-                Self.wikidataSeriesMemo[seedTmdb] = nil
                 return nil
             }
             for id in fetchedGraph.siblingTmdbIds {
@@ -287,6 +286,7 @@ extension EmbyService {
     }
 
     private static func queryWikidataSeriesGraph(forTmdbId seedTmdb: String) async -> WikidataSeriesGraph? {
+        guard !seedTmdb.isEmpty, seedTmdb.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         let sparql = """
         SELECT ?series ?seriesZh ?seriesEn ?sibTmdb ?zh ?en WHERE {
           ?seed wdt:P4947 "\(seedTmdb)" ; wdt:P179 ?series .

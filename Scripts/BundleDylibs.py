@@ -14,11 +14,45 @@ import sys
 from collections import deque
 
 SYSTEM_PREFIXES = ("/System/", "/usr/lib/")
-SEARCH_DIRS = ["/opt/homebrew/lib", "/opt/homebrew/opt/mpv/lib", "/usr/local/lib"]
+def get_search_dirs():
+    dirs = []
+    hb_prefix = os.environ.get("HOMEBREW_PREFIX")
+    if not hb_prefix:
+        try:
+            hb_prefix = subprocess.check_output(["brew", "--prefix"], text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            hb_prefix = ""
+    if hb_prefix:
+        dirs.extend([
+            os.path.join(hb_prefix, "lib"),
+            os.path.join(hb_prefix, "opt/mpv/lib"),
+        ])
+    for d in ["/opt/homebrew/lib", "/opt/homebrew/opt/mpv/lib", "/usr/local/lib"]:
+        if d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+SEARCH_DIRS = get_search_dirs()
 
 
 def run_out(cmd):
     return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT)
+
+
+def parse_otool_id(binary_path):
+    try:
+        out = run_out(["otool", "-D", binary_path])
+        lines = [l.strip() for l in out.splitlines() if l.strip()]
+        if len(lines) >= 2:
+            return lines[1]
+    except Exception:
+        pass
+    return None
+
+
+def is_external_absolute_path(path):
+    return path.startswith("/") and not path.startswith(SYSTEM_PREFIXES)
 
 
 def parse_otool_deps(binary_path):
@@ -134,7 +168,7 @@ def main():
         rewrites = []
         for idx, dep in enumerate(deps):
             # First entry in otool -L of a dylib is often its own LC_ID_DYLIB
-            if idx == 0 and (os.path.basename(dep) == base or os.path.realpath(dep) == real_path if os.path.exists(dep) else False):
+            if idx == 0 and (dep == parse_otool_id(real_path) or os.path.basename(dep) == base):
                 continue
             resolved = resolve_dep(dep, parent_dir, rpaths)
             if resolved:
@@ -160,12 +194,12 @@ def main():
                 cmd.extend(["-change", raw_dep, f"@rpath/{dep_base}"])
         existing_rpaths = parse_rpaths(dst)
         for rp in existing_rpaths:
-            if rp.startswith("/opt/homebrew") or rp.startswith("/usr/local"):
+            if is_external_absolute_path(rp):
                 cmd.extend(["-delete_rpath", rp])
         if "@loader_path" not in existing_rpaths:
             cmd.extend(["-add_rpath", "@loader_path"])
         cmd.append(dst)
-        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(cmd)
 
     # Rewrite main executable dependencies and remove /opt/homebrew rpaths
     cmd_main = ["install_name_tool"]
@@ -173,27 +207,27 @@ def main():
         if raw_dep != f"@rpath/{dep_base}":
             cmd_main.extend(["-change", raw_dep, f"@rpath/{dep_base}"])
     for rp in parse_rpaths(main_bin):
-        if rp.startswith("/opt/homebrew") or rp.startswith("/usr/local"):
+        if is_external_absolute_path(rp):
             cmd_main.extend(["-delete_rpath", rp])
     if "@executable_path/../Frameworks" not in parse_rpaths(main_bin):
         cmd_main.extend(["-add_rpath", "@executable_path/../Frameworks"])
     cmd_main.append(main_bin)
-    subprocess.check_call(cmd_main, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.check_call(cmd_main)
 
     # Sign every bundled dylib individually first
     for base in sorted(bundled.keys()):
         dst = os.path.join(fw_dir, base)
-        subprocess.check_call(["codesign", "--force", "--sign", "-", dst], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(["codesign", "--force", "--sign", "-", dst])
 
-    # Strict audit: verify zero /opt/homebrew or /usr/local paths remain anywhere!
+    # Strict audit: verify zero non-system absolute paths remain anywhere!
     all_targets = [main_bin] + [os.path.join(fw_dir, b) for b in sorted(bundled.keys())]
     leaks = []
     for target in all_targets:
         for dep in parse_otool_deps(target):
-            if dep.startswith("/opt/homebrew") or dep.startswith("/usr/local"):
+            if is_external_absolute_path(dep):
                 leaks.append((os.path.basename(target), dep))
         for rp in parse_rpaths(target):
-            if rp.startswith("/opt/homebrew") or rp.startswith("/usr/local"):
+            if is_external_absolute_path(rp):
                 leaks.append((os.path.basename(target), f"LC_RPATH:{rp}"))
 
     if leaks:

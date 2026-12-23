@@ -212,8 +212,10 @@ struct MediaDetailView: View {
         .onReceive(emby.$favoriteItemIds) { _ in
             self.item = emby.overlayLiveUserData(on: self.item)
         }
-        .onChange(of: primaryPlayableEpisode?.Id) { _, _ in
-            syncDefaultTracksForActiveSource()
+        .onChange(of: primaryPlayableEpisode?.Id) { oldId, newId in
+            if oldId != newId {
+                syncDefaultTracksForActiveSource()
+            }
         }
         .overlay {
             if showOnlineSubtitleSheet {

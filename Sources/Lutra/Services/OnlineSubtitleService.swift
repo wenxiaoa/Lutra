@@ -1,3 +1,4 @@
+import CryptoKit
 import CoreFoundation
 import Foundation
 
@@ -248,8 +249,9 @@ final class OnlineSubtitleService: ObservableObject {
         return await withTaskGroup(of: [OnlineSubtitleCandidate].self) { group in
             for (qIdx, q) in queries.enumerated() {
                 group.addTask {
-                    guard let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-                          let url = URL(string: "https://api-shoulei-ssl.xunlei.com/oracle/subtitle?name=\(encoded)") else {
+                    var comps = URLComponents(string: "https://api-shoulei-ssl.xunlei.com/oracle/subtitle")
+                    comps?.queryItems = [URLQueryItem(name: "name", value: q)]
+                    guard let url = comps?.url else {
                         return []
                     }
                     var req = URLRequest(url: url)
@@ -683,6 +685,9 @@ final class OnlineSubtitleService: ObservableObject {
         guard data.count > 16 else {
             throw NSError(domain: "LutraSubtitle", code: -7, userInfo: [NSLocalizedDescriptionKey: "下载到的字幕内容为空"])
         }
+        guard data.count <= 15 * 1024 * 1024 else {
+            throw NSError(domain: "LutraSubtitle", code: -8, userInfo: [NSLocalizedDescriptionKey: "字幕文件体积超出安全上限"])
+        }
 
         // Automatically unpack ZIP archives (PK\x03\x04) using macOS built-in /usr/bin/ditto
         if data.count > 4, data[0] == 0x50, data[1] == 0x4B, data[2] == 0x03, data[3] == 0x04 {
@@ -737,8 +742,8 @@ final class OnlineSubtitleService: ObservableObject {
         let itemDir = directoryForItem(itemId)
         try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
 
-        let safeHash = String(abs(candidate.id.hashValue))
-        let fileName = "sub_\(safeHash).\(actualExt)"
+        let digest = SHA256.hash(data: Data(candidate.id.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let fileName = "sub_\(digest).\(actualExt)"
         let fileURL = itemDir.appendingPathComponent(fileName)
         try Data(utf8String.utf8).write(to: fileURL, options: .atomic)
 
@@ -759,6 +764,10 @@ final class OnlineSubtitleService: ObservableObject {
             copy.isSelectedDefault = false
             return copy
         }
+        let removed = list.filter { ($0.id == entry.id || $0.fileName == entry.fileName) && $0.fileName != entry.fileName }
+        for old in removed {
+            try? FileManager.default.removeItem(at: itemDir.appendingPathComponent(old.fileName))
+        }
         list.removeAll { $0.id == entry.id || $0.fileName == entry.fileName }
         list.insert(entry, at: 0)
         saveManifest(list, for: itemId)
@@ -777,7 +786,9 @@ final class OnlineSubtitleService: ObservableObject {
             return []
         }
         return decoded.filter {
-            FileManager.default.fileExists(atPath: itemDir.appendingPathComponent($0.fileName).path)
+            let safeName = ($0.fileName as NSString).lastPathComponent
+            return safeName == $0.fileName && !$0.fileName.isEmpty &&
+                FileManager.default.fileExists(atPath: itemDir.appendingPathComponent(safeName).path)
         }
     }
 
@@ -840,7 +851,8 @@ final class OnlineSubtitleService: ObservableObject {
         }
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("LutraUTF8Subs", isDirectory: true)
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        let outURL = tmpDir.appendingPathComponent(sourceURL.lastPathComponent)
+        let pathHash = SHA256.hash(data: Data(sourceURL.path.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let outURL = tmpDir.appendingPathComponent("\(pathHash)_\(sourceURL.lastPathComponent)")
         if (try? Data(utf8.utf8).write(to: outURL, options: .atomic)) != nil {
             return outURL
         }
@@ -871,18 +883,38 @@ final class OnlineSubtitleService: ObservableObject {
                 CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
             )
         )
-        if let gbStr = String(data: data, encoding: gb18030) {
-            return gbStr
-        }
-
         let big5 = String.Encoding(
             rawValue: CFStringConvertEncodingToNSStringEncoding(
                 CFStringEncoding(CFStringEncodings.big5_HKSCS_1999.rawValue)
             )
         )
-        if let big5Str = String(data: data, encoding: big5) {
-            return big5Str
+
+        // Let Foundation's statistical encoding detector distinguish GB18030 vs Big5 first.
+        var converted: NSString?
+        let detected = NSString.stringEncoding(
+            for: data,
+            encodingOptions: [
+                .suggestedEncodingsKey: [gb18030.rawValue, big5.rawValue, String.Encoding.windowsCP1252.rawValue],
+                .useOnlySuggestedEncodingsKey: true
+            ],
+            convertedString: &converted,
+            usedLossyConversion: nil
+        )
+        if detected != 0, let detectedStr = converted as String? {
+            return detectedStr
         }
+
+        let gbStr = String(data: data, encoding: gb18030)
+        let big5Str = String(data: data, encoding: big5)
+        if let g = gbStr, let b = big5Str {
+            let commonTraditional: Set<Character> = ["這", "個", "們", "說", "為", "來", "對", "會", "裡", "麼", "沒", "過", "點", "嗎", "還", "時", "當", "經", "從", "給"]
+            let commonSimplified: Set<Character> = ["这", "个", "们", "说", "为", "来", "对", "会", "里", "么", "没", "过", "点", "吗", "还", "时", "当", "经", "从", "给"]
+            let bScore = b.prefix(4000).reduce(0) { $0 + (commonTraditional.contains($1) ? 1 : 0) }
+            let gScore = g.prefix(4000).reduce(0) { $0 + (commonSimplified.contains($1) ? 1 : 0) }
+            return bScore > gScore ? b : g
+        }
+        if let gbStr { return gbStr }
+        if let big5Str { return big5Str }
 
         if let win = String(data: data, encoding: .windowsCP1252) {
             return win
@@ -904,17 +936,34 @@ final class OnlineSubtitleService: ObservableObject {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         proc.arguments = ["-x", "-k", zipPath.path, unpackDir.path]
         guard (try? proc.run()) != nil else { return nil }
-        proc.waitUntilExit()
+        let deadline = Date().addingTimeInterval(8.0)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return nil
+        }
+        guard proc.terminationStatus == 0 else { return nil }
 
-        guard let enumerator = fm.enumerator(at: unpackDir, includingPropertiesForKeys: nil) else { return nil }
+        let rootPrefix = unpackDir.resolvingSymlinksInPath().path + "/"
+        guard let enumerator = fm.enumerator(at: unpackDir, includingPropertiesForKeys: [.isSymbolicLinkKey, .fileSizeKey, .isRegularFileKey]) else { return nil }
         var candidates: [URL] = []
+        var totalExtractedBytes = 0
+        let maxTotalBytes = 20 * 1024 * 1024
         for case let fileURL as URL in enumerator {
+            let vals = try? fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .fileSizeKey, .isRegularFileKey])
+            if vals?.isSymbolicLink == true { continue }
+            guard vals?.isRegularFile == true else { continue }
+            let resolvedPath = fileURL.resolvingSymlinksInPath().path
+            guard resolvedPath.hasPrefix(rootPrefix) else { continue }
+            totalExtractedBytes += vals?.fileSize ?? 0
+            if totalExtractedBytes > maxTotalBytes { return nil }
             let ext = fileURL.pathExtension.lowercased()
             if ["ass", "ssa", "srt", "vtt"].contains(ext) {
                 candidates.append(fileURL)
             }
         }
-        // Prefer .ass over .srt when both exist in a fansub pack
         candidates.sort { a, b in
             let aAss = ["ass", "ssa"].contains(a.pathExtension.lowercased())
             let bAss = ["ass", "ssa"].contains(b.pathExtension.lowercased())
@@ -922,7 +971,9 @@ final class OnlineSubtitleService: ObservableObject {
             return a.lastPathComponent.count < b.lastPathComponent.count
         }
         guard let chosen = candidates.first,
-              let bytes = try? Data(contentsOf: chosen) else { return nil }
+              chosen.resolvingSymlinksInPath().path.hasPrefix(rootPrefix),
+              let bytes = try? Data(contentsOf: chosen),
+              bytes.count <= 10 * 1024 * 1024 else { return nil }
         return (bytes, normalizedFormat(chosen.pathExtension))
     }
 

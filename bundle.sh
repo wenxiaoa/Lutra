@@ -25,12 +25,25 @@ chmod +x "${MACOS_DIR}/${APP_NAME}"
 echo "==> 3/6 Bundling self-contained libmpv + MoltenVK Frameworks closure..."
 python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}"
 mkdir -p "${RESOURCES_DIR}/vulkan/icd.d"
-cat > "${RESOURCES_DIR}/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
+MVK_API_VERSION="1.4.0"
+for icd_src in \
+    "/opt/homebrew/opt/molten-vk/etc/vulkan/icd.d/MoltenVK_icd.json" \
+    "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json" \
+    "/usr/local/etc/vulkan/icd.d/MoltenVK_icd.json"; do
+    if [[ -f "${icd_src}" ]]; then
+        detected="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('ICD',{}).get('api_version','1.4.0'))" "${icd_src}" 2>/dev/null || true)"
+        if [[ -n "${detected}" ]]; then
+            MVK_API_VERSION="${detected}"
+        fi
+        break
+    fi
+done
+cat > "${RESOURCES_DIR}/vulkan/icd.d/MoltenVK_icd.json" << EOF
 {
     "file_format_version": "1.0.0",
     "ICD": {
         "library_path": "../../../Frameworks/libMoltenVK.dylib",
-        "api_version": "1.4.0",
+        "api_version": "${MVK_API_VERSION}",
         "is_portability_driver": true
     }
 }
@@ -87,14 +100,14 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
 EOF
 
 echo "==> 5/6 Ad-hoc signing ${BUNDLE_DIR}..."
-codesign --force --deep --sign - "${BUNDLE_DIR}"
+codesign --force --sign - "${BUNDLE_DIR}"
 codesign --verify --deep --strict "${BUNDLE_DIR}"
 
 if [[ "${BUILD_DMG:-1}" == "1" ]]; then
     echo "==> 6/6 Packaging drag-to-Applications installer ${DMG_PATH}..."
     rm -f "${DMG_PATH}"
     STAGING_DIR="$(mktemp -d)"
-    cp -R "${BUNDLE_DIR}" "${STAGING_DIR}/${APP_NAME}.app"
+    ditto "${BUNDLE_DIR}" "${STAGING_DIR}/${APP_NAME}.app"
     ln -s /Applications "${STAGING_DIR}/Applications"
     cp "${RESOURCES_DIR}/AppIcon.icns" "${STAGING_DIR}/.VolumeIcon.icns"
     SetFile -a C "${STAGING_DIR}" 2>/dev/null || true

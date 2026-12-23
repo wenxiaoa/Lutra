@@ -268,11 +268,17 @@ extension EmbyService {
             URLQueryItem(name: "Fields", value: standardItemFields)
         ]
         let q = comps.percentEncodedQuery ?? ""
+        let requestProfileId = activeProfileId
         let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)")
-        guard outcome.didSucceed else { return }
+        guard outcome.didSucceed, activeProfileId == requestProfileId else { return }
 
         let serverFavIds = Set(outcome.items.map(\.Id))
-        let effectiveFavs = serverFavIds.subtracting(explicitlyUnfavoritedIds)
+        let effectiveFavs: Set<String>
+        if outcome.total > outcome.items.count {
+            effectiveFavs = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
+        } else {
+            effectiveFavs = serverFavIds.subtracting(explicitlyUnfavoritedIds)
+        }
         if favoriteItemIds != effectiveFavs {
             favoriteItemIds = effectiveFavs
             persistKnownUserDataSets()
@@ -283,6 +289,7 @@ extension EmbyService {
     /// Lightweight post-playback sync: refreshes ONLY Continue Watching (`Resume` + `NextUp`) instead of re-crawling all 12 library shelves.
     func refreshContinueWatchingAfterPlayback() async {
         guard isLoggedIn else { return }
+        let requestProfileId = activeProfileId
         async let resumeTask = fetchItems(
             path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
         )
@@ -290,6 +297,7 @@ extension EmbyService {
             path: "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
         )
         let (fetchedResume, fetchedNextUp) = await (resumeTask, nextUpTask)
+        guard activeProfileId == requestProfileId, !Task.isCancelled else { return }
         let hiddenIds = loadHiddenResumeIds()
         let filteredResume = fetchedResume
             .filter { !hiddenIds.contains($0.Id) }
@@ -368,6 +376,12 @@ extension EmbyService {
         guard !allTargetIds.isEmpty else { return false }
 
         let targetIdSet = Set(allTargetIds)
+        let prevPlayed = playedItemIds
+        let prevUnplayed = explicitlyUnplayedIds
+        let prevVerified = verifiedUserDataIds
+        let prevSnapshots = localPlaybackSnapshots
+        let prevResume = resumeItems
+
         for id in targetIdSet {
             localPlaybackSnapshots.removeValue(forKey: id)
             verifiedUserDataIds.insert(id)
@@ -399,6 +413,7 @@ extension EmbyService {
         }
 
         if !succeeded {
+            var okCount = 0
             for epId in episodeIds {
                 guard let url = endpointURL("/Users/\(userId)/PlayedItems/\(epId)") else { continue }
                 var req = URLRequest(url: url)
@@ -407,9 +422,19 @@ extension EmbyService {
                 if let (_, res) = try? await session.data(for: req),
                    let http = res as? HTTPURLResponse,
                    (200...299).contains(http.statusCode) {
-                    succeeded = true
+                    okCount += 1
                 }
             }
+            succeeded = !episodeIds.isEmpty && okCount == episodeIds.count
+        }
+
+        if !succeeded {
+            playedItemIds = prevPlayed
+            explicitlyUnplayedIds = prevUnplayed
+            verifiedUserDataIds = prevVerified
+            localPlaybackSnapshots = prevSnapshots
+            resumeItems = prevResume
+            persistKnownUserDataSets()
         }
 
         Task { @MainActor [weak self] in
@@ -477,7 +502,11 @@ extension EmbyService {
         let q = comps.percentEncodedQuery ?? ""
         let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)")
         if outcome.didSucceed {
-            let serverFavIds = Set(outcome.items.map(\.Id)).subtracting(explicitlyUnfavoritedIds)
+            let pageFavIds = Set(outcome.items.map(\.Id))
+            let serverFavIds: Set<String> = (outcome.total > outcome.items.count
+                ? favoriteItemIds.union(pageFavIds)
+                : pageFavIds
+            ).subtracting(explicitlyUnfavoritedIds)
             if favoriteItemIds != serverFavIds {
                 favoriteItemIds = serverFavIds
                 persistKnownUserDataSets()

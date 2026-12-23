@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import ImageIO
+import CryptoKit
 
 // MARK: - High-Performance Native Image Pipeline (Eager Off-Main-Thread ImageIO Decode + Memory/Disk Cache)
 
@@ -10,7 +11,7 @@ final class ImagePipeline {
     private let memoryCache = NSCache<NSString, NSImage>()
     private let diskCache: URLCache
     private let session: URLSession
-    private var inFlightTasks: [String: Task<NSImage?, Never>] = [:]
+    private var inFlightTasks: [String: (id: UUID, task: Task<NSImage?, Never>)] = [:]
     private let lock = NSLock()
 
     private init() {
@@ -29,17 +30,22 @@ final class ImagePipeline {
         config.timeoutIntervalForRequest = 20
         config.httpMaximumConnectionsPerHost = 6
         config.httpAdditionalHeaders = [
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
         ]
         self.session = URLSession(configuration: config)
     }
 
-    private func cacheKey(url: URL, maxPixelSize: Int) -> String {
-        "\(url.absoluteString)#\(maxPixelSize)"
+    private func cacheKey(url: URL, maxPixelSize: Int, headers: [String: String]) -> String {
+        if headers.isEmpty {
+            return "\(url.absoluteString)#\(maxPixelSize)"
+        }
+        let sorted = headers.sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(sorted.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        return "\(url.absoluteString)#\(maxPixelSize)#\(digest)"
     }
 
-    func cachedImage(for url: URL, maxPixelSize: Int = 900) -> NSImage? {
-        memoryCache.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize) as NSString)
+    func cachedImage(for url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) -> NSImage? {
+        memoryCache.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize, headers: headers) as NSString)
     }
 
     /// Releases up to 320 MB of decoded poster/backdrop bitmaps from RAM during 4K video playback
@@ -58,56 +64,63 @@ final class ImagePipeline {
     }
 
     func loadImage(from url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) async -> NSImage? {
-        let key = cacheKey(url: url, maxPixelSize: maxPixelSize)
+        let key = cacheKey(url: url, maxPixelSize: maxPixelSize, headers: headers)
         if let hit = memoryCache.object(forKey: key as NSString) {
             return hit
         }
 
-        if let existing = lock.withLock({ inFlightTasks[key] }) {
-            return await existing.value
-        }
-
-        let task = Task.detached(priority: .utility) { [weak self] () -> NSImage? in
-            guard let self else { return nil }
-            var request = URLRequest(url: url)
-            request.cachePolicy = .returnCacheDataElseLoad
-            for (k, v) in headers {
-                request.setValue(v, forHTTPHeaderField: k)
+        // Atomically check and register the in-flight task under a single lock acquisition.
+        let (taskId, task): (UUID, Task<NSImage?, Never>) = lock.withLock {
+            if let existing = inFlightTasks[key] {
+                return existing
             }
-            do {
-                let (data, response) = try await self.session.data(for: request)
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let newId = UUID()
+            let newTask = Task.detached(priority: .utility) { [weak self] () -> NSImage? in
+                guard let self else { return nil }
+                var request = URLRequest(url: url)
+                request.cachePolicy = .returnCacheDataElseLoad
+                for (k, v) in headers {
+                    request.setValue(v, forHTTPHeaderField: k)
+                }
+                do {
+                    let (data, response) = try await self.session.data(for: request)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        return nil
+                    }
+                    // Decode & downsample bitmap OFF the main thread so scrolling never stutters on lazy JPEG decode!
+                    guard let (decoded, byteCost) = Self.decodeBitmapOffMainThread(data: data, maxPixelSize: maxPixelSize) else {
+                        return nil
+                    }
+                    self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(byteCost, data.count))
+                    return decoded
+                } catch {
                     return nil
                 }
-                // Decode & downsample bitmap OFF the main thread so scrolling never stutters on lazy JPEG decode!
-                guard let decoded = Self.decodeBitmapOffMainThread(data: data, maxPixelSize: maxPixelSize) else {
-                    return nil
-                }
-                let cost = Int(decoded.size.width * decoded.size.height * 4)
-                self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(cost, data.count))
-                return decoded
-            } catch {
-                return nil
             }
-        }
-
-        lock.withLock {
-            inFlightTasks[key] = task
+            let entry = (id: newId, task: newTask)
+            inFlightTasks[key] = entry
+            return entry
         }
 
         let result = await task.value
 
-        _ = lock.withLock {
-            inFlightTasks.removeValue(forKey: key)
+        lock.withLock {
+            if inFlightTasks[key]?.id == taskId {
+                inFlightTasks.removeValue(forKey: key)
+            }
         }
 
         return result
     }
 
-    private static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> NSImage? {
+    private static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> (NSImage, Int)? {
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, srcOptions as CFDictionary) else {
-            return NSImage(data: data)
+            guard let fallback = NSImage(data: data) else { return nil }
+            let cost = fallback.representations.reduce(0) { acc, rep in
+                acc + max(rep.pixelsWide, 1) * max(rep.pixelsHigh, 1) * 4
+            }
+            return (fallback, cost)
         }
 
         let thumbOptions: [CFString: Any] = [
@@ -118,9 +131,14 @@ final class ImagePipeline {
         ]
 
         if let cgImg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-            return NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+            let cost = cgImg.bytesPerRow * cgImg.height
+            return (NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height)), cost)
         }
-        return NSImage(data: data)
+        guard let fallback = NSImage(data: data) else { return nil }
+        let cost = fallback.representations.reduce(0) { acc, rep in
+            acc + max(rep.pixelsWide, 1) * max(rep.pixelsHigh, 1) * 4
+        }
+        return (fallback, cost)
     }
 }
 

@@ -16,7 +16,8 @@ struct BIFArchive: Sendable {
     let frames: [FrameSlice]
 
     /// Parses a standard BIF binary stream (`\x89BIF\r\n\x1a\n`). Returns `nil` if invalid or empty.
-    static func parse(_ data: Data) -> BIFArchive? {
+    static func parse(_ inputData: Data) -> BIFArchive? {
+        let data = Data(inputData)
         let magic: [UInt8] = [0x89, 0x42, 0x49, 0x46, 0x0D, 0x0A, 0x1A, 0x0A]
         guard data.count >= 72 else { return nil }
         for i in 0..<8 where data[i] != magic[i] {
@@ -111,10 +112,13 @@ struct ScrubberChapterMarker: Identifiable, Equatable {
 final class TrickplayController: ObservableObject {
     @Published private(set) var hasBIF: Bool = false
     @Published private(set) var chapterMarkers: [ScrubberChapterMarker] = []
+    @Published private(set) var decodedRevision: Int = 0
 
     private var archive: BIFArchive?
     private let decodedFrameCache = NSCache<NSNumber, NSImage>()
     private var loadTask: Task<Void, Never>?
+    private var decodeTask: Task<Void, Never>?
+    private var lastDecodedImage: NSImage?
 
     init() {
         decodedFrameCache.countLimit = 36
@@ -123,9 +127,12 @@ final class TrickplayController: ObservableObject {
     func reset() {
         loadTask?.cancel()
         loadTask = nil
+        decodeTask?.cancel()
+        decodeTask = nil
         archive = nil
         hasBIF = false
         chapterMarkers = []
+        lastDecodedImage = nil
         decodedFrameCache.removeAllObjects()
     }
 
@@ -172,6 +179,7 @@ final class TrickplayController: ObservableObject {
             guard let (data, res) = try? await sharedBIFSession.data(for: req),
                   let http = res as? HTTPURLResponse,
                   (200...299).contains(http.statusCode),
+                  data.count <= 50 * 1024 * 1024,
                   let parsed = BIFArchive.parse(data) else {
                 continue
             }
@@ -217,18 +225,26 @@ final class TrickplayController: ObservableObject {
         }
     }
 
-    /// Returns a synchronous BIF frame thumbnail if available.
+    /// Returns a cached BIF thumbnail immediately, scheduling off-main-thread JPEG decoding on cache miss.
     func bifThumbnail(at seconds: Double) -> NSImage? {
+        _ = decodedRevision
         guard let archive, let idx = archive.frameIndex(for: seconds) else { return nil }
         let key = NSNumber(value: idx)
         if let cached = decodedFrameCache.object(forKey: key) {
+            lastDecodedImage = cached
             return cached
         }
-        if let decoded = archive.decodeImage(at: idx) {
-            decodedFrameCache.setObject(decoded, forKey: key)
-            return decoded
+        decodeTask?.cancel()
+        decodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled, let decoded = archive.decodeImage(at: idx) else { return }
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                self.decodedFrameCache.setObject(decoded, forKey: key)
+                self.lastDecodedImage = decoded
+                self.decodedRevision &+= 1
+            }
         }
-        return nil
+        return lastDecodedImage
     }
 
     /// Returns the active chapter at `seconds` (if chapters exist).

@@ -145,11 +145,15 @@ struct RootView: View {
                 mouseBackMonitor = nil
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
-            isWindowFullscreen = true
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+            if let win = note.object as? NSWindow, win === NSApplication.shared.windows.first {
+                isWindowFullscreen = true
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
-            isWindowFullscreen = false
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            if let win = note.object as? NSWindow, win === NSApplication.shared.windows.first {
+                isWindowFullscreen = false
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .embyOpenSearch)) { _ in
             if activePlayback == nil && emby.isLoggedIn {

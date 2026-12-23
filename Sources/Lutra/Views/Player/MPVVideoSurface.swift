@@ -317,12 +317,17 @@ private final class MPVAsyncEngine {
             // Native Apple Metal (CAMetalLayer + MoltenVK + libplacebo vo=gpu-next):
             // Unlocks zero-copy VK_EXT_metal_objects, VK_EXT_hdr_metadata, and full Dolby Vision Profile 5/8 dynamic RPU reshaping!
             var widVal = metalWid
-            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
-            setOption(handle, "vo", "gpu-next")
-            setOption(handle, "gpu-api", "vulkan")
-            setOption(handle, "gpu-context", "macvk")
-            setOption(handle, "tone-mapping", "spline")
-            setOption(handle, "hdr-compute-peak", "yes")
+            let widStatus = mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
+            if widStatus < 0 {
+                fputs("[MPVAsyncEngine] wid option rejected (\(widStatus)); falling back to vo=libmpv\n", stderr)
+                setOption(handle, "vo", "libmpv")
+            } else {
+                setOption(handle, "vo", "gpu-next")
+                setOption(handle, "gpu-api", "vulkan")
+                setOption(handle, "gpu-context", "macvk")
+                setOption(handle, "tone-mapping", "spline")
+                setOption(handle, "hdr-compute-peak", "yes")
+            }
         } else {
             setOption(handle, "vo", "libmpv")
         }
@@ -384,12 +389,12 @@ private final class MPVAsyncEngine {
         mpv_observe_property(handle, 18, "sub-text-ass", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 19, "vo-configured", MPV_FORMAT_FLAG)
 
-        let retainedSelf = Unmanaged.passUnretained(self).toOpaque()
+        let unretainedSelf = Unmanaged.passUnretained(self).toOpaque()
         mpv_set_wakeup_callback(handle, { ctx in
             guard let ctx else { return }
             let engine = Unmanaged<MPVAsyncEngine>.fromOpaque(ctx).takeUnretainedValue()
             engine.scheduleDrainEvents()
-        }, retainedSelf)
+        }, unretainedSelf)
 
         let readyCB = onReadyForRenderContext
         DispatchQueue.main.async {
@@ -471,9 +476,20 @@ private final class MPVAsyncEngine {
         emit(.subtitlePayload(plain: plain, ass: ass))
     }
 
-    func shutdown() {
-        queue.async { [weak self] in
-            guard let self, !self.isShuttingDown else { return }
+    deinit {
+        if let handle = mpv {
+            mpv_set_wakeup_callback(handle, nil, nil)
+            mpv_terminate_destroy(handle)
+            mpv = nil
+        }
+    }
+
+    func shutdown(waitTimeout: TimeInterval = 0) {
+        let group = DispatchGroup()
+        if waitTimeout > 0 { group.enter() }
+        queue.async { [self] in
+            defer { if waitTimeout > 0 { group.leave() } }
+            guard !self.isShuttingDown else { return }
             self.isShuttingDown = true
             if let handle = self.mpv {
                 mpv_set_wakeup_callback(handle, nil, nil)
@@ -482,6 +498,9 @@ private final class MPVAsyncEngine {
             }
             // Release CAMetalLayer bridge AFTER mpv_terminate_destroy finishes tearing down MoltenVK swapchain!
             self.retainedBridge = nil
+        }
+        if waitTimeout > 0 {
+            _ = group.wait(timeout: .now() + waitTimeout)
         }
     }
 
@@ -877,12 +896,12 @@ final class MPVPlayerController: ObservableObject {
         let savedScale = UserDefaults.standard.object(forKey: "emby_sub_scale") as? Double ?? 1.0
         let savedIdleLift = UserDefaults.standard.object(forKey: "emby_sub_idle_lift_pt") as? Double ?? 0.0
         let savedASSModeRaw = UserDefaults.standard.string(forKey: ASSRenderMode.storageKey) ?? ASSRenderMode.nativeEffects.rawValue
-        let savedBufRaw = UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? PlaybackBufferProfile.peakEvening.rawValue
+        let savedBufRaw = UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? PlaybackBufferProfile.standard.rawValue
         self.volume = min(max(savedVol, 0), 130)
         self.subtitleScale = min(max(savedScale, 0.5), 2.5)
         self.subtitleExtraLiftPt = min(max(savedIdleLift, 0), 60)
         self.assRenderMode = ASSRenderMode(rawValue: savedASSModeRaw) ?? .nativeEffects
-        self.bufferProfile = PlaybackBufferProfile(rawValue: savedBufRaw) ?? .peakEvening
+        self.bufferProfile = PlaybackBufferProfile(rawValue: savedBufRaw) ?? .standard
         self.attachedBridge = renderBridge
 
         engine.onReadyForRenderContext = { [weak self] handle in
@@ -1234,7 +1253,7 @@ final class MPVPlayerController: ObservableObject {
         pendingLoadAction = nil
         attachedBridge?.destroyRenderContext()
         readyHandle = nil
-        engine.shutdown()
+        engine.shutdown(waitTimeout: 1.5)
     }
 
     private func applyEngineUpdate(_ update: MPVAsyncEngine.MPVEngineSnapshotUpdate) {

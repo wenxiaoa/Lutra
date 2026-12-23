@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
+import CMPV
 
 final class LutraAppDelegate: NSObject, NSApplicationDelegate {
     weak var embyService: EmbyService?
     private var windowObservers: [NSObjectProtocol] = []
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
@@ -37,9 +39,27 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
         guard let emby = embyService, emby.activeSessionHook != nil else {
             return .terminateNow
         }
+        guard !isTerminating else {
+            return .terminateLater
+        }
+        isTerminating = true
+
+        var didReply = false
+        let replyOnce: () -> Void = {
+            if !didReply {
+                didReply = true
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+
+        // Bounded safety net so Cmd+Q can never hang indefinitely if mpv/network stalls.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+            replyOnce()
+        }
+
         Task { @MainActor in
             await emby.flushActivePlaybackBeforeTermination()
-            sender.reply(toApplicationShouldTerminate: true)
+            replyOnce()
         }
         return .terminateLater
     }
@@ -65,6 +85,11 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
 struct LutraApp: App {
     @NSApplicationDelegateAdaptor(LutraAppDelegate.self) private var appDelegate
     @StateObject private var emby = EmbyService()
+
+    init() {
+        // Configure MoltenVK ICD environment before SwiftUI / URLSession spawn worker threads.
+        CMPVRenderBridge.configureMoltenVKEnvironmentIfNeeded()
+    }
 
     var body: some Scene {
         // Use standard WindowGroup + .unified(showsTitle: false) instead of .hiddenTitleBar
@@ -102,10 +127,19 @@ struct LutraApp: App {
 }
 
 private struct WindowConfigurator: NSViewRepresentable {
+    final class Coordinator {
+        weak var configuredWindow: NSWindow?
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            if let window = view.window {
+            if let window = view.window, context.coordinator.configuredWindow !== window {
+                context.coordinator.configuredWindow = window
                 LutraAppDelegate.configureImmersiveWindow(window)
             }
         }
@@ -114,7 +148,8 @@ private struct WindowConfigurator: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
-            if let window = nsView.window {
+            if let window = nsView.window, context.coordinator.configuredWindow !== window {
+                context.coordinator.configuredWindow = window
                 LutraAppDelegate.configureImmersiveWindow(window)
             }
         }

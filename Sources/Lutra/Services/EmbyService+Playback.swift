@@ -127,9 +127,12 @@ extension EmbyService {
         }
         guard var url = endpointURL(serverReturnedPath) else { return nil }
         let abs = url.absoluteString
-        if !abs.lowercased().contains("api_key=") && !accessToken.isEmpty {
-            let sep = abs.contains("?") ? "&" : "?"
-            if let withKey = URL(string: "\(abs)\(sep)api_key=\(accessToken)") {
+        if !abs.lowercased().contains("api_key=") && !accessToken.isEmpty,
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            var items = comps.queryItems ?? []
+            items.append(URLQueryItem(name: "api_key", value: accessToken))
+            comps.queryItems = items
+            if let withKey = comps.url {
                 url = withKey
             }
         }
@@ -160,7 +163,8 @@ extension EmbyService {
             if pType == (kCFProxyTypeHTTP as String) || pType == (kCFProxyTypeHTTPS as String),
                let host = proxy[kCFProxyHostNameKey as String] as? String,
                let port = proxy[kCFProxyPortNumberKey as String] as? Int {
-                return "http://\(host):\(port)"
+                let scheme = pType == (kCFProxyTypeHTTPS as String) ? "https" : "http"
+                return "\(scheme)://\(host):\(port)"
             }
         }
         return nil

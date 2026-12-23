@@ -348,6 +348,7 @@ struct FavoritesView: View {
             sortOrder: sortOption.sortOrder,
             watchedFilter: watchedFilter.boolValue
         )
+        guard !Task.isCancelled else { return }
         withAnimation(.easeOut(duration: 0.2)) {
             self.items = fetched
             self.hasLoadedOnce = true

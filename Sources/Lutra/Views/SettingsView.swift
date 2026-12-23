@@ -754,7 +754,11 @@ struct SettingsView: View {
         if Self.isVersion(cleanRemote, newerThan: Self.currentAppVersion) {
             let dmgURLString = release.assets?.first(where: { ($0.name ?? "").lowercased().hasSuffix(".dmg") })?.browser_download_url
                 ?? release.html_url
-            if let str = dmgURLString, let url = URL(string: str) {
+            if let str = dmgURLString,
+               let url = URL(string: str),
+               url.scheme?.lowercased() == "https",
+               let host = url.host?.lowercased(),
+               (host == "github.com" || host == "objects.githubusercontent.com") {
                 latestReleaseURL = url
                 updateStatusText = "下载新版 v\(cleanRemote)"
             }
@@ -765,8 +769,10 @@ struct SettingsView: View {
     }
 
     private static func isVersion(_ remote: String, newerThan local: String) -> Bool {
-        let rParts = remote.split(separator: ".").map { Int($0) ?? 0 }
-        let lParts = local.split(separator: ".").map { Int($0) ?? 0 }
+        let rCore = remote.split(separator: "-").first.map(String.init) ?? remote
+        let lCore = local.split(separator: "-").first.map(String.init) ?? local
+        let rParts = rCore.split(separator: ".").map { Int($0) ?? 0 }
+        let lParts = lCore.split(separator: ".").map { Int($0) ?? 0 }
         let count = max(rParts.count, lParts.count)
         for i in 0..<count {
             let rv = i < rParts.count ? rParts[i] : 0

@@ -70,7 +70,8 @@ final class EmbyService: ObservableObject {
     var verifiedUserDataIds: Set<String> = []
     var inFlightUserDataProbeIds: Set<String> = []
     var pendingViewportProbeIds: [String] = []
-    var viewportProbeWorkerTask: Task<Void, Never>? = nil
+    var viewportProbeWorkerTask: Task<Void, Never>?
+    private var homeSnapshotWriteTask: Task<Void, Never>? = nil
     var movieDetailMemoryCache: [String: EmbyItem] = [:]
     var franchiseCollectionCache: [String: (title: String, items: [EmbyItem])] = [:]
 
@@ -120,7 +121,7 @@ final class EmbyService: ObservableObject {
         config.timeoutIntervalForRequest = 25
         config.httpMaximumConnectionsPerHost = 4 // Gentle request rate for Terminus firewall protection
         config.httpAdditionalHeaders = [
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
         ]
         self.session = URLSession(configuration: config)
 
@@ -181,9 +182,11 @@ final class EmbyService: ObservableObject {
         for prof in savedServers {
             var copy = prof
             if !prof.accessToken.isEmpty {
-                if KeychainStore.saveToken(prof.accessToken, for: prof.id) {
-                    copy.accessToken = ""
+                let saved = KeychainStore.saveToken(prof.accessToken, for: prof.id)
+                if !saved {
+                    fputs("[EmbyService] Keychain save failed for profile \(prof.id); refusing plaintext UserDefaults fallback\n", stderr)
                 }
+                copy.accessToken = ""
             } else if KeychainStore.readToken(for: prof.id) != nil {
                 copy.accessToken = ""
             }
@@ -210,6 +213,8 @@ final class EmbyService: ObservableObject {
         if let idx = savedServers.firstIndex(where: { $0.id == profile.id }), savedServers[idx].accessToken != resolvedToken {
             savedServers[idx].accessToken = resolvedToken
         }
+        localPlaybackSnapshots.removeAll()
+        errorMessage = nil
         explicitlyUnfavoritedIds.removeAll()
         explicitlyUnplayedIds.removeAll()
         verifiedUserDataIds.removeAll()
@@ -280,7 +285,10 @@ final class EmbyService: ObservableObject {
             sections: librarySections.map { CachedLibraryShelf(library: $0.library, items: $0.items) },
             savedAt: Date()
         )
-        Task.detached(priority: .utility) {
+        homeSnapshotWriteTask?.cancel()
+        homeSnapshotWriteTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
             if let encoded = try? JSONEncoder().encode(snapshot) {
                 try? encoded.write(to: url, options: .atomic)
             }
@@ -537,6 +545,8 @@ final class EmbyService: ObservableObject {
         cachedFavoriteItems = []
         favoriteItemIds = []
         playedItemIds = []
+        localPlaybackSnapshots = [:]
+        errorMessage = nil
         explicitlyUnfavoritedIds = []
         explicitlyUnplayedIds = []
         verifiedUserDataIds = []
@@ -555,7 +565,13 @@ final class EmbyService: ObservableObject {
         var str = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !str.isEmpty else { return "" }
         if !str.lowercased().hasPrefix("http://") && !str.lowercased().hasPrefix("https://") {
-            let isLocalIP = str.hasPrefix("192.168.") || str.hasPrefix("10.") || str.hasPrefix("127.") || str.hasPrefix("localhost") || str.hasPrefix("172.")
+            let hostPart = str.split(separator: "/").first.map(String.init)?.split(separator: ":").first.map(String.init)?.lowercased() ?? str.lowercased()
+            let isRFC1918_172: Bool = {
+                let parts = hostPart.split(separator: ".")
+                guard parts.count == 4, parts[0] == "172", let second = Int(parts[1]) else { return false }
+                return (16...31).contains(second)
+            }()
+            let isLocalIP = hostPart.hasPrefix("192.168.") || hostPart.hasPrefix("10.") || hostPart.hasPrefix("127.") || hostPart == "localhost" || isRFC1918_172
             str = (isLocalIP ? "http://" : "https://") + str
         }
         while str.hasSuffix("/") {
@@ -583,7 +599,7 @@ final class EmbyService: ObservableObject {
         var h: [String: String] = [
             "X-Emby-Authorization": clientAuthHeaderValue,
             "Accept": "application/json",
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
         ]
         if !accessToken.isEmpty {
             h["X-Emby-Token"] = accessToken
@@ -593,22 +609,24 @@ final class EmbyService: ObservableObject {
 
     var redirectSafeStreamHeaders: [String: String] {
         [
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+            "User-Agent": "Lutra/1.3.0 (Macintosh; arm64)"
         ]
     }
 
     nonisolated static func redactSensitiveTokens(in raw: String) -> String {
         guard !raw.isEmpty else { return raw }
         return raw
-            .replacingOccurrences(of: "api_key=[^&\\s\"')]+", with: "api_key=[REDACTED]", options: .regularExpression)
-            .replacingOccurrences(of: "Token=\"[^\"]+\"", with: "Token=\"[REDACTED]\"", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)api_key=[^&\\s\"')]+", with: "api_key=[REDACTED]", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)token=\"[^\"]+\"", with: "Token=\"[REDACTED]\"", options: .regularExpression)
+            .replacingOccurrences(of: "(?i)(X-Emby-Token|X-MediaBrowser-Token)\\s*[:=]\\s*[^\\s,;\"')]+", with: "$1: [REDACTED]", options: .regularExpression)
     }
 
     func endpointURL(_ path: String, baseOverride: String? = nil, prefixOverride: String? = nil) -> URL? {
         let base = baseOverride ?? cleanBaseURL
         let prefix = prefixOverride ?? apiPrefix
         guard !base.isEmpty else { return nil }
-        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+        let lowerPath = path.lowercased()
+        if lowerPath.hasPrefix("http://") || lowerPath.hasPrefix("https://") {
             return URL(string: path)
         }
         let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
@@ -770,9 +788,10 @@ final class EmbyService: ObservableObject {
     func fetchHomeContent(force: Bool = false) async {
         guard isLoggedIn else { return }
         if isLoadingHome && !force { return }
+        let requestProfileId = activeProfileId
         isLoadingHome = true
         errorMessage = nil
-        defer { isLoadingHome = false }
+        defer { if activeProfileId == requestProfileId { isLoadingHome = false } }
 
         async let viewsTask = fetchViews()
         async let favoritesTask: Void = syncFavoritesRegistryFromServer()
@@ -851,6 +870,7 @@ final class EmbyService: ObservableObject {
             resolvedShows = await showsTask.filter { !$0.isEpisode }
         }
 
+        guard activeProfileId == requestProfileId, !Task.isCancelled else { return }
         withAnimation(.easeOut(duration: 0.32)) {
             self.libraries = orderedViews
             self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }

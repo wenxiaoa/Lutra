@@ -21,7 +21,7 @@ enum KeychainStore {
 
         let attributesToUpdate: [CFString: Any] = [
             kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
 
         let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
@@ -32,11 +32,25 @@ enum KeychainStore {
         if updateStatus == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData] = data
-            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            return addStatus == errSecSuccess
+            if addStatus == errSecSuccess {
+                return true
+            }
+            if addStatus == errSecDuplicateItem {
+                // Concurrent insert won the race; retry update once.
+                let retryStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+                if retryStatus == errSecSuccess {
+                    return true
+                }
+                logError("SecItemUpdate retry failed", status: retryStatus)
+                return false
+            }
+            logError("SecItemAdd failed", status: addStatus)
+            return false
         }
 
+        logError("SecItemUpdate failed", status: updateStatus)
         return false
     }
 
@@ -56,6 +70,9 @@ enum KeychainStore {
               let data = result as? Data,
               let str = String(data: data, encoding: .utf8),
               !str.isEmpty else {
+            if status != errSecItemNotFound && status != errSecSuccess {
+                logError("SecItemCopyMatching failed", status: status)
+            }
             return nil
         }
         return str
@@ -68,6 +85,14 @@ enum KeychainStore {
             kSecAttrService: serviceName,
             kSecAttrAccount: profileId
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            logError("SecItemDelete failed", status: status)
+        }
+    }
+
+    private static func logError(_ context: String, status: OSStatus) {
+        let message = SecCopyErrorMessageString(status, nil) as String? ?? "unknown"
+        fputs("[KeychainStore] \(context): OSStatus \(status) (\(message))\n", stderr)
     }
 }

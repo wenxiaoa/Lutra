@@ -291,6 +291,7 @@ struct LibraryGridView: View {
             startIndex: 0,
             limit: pageSize
         )
+        guard !Task.isCancelled else { return }
         self.items = result.items
         self.totalCount = result.total
         isLoading = false
@@ -311,6 +312,10 @@ struct LibraryGridView: View {
             startIndex: items.count,
             limit: pageSize
         )
+        guard !Task.isCancelled else {
+            isLoadingMore = false
+            return
+        }
         let existing = Set(items.map(\.Id))
         for newItem in next.items where !existing.contains(newItem.Id) {
             items.append(newItem)

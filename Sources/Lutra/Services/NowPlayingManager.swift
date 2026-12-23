@@ -24,6 +24,10 @@ final class NowPlayingManager {
     private var currentSubtitle: String = ""
     private var currentArtwork: MPMediaItemArtwork?
     private var currentArtworkURL: URL?
+    private var lastDuration: Double = 0
+    private var lastElapsed: Double = 0
+    private var lastRate: Double = 1.0
+    private var lastIsPlaying: Bool = false
 
     private init() {}
 
@@ -40,6 +44,10 @@ final class NowPlayingManager {
         self.handlers = handlers
         self.currentTitle = title
         self.currentSubtitle = subtitle ?? ""
+        self.lastDuration = duration
+        self.lastElapsed = elapsed
+        self.lastRate = rate
+        self.lastIsPlaying = isPlaying
         registerCommandTargetsIfNeeded(hasNextTrack: handlers.onNextTrack != nil)
 
         if currentArtworkURL != artworkURL {
@@ -49,10 +57,16 @@ final class NowPlayingManager {
                 Task { [weak self] in
                     guard let self else { return }
                     if let nsImage = await ImagePipeline.shared.loadImage(from: artworkURL, maxPixelSize: 600),
-                       self.currentArtworkURL == artworkURL {
+                       self.currentArtworkURL == artworkURL,
+                       self.handlers != nil {
                         let size = nsImage.size
                         self.currentArtwork = MPMediaItemArtwork(boundsSize: size) { _ in nsImage }
-                        self.publishInfo(duration: duration, elapsed: elapsed, rate: rate, isPlaying: isPlaying)
+                        self.publishInfo(
+                            duration: self.lastDuration,
+                            elapsed: self.lastElapsed,
+                            rate: self.lastRate,
+                            isPlaying: self.lastIsPlaying
+                        )
                     }
                 }
             }
@@ -63,7 +77,17 @@ final class NowPlayingManager {
 
     func updateProgress(duration: Double, elapsed: Double, rate: Double, isPlaying: Bool) {
         guard handlers != nil else { return }
+        lastDuration = duration
+        lastElapsed = elapsed
+        lastRate = rate
+        lastIsPlaying = isPlaying
         publishInfo(duration: duration, elapsed: elapsed, rate: rate, isPlaying: isPlaying)
+    }
+
+    func updateNextTrackHandler(_ onNextTrack: (() -> Void)?) {
+        guard handlers != nil else { return }
+        handlers?.onNextTrack = onNextTrack
+        MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = (onNextTrack != nil)
     }
 
     func deactivate() {
@@ -72,11 +96,21 @@ final class NowPlayingManager {
         currentSubtitle = ""
         currentArtwork = nil
         currentArtworkURL = nil
+        lastDuration = 0
+        lastElapsed = 0
+        lastRate = 1.0
+        lastIsPlaying = false
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = nil
         center.playbackState = .stopped
 
         let cmd = MPRemoteCommandCenter.shared()
+        cmd.playCommand.isEnabled = false
+        cmd.pauseCommand.isEnabled = false
+        cmd.togglePlayPauseCommand.isEnabled = false
+        cmd.skipForwardCommand.isEnabled = false
+        cmd.skipBackwardCommand.isEnabled = false
+        cmd.changePlaybackPositionCommand.isEnabled = false
         cmd.nextTrackCommand.isEnabled = false
     }
 
@@ -104,30 +138,32 @@ final class NowPlayingManager {
 
     private func registerCommandTargetsIfNeeded(hasNextTrack: Bool) {
         let cmd = MPRemoteCommandCenter.shared()
+        cmd.playCommand.isEnabled = true
+        cmd.pauseCommand.isEnabled = true
+        cmd.togglePlayPauseCommand.isEnabled = true
+        cmd.skipForwardCommand.isEnabled = true
+        cmd.skipBackwardCommand.isEnabled = true
+        cmd.changePlaybackPositionCommand.isEnabled = true
         cmd.nextTrackCommand.isEnabled = hasNextTrack
 
         guard !hasRegisteredTargets else { return }
         hasRegisteredTargets = true
 
-        cmd.playCommand.isEnabled = true
         cmd.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.handlers?.onPlay() }
             return .success
         }
 
-        cmd.pauseCommand.isEnabled = true
         cmd.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.handlers?.onPause() }
             return .success
         }
 
-        cmd.togglePlayPauseCommand.isEnabled = true
         cmd.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.handlers?.onTogglePlayPause() }
             return .success
         }
 
-        cmd.skipForwardCommand.isEnabled = true
         cmd.skipForwardCommand.preferredIntervals = [10]
         cmd.skipForwardCommand.addTarget { [weak self] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
@@ -135,7 +171,6 @@ final class NowPlayingManager {
             return .success
         }
 
-        cmd.skipBackwardCommand.isEnabled = true
         cmd.skipBackwardCommand.preferredIntervals = [10]
         cmd.skipBackwardCommand.addTarget { [weak self] event in
             let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
@@ -143,7 +178,6 @@ final class NowPlayingManager {
             return .success
         }
 
-        cmd.changePlaybackPositionCommand.isEnabled = true
         cmd.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed

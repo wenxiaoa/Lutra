@@ -244,6 +244,9 @@ struct CinemaPlayerView: View {
     @ViewState private var keyUpMonitor: Any?
     @ViewState private var mouseMoveMonitor: Any?
     @ViewState private var scrollWheelMonitor: Any?
+    @ViewState private var autoReconnectTask: Task<Void, Never>? = nil
+    @ViewState private var preResolveTask: Task<Void, Never>? = nil
+    @ViewState private var pendingMiniPlayerAfterFullscreenExit: Bool = false
 
     private let clock = InteractionClock()
     private let sleepBlocker = DisplaySleepBlocker()
@@ -267,6 +270,15 @@ struct CinemaPlayerView: View {
 
     private var activeCurrentTime: Double {
         useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.accuratePlaybackTime
+    }
+
+    private var activeDurationSeconds: Double {
+        if useAVPlayerMode,
+           let d = avPlayer?.currentItem?.duration.seconds,
+           d.isFinite && d > 0 {
+            return d
+        }
+        return mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
     }
 
     private var activeVolumePercentage: Double {
@@ -470,18 +482,20 @@ struct CinemaPlayerView: View {
                 // 2. Pre-Roll Startup Curtain
                 let isPreRollActive = streamError == nil && mpvController.playerError == nil &&
                     (isResolvingStream || (!useAVPlayerMode && !mpvController.hasFirstFrame))
-                StartupPreRollCurtain(
-                    item: item,
-                    emby: emby,
-                    viewportSize: CGSize(width: vw, height: vh),
-                    isResolvingStream: isResolvingStream,
-                    timeline: mpvController.timeline
-                )
-                .frame(width: vw, height: vh)
-                .clipped()
-                .opacity(isPreRollActive ? 1.0 : 0.0)
-                .animation(.easeOut(duration: 0.48), value: isPreRollActive)
-                .allowsHitTesting(false)
+                if isPreRollActive {
+                    StartupPreRollCurtain(
+                        item: item,
+                        emby: emby,
+                        viewportSize: CGSize(width: vw, height: vh),
+                        isResolvingStream: isResolvingStream,
+                        timeline: mpvController.timeline
+                    )
+                    .frame(width: vw, height: vh)
+                    .clipped()
+                    .transition(.opacity)
+                    .animation(.easeOut(duration: 0.48), value: isPreRollActive)
+                    .allowsHitTesting(false)
+                }
 
                 // 3. Mid-Stream Buffering Indicator
                 if !useAVPlayerMode && mpvController.hasFirstFrame && mpvController.isBuffering && streamError == nil {
@@ -816,7 +830,7 @@ struct CinemaPlayerView: View {
         .onChange(of: isCurrentlyPlaying) { _, playing in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
             let curPos = activeCurrentTime
-            let dur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+            let dur = activeDurationSeconds
             let rate = useAVPlayerMode ? avRate : mpvController.playbackSpeed
             NowPlayingManager.shared.updateProgress(duration: dur, elapsed: curPos, rate: rate, isPlaying: playing)
             if !playing {
@@ -834,7 +848,8 @@ struct CinemaPlayerView: View {
                 autoReconnectCount += 1
                 isAutoReconnecting = true
                 mpvController.playerError = nil
-                Task {
+                autoReconnectTask?.cancel()
+                autoReconnectTask = Task {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
                     guard !Task.isCancelled else { return }
                     await prepareAndStartPlayback(preserveCurrentPosition: true)
@@ -853,6 +868,19 @@ struct CinemaPlayerView: View {
             clock.isMenuOpen = true
             mpvController.setMenuTrackingActive(true)
             wakeFullHUD()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            restoreHoldFastForwardIfActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            restoreHoldFastForwardIfActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            guard pendingMiniPlayerAfterFullscreenExit,
+                  let win = note.object as? NSWindow else { return }
+            pendingMiniPlayerAfterFullscreenExit = false
+            isMiniPlayerBinding = true
+            MiniPlayerWindowCoordinator.enterMiniPlayer(window: win)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
             clock.isMenuOpen = false
@@ -1001,7 +1029,7 @@ struct CinemaPlayerView: View {
 
             Spacer(minLength: 12)
 
-            if !isCompactMini {
+            if !isCompactMini && isInfoCardVisible {
                 TopRightPlaybackInfoCard(
                     sourceFileName: activeSourceFileName,
                     modeDescription: resolvedStream?.modeDescription ?? "Direct Play",
@@ -1013,13 +1041,8 @@ struct CinemaPlayerView: View {
                 } action: { rect in
                     clock.topRightFrame = rect
                 }
-                .opacity(isInfoCardVisible ? 1.0 : 0.0)
-                .offset(y: isInfoCardVisible ? 0 : -6)
-                .allowsHitTesting(isInfoCardVisible)
-                .animation(
-                    isInfoCardVisible ? .easeOut(duration: 0.32) : .easeInOut(duration: 0.50),
-                    value: isInfoCardVisible
-                )
+                .transition(.opacity.combined(with: .offset(y: -6)))
+                .animation(.easeOut(duration: 0.28), value: isInfoCardVisible)
             }
         }
         .padding(.horizontal, isCompactMini ? 16 : (isWindowFullscreen ? 38 : 34))
@@ -1425,12 +1448,13 @@ struct CinemaPlayerView: View {
         }
 
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        avTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+        avTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak player] time in
+            guard let player else { return }
             let sec = time.seconds
             guard sec.isFinite && sec >= 0 else { return }
             self.avIsPlaying = player.rate > 0
             if !self.externalCues.isEmpty {
-                let nextCue = self.externalCues.first(where: { sec >= $0.startTime && sec <= $0.endTime })?.text ?? ""
+                let nextCue = Self.lookupCueText(in: self.externalCues, at: sec)
                 if self.activeCueText != nextCue {
                     self.activeCueText = nextCue
                 }
@@ -1476,6 +1500,13 @@ struct CinemaPlayerView: View {
             withAnimation(.easeOut(duration: 0.2)) {
                 self.resolvedEpisodeQueue = filtered
             }
+            NowPlayingManager.shared.updateNextTrackHandler(
+                nextEpisodeInQueue != nil ? {
+                    if let nextEp = nextEpisodeInQueue {
+                        switchToEpisode(nextEp)
+                    }
+                } : nil
+            )
         }
     }
 
@@ -1509,7 +1540,7 @@ struct CinemaPlayerView: View {
         }
 
         if let nextEp = nextEpisodeInQueue {
-            let total = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+            let total = activeDurationSeconds
             let outroStart = resolvedOutroStartSeconds(totalDuration: total)
             let remaining = total - seconds
             let wantUpNext = total > 180 && seconds >= outroStart && remaining > 0.5
@@ -1531,7 +1562,7 @@ struct CinemaPlayerView: View {
         }
 
         let now = CFAbsoluteTimeGetCurrent()
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+        let knownDur = activeDurationSeconds
         NowPlayingManager.shared.updateProgress(
             duration: knownDur,
             elapsed: seconds,
@@ -1567,7 +1598,7 @@ struct CinemaPlayerView: View {
             setWindowTrafficLightsVisible(true, animated: false)
         }
         let finalPos = activeCurrentTime
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+        let knownDur = activeDurationSeconds
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
         let psId = resolvedStream?.playSessionId
 
@@ -1601,7 +1632,7 @@ struct CinemaPlayerView: View {
         MiniPlayerWindowCoordinator.isTransitioningEpisode = true
         emby.activeSessionHook = nil
         let finalPos = activeCurrentTime
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
+        let knownDur = activeDurationSeconds
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
         let psId = resolvedStream?.playSessionId
 
@@ -1653,7 +1684,13 @@ struct CinemaPlayerView: View {
         let useUniversal = !useAVPlayerMode
         let rememberedSig = nextEp.isEpisode ? seriesMemory.profile(for: nextEp.SeriesId)?.preferredVideoSpecSignature : nil
 
-        Task {
+        preResolveTask?.cancel()
+        preResolveTask = Task {
+            defer {
+                if self.inFlightPreResolveNextId == nextEp.Id {
+                    self.inFlightPreResolveNextId = nil
+                }
+            }
             let detail: EmbyItem
             if nextEp.MediaSources != nil {
                 detail = nextEp
@@ -1699,12 +1736,60 @@ struct CinemaPlayerView: View {
     }
 
     private func teardownEngines() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        preResolveTask?.cancel()
+        preResolveTask = nil
+        pendingMiniPlayerAfterFullscreenExit = false
+        restoreHoldFastForwardIfActive()
         emby.activeSessionHook = nil
         NowPlayingManager.shared.deactivate()
         sleepBlocker.release()
         trickplay.reset()
         cleanupAVPlayer()
         mpvController.shutdown()
+    }
+
+    private func restoreHoldFastForwardIfActive() {
+        guard clock.isRightArrowDown || clock.didEnterHoldFastForward || isHoldingFastForward else { return }
+        clock.isRightArrowDown = false
+        if clock.didEnterHoldFastForward || isHoldingFastForward {
+            clock.didEnterHoldFastForward = false
+            let restore = clock.preHoldSpeed
+            if useAVPlayerMode {
+                avRate = restore
+                if avIsPlaying { avPlayer?.rate = Float(restore) }
+            } else {
+                mpvController.setSpeed(restore)
+            }
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHoldingFastForward = false
+            }
+        }
+    }
+
+    private static func lookupCueText(in cues: [SubtitleCue], at seconds: Double) -> String {
+        var lo = 0
+        var hi = cues.count - 1
+        var candidate = -1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if cues[mid].startTime <= seconds {
+                candidate = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        guard candidate >= 0 else { return "" }
+        var idx = candidate
+        while idx >= 0 && seconds - cues[idx].startTime <= 15 {
+            if seconds <= cues[idx].endTime {
+                return cues[idx].text
+            }
+            idx -= 1
+        }
+        return ""
     }
 
     private func openOnlineSubtitleDrawer() {
@@ -1793,11 +1878,8 @@ struct CinemaPlayerView: View {
             MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: true, restoreTrafficLightsVisible: showHUD)
         } else {
             if win.styleMask.contains(.fullScreen) {
+                pendingMiniPlayerAfterFullscreenExit = true
                 win.toggleFullScreen(nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.68) {
-                    isMiniPlayerBinding = true
-                    MiniPlayerWindowCoordinator.enterMiniPlayer(window: win)
-                }
             } else {
                 isMiniPlayerBinding = true
                 MiniPlayerWindowCoordinator.enterMiniPlayer(window: win)
@@ -1869,7 +1951,8 @@ struct CinemaPlayerView: View {
 
     private func autoHideLoop() async {
         while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            let sleepNs: UInt64 = (showHUD && isCurrentlyPlaying) ? 180_000_000 : 360_000_000
+            try? await Task.sleep(nanoseconds: sleepNs)
             let now = CFAbsoluteTimeGetCurrent()
             let videoReady = useAVPlayerMode || mpvController.hasFirstFrame
             let hasContextPill = (showUpNextPill && !dismissedUpNextPrompt && nextEpisodeInQueue != nil)
@@ -1936,6 +2019,7 @@ struct CinemaPlayerView: View {
     // MARK: - Keyboard & Window-Wide Mouse Monitors
 
     private func installKeyboardShortcuts() {
+        removeKeyboardShortcuts()
         mouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
             guard !clock.isMenuOpen,
                   let win = event.window,
@@ -1981,6 +2065,10 @@ struct CinemaPlayerView: View {
         }
 
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if let targetWin = clock.canvasNSView?.window ?? NSApplication.shared.keyWindow,
+               event.window !== targetWin {
+                return event
+            }
             if event.window?.firstResponder is NSText {
                 if event.keyCode == 53 {
                     event.window?.makeFirstResponder(nil)
