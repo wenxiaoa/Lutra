@@ -3,22 +3,60 @@ import Foundation
 // MARK: - EmbyService + Automatic Movie Series / Franchise Collection Discovery
 
 extension EmbyService {
-    /// Resolves all sibling movies belonging to the same film series as `movie` (e.g.《钢铁侠》-> 钢铁侠 1 / 2 / 3),
-    /// trying official Emby BoxSet membership first, then smart title-stem + live-action/animation & cast/director verification.
-    func fetchMovieSeriesCollection(for movie: EmbyItem) async -> (title: String, items: [EmbyItem])? {
-        guard movie.isMovie else { return nil }
+    private static let wikidataSession: URLSession = NetworkSessionFactory.makeEphemeralSession(
+        timeout: 4.5,
+        resourceTimeout: 6.0,
+        maxConnectionsPerHost: 2,
+        userAgent: ClientIdentity.metadataUserAgent
+    )
+
+    private struct WikidataSeriesGraph: Sendable {
+        let seriesLabel: String
+        let siblingTmdbIds: Set<String>
+        let searchTerms: [String]
+    }
+
+    private static var wikidataSeriesMemo: [String: WikidataSeriesGraph?] = [:]
+    private static var wikidataMemoOrder: [String] = []
+    private static let maxWikidataMemoEntries = 128
+
+    static func clearWikidataSeriesMemo() {
+        wikidataSeriesMemo.removeAll()
+        wikidataMemoOrder.removeAll()
+    }
+
+    private static func recordWikidataMemo(key: String, value: WikidataSeriesGraph?) {
+        wikidataSeriesMemo[key] = value
+        wikidataMemoOrder.removeAll { $0 == key }
+        wikidataMemoOrder.append(key)
+        if wikidataMemoOrder.count > maxWikidataMemoEntries {
+            let evictCount = wikidataMemoOrder.count - maxWikidataMemoEntries
+            for oldKey in wikidataMemoOrder.prefix(evictCount) {
+                wikidataSeriesMemo.removeValue(forKey: oldKey)
+            }
+            wikidataMemoOrder.removeFirst(evictCount)
+        }
+    }
+
+    func fetchMovieSeriesCollection(for movie: EmbyItem, stamp: SessionStamp? = nil) async -> (title: String, items: [EmbyItem])? {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard movie.isMovie, let effectiveStamp, isCurrentSession(effectiveStamp) else { return nil }
 
         if let cached = franchiseCollectionCache[movie.Id] {
             return (title: cached.title, items: cached.items.map { overlayLiveUserData(on: $0) })
         }
 
-        // Tier 1: Official Emby BoxSet parent (on servers that maintain BoxSet collections)
-        let boxCandidates = await fetchItems(
-            path: "/Users/\(userId)/Items?Recursive=true&IncludeItemTypes=BoxSet&ItemIds=\(movie.Id)&Limit=5&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+        // Tier 1: Official Emby BoxSet ancestor lookup (GET /Items/{movieId}/Ancestors)
+        let ancestors = await fetchItems(
+            path: "/Items/\(movie.Id)/Ancestors?UserId=\(userId)",
+            stamp: effectiveStamp
         ).filter { $0.itemType == "BoxSet" }
 
-        if let parentBox = boxCandidates.first {
-            let children = await fetchCollectionItems(boxSetId: parentBox.Id).filter { $0.isMovie }
+        guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
+
+        if let parentBox = ancestors.first {
+            let children = await fetchCollectionItems(boxSetId: parentBox.Id, stamp: effectiveStamp).filter { $0.isMovie }
+            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
             if children.count >= 2 {
                 let entry = (title: parentBox.Name, items: children)
                 for m in children { franchiseCollectionCache[m.Id] = entry }
@@ -26,24 +64,27 @@ extension EmbyService {
             }
         }
 
-        // Hydrate seed movie detail once (reused across Tier 2 title-stem discovery & Tier 3 Wikidata cross-title graph)
+        // Hydrate seed movie detail once (reused across Tier 2 & Tier 3)
         let seedDetail: EmbyItem
         if (movie.Genres != nil || movie.People != nil) && movie.ProviderIds != nil {
             seedDetail = overlayLiveUserData(on: movie)
         } else if let cachedSeed = movieDetailMemoryCache[movie.Id] {
             seedDetail = overlayLiveUserData(on: cachedSeed)
-        } else if let loadedSeed = await fetchItemDetail(itemId: movie.Id) {
+        } else if let loadedSeed = await fetchItemDetail(itemId: movie.Id, stamp: effectiveStamp) {
             seedDetail = loadedSeed
         } else {
             seedDetail = overlayLiveUserData(on: movie)
         }
 
-        // Tier 2: Smart Franchise Stem + Cast/Director & Animation Parity Discovery (for servers without BoxSet items)
+        guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
+
+        // Tier 2: Smart Franchise Stem + Cast/Director & Animation Parity Discovery
         let stems = Self.extractFranchiseStems(from: movie.Name)
         let seedAnimated = Self.isAnimatedMovie(seedDetail)
         let seedPeopleKeys = Self.peopleIdentityKeys(for: seedDetail)
 
         for stem in stems {
+            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
             var comps = URLComponents()
             comps.queryItems = [
                 URLQueryItem(name: "Recursive", value: "true"),
@@ -54,7 +95,8 @@ extension EmbyService {
                 URLQueryItem(name: "Fields", value: "\(standardItemFields),People")
             ]
             let q = comps.percentEncodedQuery ?? ""
-            let rawCandidates = await fetchItems(path: "/Users/\(userId)/Items?\(q)").filter(\.isMovie)
+            let rawCandidates = await fetchItems(path: "/Users/\(userId)/Items?\(q)", stamp: effectiveStamp).filter(\.isMovie)
+            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
 
             var prelim: [(item: EmbyItem, isNumberedSequel: Bool)] = []
             var seenIds = Set<String>()
@@ -92,7 +134,7 @@ extension EmbyService {
                         hydrated.append((overlayLiveUserData(on: mem), isNum))
                     } else {
                         group.addTask { [weak self] in
-                            let det = await self?.fetchItemDetail(itemId: cand.Id)
+                            let det = await self?.fetchItemDetail(itemId: cand.Id, stamp: effectiveStamp)
                             return (det, isNum)
                         }
                     }
@@ -103,6 +145,8 @@ extension EmbyService {
                     }
                 }
             }
+
+            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
 
             var verified: [EmbyItem] = []
             let cleanSeedTitle = seedDetail.Name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -158,25 +202,19 @@ extension EmbyService {
             }
         }
 
-        // Tier 3: Cross-Title Official Series Graph via TMDB ID -> Wikidata P179 (zero API key, exact tmdbId library match)
-        // Aggregates series without a shared title prefix (e.g.《皇家赌场 / 大破天幕杀机 / 无暇赴死》,《普罗米修斯 / 异形：契约》,《侠影之谜 / 黑暗骑士》)
-        if let crossTitleResult = await resolveCrossTitleCollectionViaWikidata(seedDetail: seedDetail) {
+        // Tier 3: Cross-Title Official Series Graph via TMDB ID -> Wikidata P179 (gentle capped lookup)
+        if let crossTitleResult = await resolveCrossTitleCollectionViaWikidata(seedDetail: seedDetail, stamp: effectiveStamp) {
             return crossTitleResult
         }
 
         return nil
     }
 
-    private struct WikidataSeriesGraph {
-        let seriesLabel: String
-        let siblingTmdbIds: Set<String>
-        let searchTerms: [String]
-    }
-
-    private static var wikidataSeriesMemo: [String: WikidataSeriesGraph?] = [:]
-
-    private func resolveCrossTitleCollectionViaWikidata(seedDetail: EmbyItem) async -> (title: String, items: [EmbyItem])? {
-        guard let seedTmdb = seedDetail.tmdbId, !seedTmdb.isEmpty else { return nil }
+    private func resolveCrossTitleCollectionViaWikidata(
+        seedDetail: EmbyItem,
+        stamp: SessionStamp
+    ) async -> (title: String, items: [EmbyItem])? {
+        guard let seedTmdb = seedDetail.tmdbId, !seedTmdb.isEmpty, isCurrentSession(stamp) else { return nil }
 
         let graph: WikidataSeriesGraph
         if let cachedOpt = Self.wikidataSeriesMemo[seedTmdb] {
@@ -184,11 +222,12 @@ extension EmbyService {
             graph = cachedGraph
         } else {
             guard let fetchedGraph = await Self.queryWikidataSeriesGraph(forTmdbId: seedTmdb) else {
-                Self.wikidataSeriesMemo[seedTmdb] = nil
+                Self.recordWikidataMemo(key: seedTmdb, value: nil)
                 return nil
             }
-            for id in fetchedGraph.siblingTmdbIds {
-                Self.wikidataSeriesMemo[id] = fetchedGraph
+            guard !Task.isCancelled, isCurrentSession(stamp) else { return nil }
+            for id in fetchedGraph.siblingTmdbIds.prefix(24) {
+                Self.recordWikidataMemo(key: id, value: fetchedGraph)
             }
             graph = fetchedGraph
         }
@@ -197,12 +236,15 @@ extension EmbyService {
         var unverifiedTitleMatches: [EmbyItem] = []
         let targetTitlesLower = Set(graph.searchTerms.map { $0.lowercased() })
 
-        // Query Emby library in gentle small batches (max 3 concurrent searches) to respect Terminus rate limits
-        let terms = Array(graph.searchTerms.prefix(15))
+        // Gentle capped search (max 8 terms, concurrency 2) to respect server rate limits
+        let terms = Array(graph.searchTerms.prefix(8))
+        let capturedUserId = userId
+        let capturedFields = standardItemFields
         var idx = 0
         while idx < terms.count {
-            let batch = Array(terms[idx..<min(idx + 3, terms.count)])
-            idx += 3
+            guard !Task.isCancelled, isCurrentSession(stamp) else { return nil }
+            let batch = Array(terms[idx..<min(idx + 2, terms.count)])
+            idx += 2
 
             await withTaskGroup(of: [EmbyItem].self) { group in
                 for term in batch {
@@ -215,10 +257,10 @@ extension EmbyService {
                             URLQueryItem(name: "IncludeItemTypes", value: "Movie"),
                             URLQueryItem(name: "Limit", value: "6"),
                             URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
-                            URLQueryItem(name: "Fields", value: self.standardItemFields)
+                            URLQueryItem(name: "Fields", value: capturedFields)
                         ]
                         let q = comps.percentEncodedQuery ?? ""
-                        return await self.fetchItems(path: "/Users/\(self.userId)/Items?\(q)").filter(\.isMovie)
+                        return await self.fetchItems(path: "/Users/\(capturedUserId)/Items?\(q)", stamp: stamp).filter(\.isMovie)
                     }
                 }
                 for await found in group {
@@ -238,13 +280,13 @@ extension EmbyService {
             }
         }
 
-        // Hydrate at most 6 candidates if the server stripped ProviderIds on list search responses
-        for cand in unverifiedTitleMatches.prefix(6) {
+        for cand in unverifiedTitleMatches.prefix(4) {
+            guard !Task.isCancelled, isCurrentSession(stamp) else { return nil }
             let detOpt: EmbyItem?
             if let cached = movieDetailMemoryCache[cand.Id] {
                 detOpt = cached
             } else {
-                detOpt = await fetchItemDetail(itemId: cand.Id)
+                detOpt = await fetchItemDetail(itemId: cand.Id, stamp: stamp)
             }
             if let det = detOpt,
                let cTmdb = det.tmdbId,
@@ -254,7 +296,7 @@ extension EmbyService {
             }
         }
 
-        guard matchedByTmdb.count >= 2 else { return nil }
+        guard isCurrentSession(stamp), matchedByTmdb.count >= 2 else { return nil }
 
         let sortedMovies = matchedByTmdb.values.sorted { lhs, rhs in
             let y1 = lhs.ProductionYear ?? 9999
@@ -287,15 +329,17 @@ extension EmbyService {
     }
 
     private static func queryWikidataSeriesGraph(forTmdbId seedTmdb: String) async -> WikidataSeriesGraph? {
+        let safeDigits = seedTmdb.filter(\.isNumber)
+        guard !safeDigits.isEmpty else { return nil }
         let sparql = """
         SELECT ?series ?seriesZh ?seriesEn ?sibTmdb ?zh ?en WHERE {
-          ?seed wdt:P4947 "\(seedTmdb)" ; wdt:P179 ?series .
+          ?seed wdt:P4947 "\(safeDigits)" ; wdt:P179 ?series .
           ?sib wdt:P179 ?series ; wdt:P4947 ?sibTmdb .
           OPTIONAL { ?series rdfs:label ?seriesZh FILTER(LANG(?seriesZh) IN ("zh-hans","zh-cn","zh")) }
           OPTIONAL { ?series rdfs:label ?seriesEn FILTER(LANG(?seriesEn) = "en") }
           OPTIONAL { ?sib rdfs:label ?zh FILTER(LANG(?zh) IN ("zh-hans","zh-cn","zh")) }
           OPTIONAL { ?sib rdfs:label ?en FILTER(LANG(?en) = "en") }
-        } LIMIT 160
+        } LIMIT 120
         """
         var comps = URLComponents(string: "https://query.wikidata.org/sparql")
         comps?.queryItems = [
@@ -307,9 +351,8 @@ extension EmbyService {
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.5
         req.setValue("application/sparql-results+json", forHTTPHeaderField: "Accept")
-        req.setValue("Lutra/1.3 (macOS; Apple Silicon)", forHTTPHeaderField: "User-Agent")
 
-        guard let (data, res) = try? await URLSession.shared.data(for: req),
+        guard let (data, res) = try? await wikidataSession.data(for: req),
               let http = res as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -343,7 +386,6 @@ extension EmbyService {
             groups[seriesURI] = g
         }
 
-        // Select the most specific film series (2...28 entries — excludes sprawling 40+ film multi-series universes)
         let eligible = groups.values.filter { $0.members.count >= 2 && $0.members.count <= 28 }
         guard let best = eligible.min(by: { $0.members.count < $1.members.count }) else {
             return nil
@@ -351,7 +393,7 @@ extension EmbyService {
 
         var searchTerms: [String] = []
         var seenTerms = Set<String>()
-        for (tmdb, labels) in best.members where tmdb != seedTmdb {
+        for (tmdb, labels) in best.members where tmdb != safeDigits {
             if let zh = labels.zh, zh.count >= 2 {
                 let cleanZh = zh.replacingOccurrences(of: #"（[^）]*电影）$"#, with: "", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -378,13 +420,13 @@ extension EmbyService {
         )
     }
 
-    private static func isAnimatedMovie(_ item: EmbyItem) -> Bool {
+    static func isAnimatedMovie(_ item: EmbyItem) -> Bool {
         (item.Genres ?? []).contains { g in
             g.contains("动画") || g.lowercased() == "animation"
         }
     }
 
-    private static func peopleIdentityKeys(for item: EmbyItem) -> Set<String> {
+    static func peopleIdentityKeys(for item: EmbyItem) -> Set<String> {
         var keys = Set<String>()
         for person in (item.People ?? []).prefix(14) {
             if let pid = person.Id, !pid.isEmpty {
@@ -398,7 +440,7 @@ extension EmbyService {
         return keys
     }
 
-    private static func extractFranchiseStems(from rawTitle: String) -> [String] {
+    static func extractFranchiseStems(from rawTitle: String) -> [String] {
         var s = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard s.count >= 2 else { return [] }
 
@@ -453,7 +495,7 @@ extension EmbyService {
         return stems
     }
 
-    private static func isValidFranchiseContinuation(candidateName: String, stem: String) -> (matches: Bool, isNumberedSequel: Bool) {
+    static func isValidFranchiseContinuation(candidateName: String, stem: String) -> (matches: Bool, isNumberedSequel: Bool) {
         let trimmed = candidateName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(stem) else { return (false, false) }
         let rem = String(trimmed.dropFirst(stem.count))

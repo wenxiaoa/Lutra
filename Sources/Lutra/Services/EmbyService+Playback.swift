@@ -1,5 +1,4 @@
 import Foundation
-import CFNetwork
 
 // MARK: - EmbyService + 302 DirectPlay Resolution, Proxy Passthrough & Session Telemetry
 
@@ -9,8 +8,12 @@ extension EmbyService {
         preferredMediaSourceId: String? = nil,
         useUniversalEngine: Bool = true,
         audioStreamIndex: Int? = nil,
-        subtitleStreamIndex: Int? = nil
+        subtitleStreamIndex: Int? = nil,
+        stamp: SessionStamp? = nil
     ) async -> ResolvedPlaybackStream? {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return nil }
+
         let profile = useUniversalEngine ? Self.universalDirectPlayProfile() : Self.nativeAVPlayerDeviceProfile()
 
         var queryItems = [
@@ -49,6 +52,8 @@ extension EmbyService {
             }
         }
 
+        guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
+
         let candidates = pbResponse?.MediaSources ?? item.MediaSources ?? []
         let chosenSource: EmbyMediaSource? = {
             if let wanted = preferredMediaSourceId,
@@ -61,19 +66,22 @@ extension EmbyService {
         // Priority 1: DirectStreamUrl returned by PlaybackInfo (Terminus & Emby 302 Direct Play!)
         if let dsPath = chosenSource?.DirectStreamUrl, !dsPath.isEmpty,
            let fullURL = buildAuthenticatedStreamURL(from: dsPath) {
+            let isHLS = fullURL.path.lowercased().contains(".m3u8")
+            let method = Self.derivePlayMethod(source: chosenSource, isHLS: isHLS, usedTranscodingURL: false)
             return ResolvedPlaybackStream(
                 url: fullURL,
                 headers: redirectSafeStreamHeaders,
                 playSessionId: pbResponse?.PlaySessionId,
                 mediaSource: chosenSource,
                 allMediaSources: candidates,
-                modeDescription: "原画直连 Direct Play",
-                isHLS: fullURL.path.lowercased().contains(".m3u8"),
+                playMethod: method,
+                modeDescription: method.displayDescription,
+                isHLS: isHLS,
                 proxyURL: detectProxy(for: fullURL)
             )
         }
 
-        // Priority 2: If Universal Engine OR source supports DirectPlay, build standard static stream URL
+        // Priority 2: Static DirectPlay stream URL
         if useUniversalEngine || (chosenSource?.SupportsDirectPlay == true) || chosenSource == nil {
             let msId = chosenSource?.Id ?? preferredMediaSourceId ?? item.Id
             let ext = chosenSource?.Container.map { ".\($0)" } ?? ""
@@ -85,23 +93,26 @@ extension EmbyService {
                     playSessionId: pbResponse?.PlaySessionId,
                     mediaSource: chosenSource,
                     allMediaSources: candidates,
-                    modeDescription: "原画直连 Direct Play",
+                    playMethod: .directPlay,
+                    modeDescription: EmbyPlayMethod.directPlay.displayDescription,
                     isHLS: false,
                     proxyURL: detectProxy(for: fullURL)
                 )
             }
         }
 
-        // Priority 3: HLS Direct Stream / Remux (for private home Emby servers when using AVPlayer)
+        // Priority 3: HLS Direct Stream / Transcode (for servers requiring remux/transcode under AVPlayer)
         if let transPath = chosenSource?.TranscodingUrl, !transPath.isEmpty,
            let fullURL = buildAuthenticatedStreamURL(from: transPath) {
+            let method = Self.derivePlayMethod(source: chosenSource, isHLS: true, usedTranscodingURL: true)
             return ResolvedPlaybackStream(
                 url: fullURL,
                 headers: redirectSafeStreamHeaders,
                 playSessionId: pbResponse?.PlaySessionId,
                 mediaSource: chosenSource,
                 allMediaSources: candidates,
-                modeDescription: "智能流化 HLS Stream",
+                playMethod: method,
+                modeDescription: method.displayDescription,
                 isHLS: true,
                 proxyURL: detectProxy(for: fullURL)
             )
@@ -115,19 +126,44 @@ extension EmbyService {
             playSessionId: pbResponse?.PlaySessionId,
             mediaSource: chosenSource,
             allMediaSources: candidates,
-            modeDescription: "原画直连 Direct Play",
+            playMethod: .directPlay,
+            modeDescription: EmbyPlayMethod.directPlay.displayDescription,
             isHLS: false,
             proxyURL: detectProxy(for: fallbackURL)
         )
     }
 
-    private func buildAuthenticatedStreamURL(from serverReturnedPath: String) -> URL? {
+    static func derivePlayMethod(
+        source: EmbyMediaSource?,
+        isHLS: Bool,
+        usedTranscodingURL: Bool
+    ) -> EmbyPlayMethod {
+        if usedTranscodingURL {
+            if let tURL = source?.TranscodingUrl?.lowercased(),
+               !tURL.contains("transcodereasons="),
+               tURL.contains("videocodec=copy") || source?.SupportsDirectStream == true {
+                return .directStream
+            }
+            return .transcode
+        }
+        if isHLS {
+            if source?.SupportsDirectStream == true && source?.SupportsTranscoding != true {
+                return .directStream
+            }
+            return .transcode
+        }
+        return .directPlay
+    }
+
+    /// Only attaches `api_key` when the target URL is same-origin with the active Emby server!
+    func buildAuthenticatedStreamURL(from serverReturnedPath: String) -> URL? {
         if serverReturnedPath.lowercased().hasPrefix("http://") || serverReturnedPath.lowercased().hasPrefix("https://") {
             return URL(string: serverReturnedPath)
         }
         guard var url = endpointURL(serverReturnedPath) else { return nil }
+        let isSameOrigin = activeServerOriginURL.map { NetworkSessionFactory.isSameOrigin($0, url) } ?? false
         let abs = url.absoluteString
-        if !abs.lowercased().contains("api_key=") && !accessToken.isEmpty {
+        if isSameOrigin && !abs.lowercased().contains("api_key=") && !accessToken.isEmpty {
             let sep = abs.contains("?") ? "&" : "?"
             if let withKey = URL(string: "\(abs)\(sep)api_key=\(accessToken)") {
                 url = withKey
@@ -147,39 +183,32 @@ extension EmbyService {
     // MARK: - Automatic Silent macOS System Proxy Passthrough
 
     func detectProxy(for targetURL: URL) -> String? {
-        guard let unmanagedSettings = CFNetworkCopySystemProxySettings() else { return nil }
-        let settings = unmanagedSettings.takeRetainedValue()
-        let unmanagedProxies = CFNetworkCopyProxiesForURL(targetURL as CFURL, settings)
-        let proxies = unmanagedProxies.takeRetainedValue() as? [[String: Any]] ?? []
-
-        for proxy in proxies {
-            guard let pType = proxy[kCFProxyTypeKey as String] as? String else { continue }
-            if pType == (kCFProxyTypeNone as String) {
-                return nil
-            }
-            if pType == (kCFProxyTypeHTTP as String) || pType == (kCFProxyTypeHTTPS as String),
-               let host = proxy[kCFProxyHostNameKey as String] as? String,
-               let port = proxy[kCFProxyPortNumberKey as String] as? Int {
-                return "http://\(host):\(port)"
-            }
-        }
-        return nil
+        NetworkSessionFactory.detectSystemProxy(for: targetURL)
     }
 
     // MARK: - Playback Session Progress Sync (Start / Progress / Stopped)
 
-    func reportPlaybackStart(itemId: String, mediaSourceId: String?, playSessionId: String?, positionTicks: Int64) async {
+    func reportPlaybackStart(
+        itemId: String,
+        mediaSourceId: String?,
+        playSessionId: String?,
+        positionTicks: Int64,
+        playMethod: EmbyPlayMethod = .directPlay,
+        stamp: SessionStamp? = nil
+    ) async {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return }
         unmarkHiddenFromResume(itemId)
         var payload: [String: Any] = [
             "ItemId": itemId,
             "PositionTicks": max(positionTicks, 0),
             "IsPaused": false,
             "CanSeek": true,
-            "PlayMethod": "DirectPlay"
+            "PlayMethod": playMethod.rawValue
         ]
         if let ms = mediaSourceId { payload["MediaSourceId"] = ms }
         if let ps = playSessionId { payload["PlaySessionId"] = ps }
-        await postSessionEvent(path: "/Sessions/Playing", payload: payload)
+        await postSessionEvent(path: "/Sessions/Playing", payload: payload, stamp: effectiveStamp)
     }
 
     func reportPlaybackProgress(
@@ -187,38 +216,61 @@ extension EmbyService {
         mediaSourceId: String?,
         playSessionId: String?,
         positionTicks: Int64,
-        isPaused: Bool
-    ) async {
+        isPaused: Bool,
+        playMethod: EmbyPlayMethod = .directPlay,
+        stamp: SessionStamp? = nil
+    ) async -> Bool {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return false }
         var payload: [String: Any] = [
             "ItemId": itemId,
             "PositionTicks": max(positionTicks, 0),
             "IsPaused": isPaused,
             "CanSeek": true,
-            "PlayMethod": "DirectPlay"
+            "PlayMethod": playMethod.rawValue
         ]
         if let ms = mediaSourceId { payload["MediaSourceId"] = ms }
         if let ps = playSessionId { payload["PlaySessionId"] = ps }
-        await postSessionEvent(path: "/Sessions/Playing/Progress", payload: payload)
+        return await postSessionEvent(path: "/Sessions/Playing/Progress", payload: payload, stamp: effectiveStamp)
     }
 
-    func reportPlaybackStopped(itemId: String, mediaSourceId: String?, playSessionId: String?, positionTicks: Int64) async {
+    @discardableResult
+    func reportPlaybackStopped(
+        itemId: String,
+        mediaSourceId: String?,
+        playSessionId: String?,
+        positionTicks: Int64,
+        stamp: SessionStamp? = nil
+    ) async -> Bool {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return false }
         var payload: [String: Any] = [
             "ItemId": itemId,
             "PositionTicks": max(positionTicks, 0)
         ]
         if let ms = mediaSourceId { payload["MediaSourceId"] = ms }
         if let ps = playSessionId { payload["PlaySessionId"] = ps }
-        await postSessionEvent(path: "/Sessions/Playing/Stopped", payload: payload)
+        let ok = await postSessionEvent(path: "/Sessions/Playing/Stopped", payload: payload, stamp: effectiveStamp)
+        if ok, isCurrentSession(effectiveStamp), var snap = localPlaybackSnapshots[itemId] {
+            snap.serverConfirmed = true
+            localPlaybackSnapshots[itemId] = snap
+        }
+        return ok
     }
 
-    private func postSessionEvent(path: String, payload: [String: Any]) async {
-        guard let url = endpointURL(path) else { return }
+    @discardableResult
+    private func postSessionEvent(path: String, payload: [String: Any], stamp: SessionStamp) async -> Bool {
+        guard isCurrentSession(stamp), let url = endpointURL(path) else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-        _ = try? await session.data(for: req)
+        guard let (_, res) = try? await session.data(for: req),
+              let http = res as? HTTPURLResponse else {
+            return false
+        }
+        return (200...299).contains(http.statusCode)
     }
 
     // MARK: - Device Profiles

@@ -1,8 +1,9 @@
-import SwiftUI
 import AppKit
+import CryptoKit
 import ImageIO
+import SwiftUI
 
-// MARK: - High-Performance Native Image Pipeline (Eager Off-Main-Thread ImageIO Decode + Memory/Disk Cache)
+// MARK: - High-Performance Native Image Pipeline (Off-Main-Thread ImageIO Decode + Redirect-Safe Session)
 
 final class ImagePipeline {
     static let shared = ImagePipeline()
@@ -11,6 +12,7 @@ final class ImagePipeline {
     private let diskCache: URLCache
     private let session: URLSession
     private var inFlightTasks: [String: Task<NSImage?, Never>] = [:]
+    private var cacheGeneration: UInt64 = 0
     private let lock = NSLock()
 
     private init() {
@@ -23,48 +25,82 @@ final class ImagePipeline {
             diskPath: "LutraArtworkCache"
         )
         self.diskCache = cache
-        let config = URLSessionConfiguration.default
-        config.urlCache = cache
-        config.requestCachePolicy = .returnCacheDataElseLoad
-        config.timeoutIntervalForRequest = 20
-        config.httpMaximumConnectionsPerHost = 6
-        config.httpAdditionalHeaders = [
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
-        ]
-        self.session = URLSession(configuration: config)
+        self.session = NetworkSessionFactory.makeDefaultSession(
+            timeout: 20,
+            maxConnectionsPerHost: 6,
+            userAgent: ClientIdentity.userAgent,
+            urlCache: cache,
+            cachePolicy: .returnCacheDataElseLoad
+        )
     }
 
-    private func cacheKey(url: URL, maxPixelSize: Int) -> String {
-        "\(url.absoluteString)#\(maxPixelSize)"
+    private func cacheKey(url: URL, maxPixelSize: Int, headers: [String: String]) -> String {
+        if headers.isEmpty {
+            return "\(url.absoluteString)#\(maxPixelSize)"
+        }
+        let canonical = headers.sorted { $0.key.lowercased() < $1.key.lowercased() }
+            .map { "\($0.key.lowercased())=\($0.value)" }
+            .joined(separator: "\n")
+        let digest = SHA256.hash(data: Data(canonical.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "\(url.absoluteString)#\(maxPixelSize)#h:\(digest)"
     }
 
-    func cachedImage(for url: URL, maxPixelSize: Int = 900) -> NSImage? {
-        memoryCache.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize) as NSString)
+    func cachedImage(for url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) -> NSImage? {
+        memoryCache.object(forKey: cacheKey(url: url, maxPixelSize: maxPixelSize, headers: headers) as NSString)
     }
 
-    /// Releases up to 320 MB of decoded poster/backdrop bitmaps from RAM during 4K video playback
-    /// while preserving 100% of the 640 MB on-disk cache for instant reload upon exiting the player.
+    /// Releases decoded poster/backdrop bitmaps from RAM during 4K playback and advances generation
+    /// so in-flight requests don't repopulate RAM right after trimming.
     func trimMemoryCache() {
-        memoryCache.removeAllObjects()
+        lock.withLock {
+            cacheGeneration &+= 1
+            memoryCache.removeAllObjects()
+        }
+    }
+
+    /// Clears RAM cache & cancels pending tasks when switching/logging out accounts.
+    func resetMemoryForAccountSwitch() {
+        let tasksToCancel: [Task<NSImage?, Never>] = lock.withLock {
+            cacheGeneration &+= 1
+            memoryCache.removeAllObjects()
+            let pending = Array(inFlightTasks.values)
+            inFlightTasks.removeAll()
+            return pending
+        }
+        for t in tasksToCancel {
+            t.cancel()
+        }
     }
 
     func diskCacheUsageBytes() -> Int {
         diskCache.currentDiskUsage
     }
 
-    func clearAllCaches() {
-        memoryCache.removeAllObjects()
+    func clearDiskAndMemoryCaches() {
+        let tasksToCancel: [Task<NSImage?, Never>] = lock.withLock {
+            cacheGeneration &+= 1
+            memoryCache.removeAllObjects()
+            let pending = Array(inFlightTasks.values)
+            inFlightTasks.removeAll()
+            return pending
+        }
+        for t in tasksToCancel {
+            t.cancel()
+        }
         diskCache.removeAllCachedResponses()
     }
 
     func loadImage(from url: URL, maxPixelSize: Int = 900, headers: [String: String] = [:]) async -> NSImage? {
-        let key = cacheKey(url: url, maxPixelSize: maxPixelSize)
+        let key = cacheKey(url: url, maxPixelSize: maxPixelSize, headers: headers)
         if let hit = memoryCache.object(forKey: key as NSString) {
             return hit
         }
 
-        if let existing = lock.withLock({ inFlightTasks[key] }) {
-            return await existing.value
+        let (existingTask, capturedGen): (Task<NSImage?, Never>?, UInt64) = lock.withLock {
+            (inFlightTasks[key], cacheGeneration)
+        }
+        if let existingTask {
+            return await existingTask.value
         }
 
         let task = Task.detached(priority: .utility) { [weak self] () -> NSImage? in
@@ -76,15 +112,19 @@ final class ImagePipeline {
             }
             do {
                 let (data, response) = try await self.session.data(for: request)
+                if Task.isCancelled { return nil }
                 if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return nil
                 }
-                // Decode & downsample bitmap OFF the main thread so scrolling never stutters on lazy JPEG decode!
                 guard let decoded = Self.decodeBitmapOffMainThread(data: data, maxPixelSize: maxPixelSize) else {
                     return nil
                 }
                 let cost = Int(decoded.size.width * decoded.size.height * 4)
-                self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(cost, data.count))
+                self.lock.withLock {
+                    if self.cacheGeneration == capturedGen {
+                        self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(cost, data.count))
+                    }
+                }
                 return decoded
             } catch {
                 return nil

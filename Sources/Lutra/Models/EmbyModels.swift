@@ -236,16 +236,19 @@ struct EmbyItem: Codable, Identifiable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.Id = c.decodeFlexString(.Id) ?? UUID().uuidString
-        self.Name = c.decodeFlexString(.Name) ?? "未命名"
+        let decodedName = c.decodeFlexString(.Name) ?? "未命名"
+        let decodedType = c.decodeFlexString(.Type)
+        let decodedYear = c.decodeFlexInt(.ProductionYear)
+        self.Id = c.decodeFlexString(.Id) ?? "missing-\(decodedType ?? "item")-\(decodedName)-\(decodedYear ?? 0)"
+        self.Name = decodedName
         self.OriginalTitle = c.decodeFlexString(.OriginalTitle)
         self.ServerId = c.decodeFlexString(.ServerId)
-        self.Type = c.decodeFlexString(.Type)
+        self.Type = decodedType
         self.CollectionType = c.decodeFlexString(.CollectionType)
         self.Overview = c.decodeFlexString(.Overview)
         self.Taglines = try? c.decodeIfPresent([String].self, forKey: .Taglines)
         self.Genres = try? c.decodeIfPresent([String].self, forKey: .Genres)
-        self.ProductionYear = c.decodeFlexInt(.ProductionYear)
+        self.ProductionYear = decodedYear
         self.PremiereDate = c.decodeFlexString(.PremiereDate)
         self.DateCreated = c.decodeFlexString(.DateCreated)
         self.OfficialRating = c.decodeFlexString(.OfficialRating)
@@ -440,15 +443,16 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     func withLocalPosition(seconds: Double, knownDurationSeconds: Double = 0) -> EmbyItem {
         var copy = self
         var ud = copy.UserData ?? EmbyUserData()
-        let clampedSec = max(seconds, 0)
-        let total = copy.durationSeconds > 0 ? copy.durationSeconds : knownDurationSeconds
+        let clampedSec = (seconds.isFinite && seconds > 0) ? seconds : 0
+        let safeKnownDur = (knownDurationSeconds.isFinite && knownDurationSeconds > 0) ? knownDurationSeconds : 0
+        let total = copy.durationSeconds > 0 ? copy.durationSeconds : safeKnownDur
         if total > 30 && clampedSec >= total * 0.96 {
             ud.Played = true
             ud.PlaybackPositionTicks = 0
             ud.PlayedPercentage = 100
         } else if clampedSec > 2 {
             ud.Played = false
-            ud.PlaybackPositionTicks = Int64(clampedSec * 10_000_000)
+            ud.PlaybackPositionTicks = Int64(min(clampedSec, 864_000) * 10_000_000)
             if total > 0 {
                 ud.PlayedPercentage = min(max((clampedSec / total) * 100.0, 0.5), 99.5)
             }
@@ -592,11 +596,14 @@ struct EmbyMediaSource: Codable, Identifiable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.Id = c.decodeFlexString(.Id) ?? UUID().uuidString
-        self.Name = c.decodeFlexString(.Name)
-        self.Path = c.decodeFlexString(.Path)
+        let decodedName = c.decodeFlexString(.Name)
+        let decodedPath = c.decodeFlexString(.Path)
+        let decodedSize = c.decodeFlexInt64(.Size)
+        self.Id = c.decodeFlexString(.Id) ?? "source-\(decodedPath ?? decodedName ?? "unknown")-\(decodedSize ?? 0)"
+        self.Name = decodedName
+        self.Path = decodedPath
         self.Container = c.decodeFlexString(.Container)
-        self.Size = c.decodeFlexInt64(.Size)
+        self.Size = decodedSize
         self.Bitrate = c.decodeFlexInt(.Bitrate)
         self.RunTimeTicks = c.decodeFlexInt64(.RunTimeTicks)
         self.DateCreated = c.decodeFlexString(.DateCreated)
@@ -923,6 +930,7 @@ struct PlaybackLaunchRequest: Identifiable, Equatable {
     var inheritedSubDisabled: Bool = false
     var preResolvedDetail: EmbyItem? = nil
     var preResolvedStream: ResolvedPlaybackStream? = nil
+    var sessionStamp: SessionStamp? = nil
 
     static func == (lhs: PlaybackLaunchRequest, rhs: PlaybackLaunchRequest) -> Bool {
         lhs.id == rhs.id
