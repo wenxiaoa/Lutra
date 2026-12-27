@@ -98,11 +98,15 @@ struct OnlineSubtitleSearchPanel: View {
                         .foregroundStyle(.white)
 
                     Button {
-                        subtitleService.updateAssrtToken(assrtTokenDraft)
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            showAssrtTokenBar = false
+                        let res = subtitleService.updateAssrtToken(assrtTokenDraft)
+                        if res.isSuccess {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showAssrtTokenBar = false
+                            }
+                            Task { await performSearch(useCustomText: false) }
+                        } else {
+                            errorBanner = res.errorDescription ?? "无法将射手网 API Token 写入钥匙串"
                         }
-                        Task { await performSearch(useCustomText: false) }
                     } label: {
                         Text("保存")
                             .font(.system(size: 11, weight: .bold))
@@ -287,14 +291,15 @@ struct OnlineSubtitleSearchPanel: View {
         .frame(maxHeight: maxPanelHeight)
         .liquidGlassRounded(cornerRadius: 22)
         .shadow(color: .black.opacity(0.56), radius: 24, y: 10)
-        .task(id: item.Id) {
+        .task(id: "\(emby.activeProfileId ?? "")|\(item.Id)") {
             queryText = OnlineSubtitleService.defaultQuery(for: item)
-            activeDownloadedId = subtitleService.savedSubtitles(for: item.Id).first(where: \.isSelectedDefault)?.id
+            activeDownloadedId = subtitleService.savedSubtitles(for: item.Id, profileId: emby.activeProfileId).first(where: \.isSelectedDefault)?.id
             await performSearch(useCustomText: false)
         }
     }
 
     private func performSearch(useCustomText: Bool) async {
+        let stamp = emby.currentSessionStamp
         errorBanner = nil
         warningBanner = nil
         isSearching = true
@@ -305,11 +310,13 @@ struct OnlineSubtitleSearchPanel: View {
             customQuery: useCustomText ? queryText : nil,
             emby: emby
         )
+        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
         results = fetched
         isSearching = false
     }
 
     private func selectAndDownload(_ candidate: OnlineSubtitleCandidate) async {
+        let stamp = emby.currentSessionStamp
         errorBanner = nil
         warningBanner = nil
         downloadingId = candidate.id
@@ -322,10 +329,14 @@ struct OnlineSubtitleSearchPanel: View {
                 targetDurationSeconds: targetDurationSeconds,
                 emby: emby
             )
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
             activeDownloadedId = candidate.id
             warningBanner = result.qualityWarning
             onSubtitleDownloaded(result.saved, result.localURL, result.utf8Content)
+        } catch is CancellationError {
+            return
         } catch {
+            guard emby.isCurrentSession(stamp) else { return }
             errorBanner = error.localizedDescription
         }
     }

@@ -620,6 +620,13 @@ struct AppleTVMiniVolumeSlider: View {
                     }
             )
         }
+        .accessibilityElement()
+        .accessibilityLabel("音量")
+        .accessibilityValue("\(Int(round(volume)))%")
+        .accessibilityAdjustableAction { dir in
+            let delta: Double = (dir == .increment) ? 10 : -10
+            onChange(min(max(volume + delta, 0), 100))
+        }
     }
 }
 
@@ -810,5 +817,13 @@ struct AppleTVTimelineScrubber: View {
             )
         }
         .frame(height: 16)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue("\(CinemaPlayerView.formatTime(currentTime))，总时长 \(CinemaPlayerView.formatTime(duration))")
+        .accessibilityAdjustableAction { dir in
+            let step = max(min(duration * 0.02, 30), 5)
+            let next = (dir == .increment) ? min(currentTime + step, duration) : max(currentTime - step, 0)
+            onSeekCommitted(next)
+        }
     }
 }

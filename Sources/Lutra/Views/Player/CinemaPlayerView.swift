@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import AVFoundation
+import Combine
 import CoreMedia
 import UniformTypeIdentifiers
 import IOKit.pwr_mgt
@@ -112,6 +113,7 @@ private final class InteractionClock {
     var lastSubtitleToastTime: CFAbsoluteTime = 0
 
     weak var canvasNSView: PlayerCanvasInteractionOverlay.CanvasGestureNSView?
+    weak var playerWindow: NSWindow?
     var bottomPodFrame: CGRect = .zero
     var topLeftFrame: CGRect = .zero
     var topRightFrame: CGRect = .zero
@@ -141,7 +143,7 @@ private final class InteractionClock {
         hasDrawer: Bool,
         hasContextAction: Bool
     ) -> (insideWindow: Bool, onHUDComponent: Bool, movedSignificantly: Bool) {
-        guard let nsView = canvasNSView ?? NSApplication.shared.keyWindow?.contentView,
+        guard let nsView = canvasNSView ?? playerWindow?.contentView ?? NSApplication.shared.keyWindow?.contentView,
               let win = nsView.window,
               nsView.bounds.width > 10,
               nsView.bounds.height > 10 else {
@@ -184,6 +186,41 @@ private final class InteractionClock {
     }
 }
 
+@MainActor
+private final class PlayerEngineHolder: ObservableObject {
+    private(set) var mpv: MPVPlayerController?
+    private var mpvCancellable: AnyCancellable?
+    let fallbackTimeline = MPVTimelineState()
+    let fallbackSubtitleState = MPVSubtitleState()
+
+    @discardableResult
+    func ensureMPV() -> MPVPlayerController {
+        if let existing = mpv { return existing }
+        let ctrl = MPVPlayerController()
+        self.mpv = ctrl
+        self.mpvCancellable = ctrl.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        return ctrl
+    }
+
+    func shutdownMPV() {
+        mpvCancellable?.cancel()
+        mpvCancellable = nil
+        mpv?.shutdown()
+        mpv = nil
+    }
+}
+
+private final class PlayerSessionBox {
+    var lifecycle = PlayerSessionLifecycle()
+    var nowPlayingOwnerToken: UUID?
+    var preResolveTask: Task<Void, Never>?
+    var reconnectTask: Task<Void, Never>?
+    var activePlayMethod: EmbyPlayMethod = .directPlay
+    var hasShutdown: Bool = false
+}
+
 // MARK: - Apple HIG Native Liquid Glass Cinema Player
 
 struct CinemaPlayerView: View {
@@ -193,7 +230,7 @@ struct CinemaPlayerView: View {
     let onClose: () -> Void
     let onSwitchEpisode: (PlaybackLaunchRequest) -> Void
 
-    @StateObject private var mpvController = MPVPlayerController()
+    @StateObject private var engineHolder = PlayerEngineHolder()
     @StateObject private var trickplay = TrickplayController()
     @ObservedObject private var seriesMemory = SeriesPlaybackMemoryStore.shared
     @ViewState private var avPlayer: AVPlayer?
@@ -202,6 +239,20 @@ struct CinemaPlayerView: View {
     @ViewState private var avRate: Double = 1.0
     @ViewState private var avVolume: Double = 100.0
     @ViewState private var useAVPlayerMode: Bool = false
+
+    private var mpvController: MPVPlayerController? { engineHolder.mpv }
+    private var activeTimeline: MPVTimelineState { mpvController?.timeline ?? engineHolder.fallbackTimeline }
+    private var activeSubtitleState: MPVSubtitleState { mpvController?.subtitleState ?? engineHolder.fallbackSubtitleState }
+    private var mpvHasFirstFrame: Bool { mpvController?.hasFirstFrame ?? false }
+    private var mpvPlayerError: String? { mpvController?.playerError }
+    private var mpvIsBuffering: Bool { mpvController?.isBuffering ?? false }
+    private var mpvDidReachEOF: Bool { mpvController?.didReachEOF ?? false }
+    private var mpvSubtitleScale: Double { mpvController?.subtitleScale ?? 1.0 }
+    private var mpvSubtitleExtraLiftPt: Double { mpvController?.subtitleExtraLiftPt ?? 0.0 }
+    private var mpvPlaybackSpeed: Double { mpvController?.playbackSpeed ?? 1.0 }
+    private var mpvChapters: [MPVChapterItem] { mpvController?.chapters ?? [] }
+    private var mpvSubtitleDelay: Double { mpvController?.subtitleDelay ?? 0.0 }
+    private var mpvVideoSpecBadges: [String] { mpvController?.videoSpecBadges ?? [] }
 
     @ViewState private var resolvedStream: ResolvedPlaybackStream?
     @ViewState private var fullDetailItem: EmbyItem?
@@ -239,17 +290,17 @@ struct CinemaPlayerView: View {
     @ViewState private var preResolvedNextCache: (itemId: String, detail: EmbyItem, stream: ResolvedPlaybackStream, resolvedAt: Date)? = nil
     @ViewState private var inFlightPreResolveNextId: String? = nil
 
-    @ViewState private var hasReportedStart: Bool = false
     @ViewState private var keyDownMonitor: Any?
     @ViewState private var keyUpMonitor: Any?
     @ViewState private var mouseMoveMonitor: Any?
     @ViewState private var scrollWheelMonitor: Any?
 
     private let clock = InteractionClock()
+    private let sessionBox = PlayerSessionBox()
     private let sleepBlocker = DisplaySleepBlocker()
 
     private var shouldPreventDisplaySleep: Bool {
-        isCurrentlyPlaying && !mpvController.didReachEOF && streamError == nil && mpvController.playerError == nil
+        isCurrentlyPlaying && !mpvDidReachEOF && streamError == nil && mpvPlayerError == nil
     }
 
     private var item: EmbyItem { fullDetailItem ?? request.item }
@@ -262,15 +313,32 @@ struct CinemaPlayerView: View {
     }
 
     private var isCurrentlyPlaying: Bool {
-        useAVPlayerMode ? avIsPlaying : mpvController.isPlaying
+        useAVPlayerMode ? avIsPlaying : (mpvController?.isPlaying ?? false)
     }
 
     private var activeCurrentTime: Double {
-        useAVPlayerMode ? (avPlayer?.currentTime().seconds ?? 0) : mpvController.accuratePlaybackTime
+        if useAVPlayerMode {
+            let sec = avPlayer?.currentTime().seconds ?? 0
+            return sec.isFinite && sec >= 0 ? sec : 0
+        }
+        return mpvController?.accuratePlaybackTime ?? 0
+    }
+
+    private var activeDuration: Double {
+        if useAVPlayerMode {
+            if let dur = avPlayer?.currentItem?.duration.seconds, dur.isFinite, dur > 0 {
+                return dur
+            }
+            return item.durationSeconds
+        }
+        if let mpvDur = mpvController?.timeline.duration, mpvDur.isFinite, mpvDur > 0 {
+            return mpvDur
+        }
+        return item.durationSeconds
     }
 
     private var activeVolumePercentage: Double {
-        useAVPlayerMode ? avVolume : mpvController.volume
+        useAVPlayerMode ? avVolume : (mpvController?.volume ?? avVolume)
     }
 
     private var effectiveEpisodeQueue: [EmbyItem] {
@@ -343,8 +411,8 @@ struct CinemaPlayerView: View {
             }
         }
 
-        if !mpvController.chapters.isEmpty {
-            let chs = mpvController.chapters
+        if !mpvChapters.isEmpty {
+            let chs = mpvChapters
             for (i, ch) in chs.enumerated() {
                 let lower = ch.title.lowercased()
                 if lower.contains("intro") || lower.contains("opening") || lower == "op" || lower.contains("片头") {
@@ -395,7 +463,7 @@ struct CinemaPlayerView: View {
             }
         }
 
-        for ch in mpvController.chapters where ch.timeSeconds > totalDuration * 0.62 && ch.timeSeconds < totalDuration - 5 {
+        for ch in mpvChapters where ch.timeSeconds > totalDuration * 0.62 && ch.timeSeconds < totalDuration - 5 {
             let lower = ch.title.lowercased()
             if lower.contains("credits") || lower.contains("ending") || lower.contains("outro") || lower == "ed" || lower.contains("片尾") || lower.contains("预告") {
                 return ch.timeSeconds
@@ -413,12 +481,12 @@ struct CinemaPlayerView: View {
             let adaptivePodWidth = isCompactMini
                 ? max(vw - 24, 336)
                 : min(max(round(vw * 0.50), 540), 760)
-            let isVideoReady = (useAVPlayerMode || mpvController.hasFirstFrame) &&
-                streamError == nil && mpvController.playerError == nil
+            let isVideoReady = (useAVPlayerMode || mpvHasFirstFrame) &&
+                streamError == nil && mpvPlayerError == nil
             let effectiveBottomPodVisible = showHUD && isVideoReady
 
             let idleSubtitleBottom: CGFloat = (isCompactMini ? 14 : (isWindowFullscreen ? 28 : 24)) +
-                (isCompactMini ? 0 : CGFloat(mpvController.subtitleExtraLiftPt))
+                (isCompactMini ? 0 : CGFloat(mpvSubtitleExtraLiftPt))
             let liftedSubtitleBottom: CGFloat = max(measuredPodTotalHeight + (isCompactMini ? 10 : 16), idleSubtitleBottom)
             let bottomSyncAnimation: Animation = effectiveBottomPodVisible
                 ? .spring(response: 0.34, dampingFraction: 0.88)
@@ -429,14 +497,17 @@ struct CinemaPlayerView: View {
                 Color.black
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if !useAVPlayerMode {
-                    MPVVideoSurface(controller: mpvController)
+                if !useAVPlayerMode, let mpv = mpvController {
+                    MPVVideoSurface(controller: mpv)
                         .equatable()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     PlayerCanvasInteractionOverlay(
                         onAttachView: { nsView in
                             clock.canvasNSView = nsView
+                            if let win = nsView.window {
+                                clock.playerWindow = win
+                            }
                         },
                         onSingleClick: {
                             NSCursor.setHiddenUntilMouseMoves(false)
@@ -468,14 +539,14 @@ struct CinemaPlayerView: View {
                 }
 
                 // 2. Pre-Roll Startup Curtain
-                let isPreRollActive = streamError == nil && mpvController.playerError == nil &&
-                    (isResolvingStream || (!useAVPlayerMode && !mpvController.hasFirstFrame))
+                let isPreRollActive = streamError == nil && mpvPlayerError == nil &&
+                    (isResolvingStream || (!useAVPlayerMode && !mpvHasFirstFrame))
                 StartupPreRollCurtain(
                     item: item,
                     emby: emby,
                     viewportSize: CGSize(width: vw, height: vh),
                     isResolvingStream: isResolvingStream,
-                    timeline: mpvController.timeline
+                    timeline: activeTimeline
                 )
                 .frame(width: vw, height: vh)
                 .clipped()
@@ -484,8 +555,8 @@ struct CinemaPlayerView: View {
                 .allowsHitTesting(false)
 
                 // 3. Mid-Stream Buffering Indicator
-                if !useAVPlayerMode && mpvController.hasFirstFrame && mpvController.isBuffering && streamError == nil {
-                    MidPlaybackBufferBadge(timeline: mpvController.timeline)
+                if !useAVPlayerMode && mpvHasFirstFrame && mpvIsBuffering && streamError == nil {
+                    MidPlaybackBufferBadge(timeline: activeTimeline)
                         .allowsHitTesting(false)
                 }
 
@@ -521,7 +592,7 @@ struct CinemaPlayerView: View {
                             .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
                         } else if isHoldingFastForward {
                             HStack(spacing: 6) {
-                                Text(String(format: "%.1fx", useAVPlayerMode ? avRate : mpvController.playbackSpeed))
+                                Text(String(format: "%.1fx", useAVPlayerMode ? avRate : mpvPlaybackSpeed))
                                     .font(.system(size: 12.5, weight: .bold, design: .rounded))
                                 Image(systemName: "forward.fill")
                                     .font(.system(size: 10.5, weight: .bold))
@@ -556,7 +627,7 @@ struct CinemaPlayerView: View {
                 }
 
                 // 5. Error Recovery Card
-                if !isAutoReconnecting, let err = streamError ?? mpvController.playerError {
+                if !isAutoReconnecting, let err = streamError ?? mpvPlayerError {
                     VStack(spacing: 16) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 38))
@@ -598,7 +669,7 @@ struct CinemaPlayerView: View {
                 }
 
                 // 6. Contextual Bottom-Right Single Action Anchor (Skip Intro OR Next Episode / Next Movie)
-                if streamError == nil && mpvController.playerError == nil {
+                if streamError == nil && mpvPlayerError == nil {
                     VStack {
                         Spacer()
                         HStack {
@@ -618,11 +689,11 @@ struct CinemaPlayerView: View {
                 }
 
                 // 6B. Native SwiftUI Dual-Slot Subtitle Layer
-                if streamError == nil && mpvController.playerError == nil {
+                if streamError == nil && mpvPlayerError == nil {
                     VStack(spacing: 0) {
                         AppleTVTopAnnotationSubtitleOverlay(
-                            subtitleState: mpvController.subtitleState,
-                            scale: mpvController.subtitleScale,
+                            subtitleState: activeSubtitleState,
+                            scale: mpvSubtitleScale,
                             viewportHeight: vh
                         )
                         .padding(.horizontal, max(round(vw * 0.12), 64))
@@ -632,15 +703,15 @@ struct CinemaPlayerView: View {
                         Spacer(minLength: 0)
 
                         AppleTVSubtitleOverlay(
-                            subtitleState: mpvController.subtitleState,
+                            subtitleState: activeSubtitleState,
                             avFallbackText: useAVPlayerMode ? activeCueText : nil,
-                            scale: mpvController.subtitleScale,
+                            scale: mpvSubtitleScale,
                             viewportHeight: vh
                         )
                         .padding(.horizontal, max(round(vw * 0.08), 48))
                         .padding(.bottom, effectiveBottomPodVisible ? liftedSubtitleBottom : idleSubtitleBottom)
                         .animation(bottomSyncAnimation, value: effectiveBottomPodVisible)
-                        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: mpvController.subtitleExtraLiftPt)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: mpvSubtitleExtraLiftPt)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
@@ -653,7 +724,7 @@ struct CinemaPlayerView: View {
                         OnlineSubtitleSearchPanel(
                             item: item,
                             rawSourceFileName: activeSourceFileName,
-                            targetDurationSeconds: mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds,
+                            targetDurationSeconds: activeDuration,
                             emby: emby,
                             mpvController: useAVPlayerMode ? nil : mpvController,
                             panelWidth: min(max(vw * 0.34, 368), 424),
@@ -727,13 +798,13 @@ struct CinemaPlayerView: View {
 
                     Spacer(minLength: 0)
 
-                    if !useAVPlayerMode {
+                    if !useAVPlayerMode, let mpv = mpvController {
                         AppleTVFloatingControlPod(
                             podWidth: adaptivePodWidth,
                             bottomMargin: isCompactMini ? 12 : (isWindowFullscreen ? 26 : 22),
                             isMiniPlayer: isMiniPlayerBinding,
-                            controller: mpvController,
-                            timeline: mpvController.timeline,
+                            controller: mpv,
+                            timeline: mpv.timeline,
                             trickplay: trickplay,
                             availableSources: availableSources,
                             selectedMediaSourceId: selectedMediaSourceId ?? resolvedStream?.mediaSource?.Id,
@@ -786,23 +857,23 @@ struct CinemaPlayerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .onChange(of: showHUD) { _, vis in
-                mpvController.setTelemetryVisible(vis)
+                mpvController?.setTelemetryVisible(vis)
                 setWindowTrafficLightsVisible(vis, animated: true)
             }
             .onChange(of: showEpisodeDrawer) { _, open in
                 if open { showSubtitleSearchDrawer = false }
             }
-            .onChange(of: mpvController.chapters) { _, newChs in
+            .onChange(of: mpvChapters) { _, newChs in
                 trickplay.updateChapters(item: item, mpvChapters: newChs, emby: emby)
             }
-            .onChange(of: mpvController.subtitleDelay) { _, newDelay in
+            .onChange(of: mpvSubtitleDelay) { _, newDelay in
                 if item.isEpisode, let sid = item.SeriesId {
                     seriesMemory.update(for: sid) { $0.subtitleDelaySeconds = newDelay }
                 }
             }
         }
         .ignoresSafeArea()
-        .onChange(of: mpvController.hasFirstFrame) { _, ready in
+        .onChange(of: mpvHasFirstFrame) { _, ready in
             if ready {
                 autoReconnectCount = 0
                 isAutoReconnecting = false
@@ -816,9 +887,15 @@ struct CinemaPlayerView: View {
         .onChange(of: isCurrentlyPlaying) { _, playing in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
             let curPos = activeCurrentTime
-            let dur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
-            let rate = useAVPlayerMode ? avRate : mpvController.playbackSpeed
-            NowPlayingManager.shared.updateProgress(duration: dur, elapsed: curPos, rate: rate, isPlaying: playing)
+            let dur = activeDuration
+            let rate = useAVPlayerMode ? avRate : mpvPlaybackSpeed
+            NowPlayingManager.shared.updateProgress(
+                duration: dur,
+                elapsed: curPos,
+                rate: rate,
+                isPlaying: playing,
+                ownerToken: sessionBox.nowPlayingOwnerToken
+            )
             if !playing {
                 manuallyHiddenWhilePaused = false
                 wakeFullHUD()
@@ -827,16 +904,21 @@ struct CinemaPlayerView: View {
                 clock.lastActiveTime = CFAbsoluteTimeGetCurrent()
             }
         }
-        .onChange(of: mpvController.playerError) { _, newErr in
+        .onChange(of: mpvPlayerError) { _, newErr in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
             guard let newErr, !newErr.isEmpty else { return }
-            if mpvController.accuratePlaybackTime > 3 && autoReconnectCount < 2 {
+            let gen = sessionBox.lifecycle.generation
+            let stamp = sessionBox.lifecycle.stamp
+            if (mpvController?.accuratePlaybackTime ?? 0) > 3 && autoReconnectCount < 2 {
                 autoReconnectCount += 1
                 isAutoReconnecting = true
-                mpvController.playerError = nil
-                Task {
+                mpvController?.playerError = nil
+                sessionBox.reconnectTask?.cancel()
+                sessionBox.reconnectTask = Task {
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled,
+                          sessionBox.lifecycle.isCurrent(generation: gen, stamp: stamp),
+                          emby.isCurrentSession(stamp) else { return }
                     await prepareAndStartPlayback(preserveCurrentPosition: true)
                     if streamError != nil {
                         isAutoReconnecting = false
@@ -851,12 +933,12 @@ struct CinemaPlayerView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
             clock.isMenuOpen = true
-            mpvController.setMenuTrackingActive(true)
+            mpvController?.setMenuTrackingActive(true)
             wakeFullHUD()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
             clock.isMenuOpen = false
-            mpvController.setMenuTrackingActive(false)
+            mpvController?.setMenuTrackingActive(false)
             clock.lastActiveTime = CFAbsoluteTimeGetCurrent()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
@@ -868,37 +950,48 @@ struct CinemaPlayerView: View {
             setWindowTrafficLightsVisible(showHUD, animated: false)
         }
         .task {
+            sessionBox.hasShutdown = false
             MiniPlayerWindowCoordinator.isTransitioningEpisode = false
             ImagePipeline.shared.trimMemoryCache()
-            isWindowFullscreen = NSApplication.shared.keyWindow?.styleMask.contains(.fullScreen) == true
+            let keyWin = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow
+            clock.playerWindow = keyWin
+            isWindowFullscreen = keyWin?.styleMask.contains(.fullScreen) == true
             selectedMediaSourceId = request.mediaSourceId
             useAVPlayerMode = (emby.enginePreference == .nativeAVKit)
             let savedVol = UserDefaults.standard.object(forKey: "emby_player_volume") as? Double ?? 100.0
             avVolume = min(max(savedVol, 0), 100)
-            clock.preMuteVolume = max(mpvController.volume, 50)
-            sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
 
             let rememberedSeriesProfile = request.item.isEpisode ? seriesMemory.profile(for: request.item.SeriesId) : nil
-            if let initialSpd = request.inheritedSpeed ?? rememberedSeriesProfile?.preferredSpeed,
-               abs(initialSpd - 1.0) > 0.01 {
-                avRate = initialSpd
-                mpvController.setSpeed(initialSpd)
+            if !useAVPlayerMode {
+                let mpv = engineHolder.ensureMPV()
+                clock.preMuteVolume = max(mpv.volume, 50)
+                if let initialSpd = request.inheritedSpeed ?? rememberedSeriesProfile?.preferredSpeed,
+                   abs(initialSpd - 1.0) > 0.01 {
+                    avRate = initialSpd
+                    mpv.setSpeed(initialSpd)
+                }
+                if let rememberedDelay = rememberedSeriesProfile?.subtitleDelaySeconds,
+                   abs(rememberedDelay) >= 0.05 {
+                    mpv.setSubtitleDelay(rememberedDelay)
+                }
+                mpv.onPeriodicProgressTick = { pos, paused in
+                    handlePlaybackTick(seconds: pos, paused: paused)
+                }
+            } else {
+                clock.preMuteVolume = max(avVolume, 50)
+                if let initialSpd = request.inheritedSpeed ?? rememberedSeriesProfile?.preferredSpeed,
+                   abs(initialSpd - 1.0) > 0.01 {
+                    avRate = initialSpd
+                }
             }
-            if let rememberedDelay = rememberedSeriesProfile?.subtitleDelaySeconds,
-               abs(rememberedDelay) >= 0.05 {
-                mpvController.setSubtitleDelay(rememberedDelay)
-            }
-
-            mpvController.onPeriodicProgressTick = { pos, paused in
-                handlePlaybackTick(seconds: pos, paused: paused)
-            }
+            sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
 
             installKeyboardShortcuts()
             Task { await hydrateEpisodeQueueIfNeeded() }
             await prepareAndStartPlayback()
             await autoHideLoop()
         }
-        .onChange(of: mpvController.didReachEOF) { _, reached in
+        .onChange(of: mpvDidReachEOF) { _, reached in
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
             guard reached, !useAVPlayerMode else { return }
             if let nextEp = nextEpisodeInQueue {
@@ -909,7 +1002,7 @@ struct CinemaPlayerView: View {
             sleepBlocker.release()
             NSCursor.setHiddenUntilMouseMoves(false)
             if !MiniPlayerWindowCoordinator.isTransitioningEpisode {
-                if isMiniPlayerBinding, let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
+                if isMiniPlayerBinding, let win = clock.playerWindow ?? NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
                     isMiniPlayerBinding = false
                     MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: false, restoreTrafficLightsVisible: true)
                 } else {
@@ -917,7 +1010,20 @@ struct CinemaPlayerView: View {
                 }
             }
             removeKeyboardShortcuts()
+            let stopPayload = sessionBox.lifecycle.consumeStopIntent()
+            let finalPos = activeCurrentTime
             teardownEngines()
+            if let stopPayload, stopPayload.shouldReportStop, emby.isCurrentSession(stopPayload.stamp) {
+                Task {
+                    await emby.reportPlaybackStopped(
+                        itemId: stopPayload.itemId,
+                        mediaSourceId: stopPayload.mediaSourceId,
+                        playSessionId: stopPayload.playSessionId,
+                        positionTicks: Int64(max(finalPos, 0) * 10_000_000),
+                        stamp: stopPayload.stamp
+                    )
+                }
+            }
         }
     }
 
@@ -1002,12 +1108,34 @@ struct CinemaPlayerView: View {
             Spacer(minLength: 12)
 
             if !isCompactMini {
-                TopRightPlaybackInfoCard(
-                    sourceFileName: activeSourceFileName,
-                    modeDescription: resolvedStream?.modeDescription ?? "Direct Play",
-                    specBadges: mpvController.videoSpecBadges,
-                    timeline: mpvController.timeline
-                )
+                HStack(spacing: 10) {
+                    if useAVPlayerMode {
+                        Button {
+                            openOnlineSubtitleDrawer()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "captions.bubble")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("字幕")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .liquidGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .help("在线搜索字幕 (S)")
+                    }
+
+                    TopRightPlaybackInfoCard(
+                        sourceFileName: activeSourceFileName,
+                        playMethod: resolvedStream?.playMethod,
+                        modeDescription: resolvedStream?.modeDescription ?? "Direct Play",
+                        specBadges: mpvVideoSpecBadges,
+                        timeline: activeTimeline
+                    )
+                }
                 .onGeometryChange(for: CGRect.self) { proxy in
                     proxy.frame(in: .named("PlayerRootSpace"))
                 } action: { rect in
@@ -1093,7 +1221,7 @@ struct CinemaPlayerView: View {
                 if useAVPlayerMode, let p = avPlayer {
                     p.seek(to: CMTime(seconds: introEnd, preferredTimescale: 600))
                 } else {
-                    mpvController.seekAbsolute(to: introEnd)
+                    mpvController?.seekAbsolute(to: introEnd)
                 }
                 dismissedIntroSkip = true
             } label: {
@@ -1117,6 +1245,13 @@ struct CinemaPlayerView: View {
     // MARK: - Stream Startup, Track Mapping & Cross-Episode Preference Inheritance
 
     private func prepareAndStartPlayback(preserveCurrentPosition: Bool = false) async {
+        let stamp = request.sessionStamp ?? emby.currentSessionStamp
+        guard let stamp, emby.isCurrentSession(stamp) else {
+            streamError = "当前登录会话已失效，请返回重试"
+            isResolvingStream = false
+            return
+        }
+
         isResolvingStream = true
         streamError = nil
         dismissedUpNextPrompt = false
@@ -1127,10 +1262,12 @@ struct CinemaPlayerView: View {
         if !preserveCurrentPosition, fullDetailItem == nil, let preDetail = request.preResolvedDetail {
             self.fullDetailItem = preDetail
         } else if fullDetailItem == nil && request.item.MediaSources == nil {
-            if let det = await emby.fetchItemDetail(itemId: request.item.Id) {
+            if let det = await emby.fetchItemDetail(itemId: request.item.Id, stamp: stamp),
+               !Task.isCancelled, emby.isCurrentSession(stamp) {
                 self.fullDetailItem = det
             }
         }
+        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
 
         // Apply per-series remembered multi-version video quality spec if user hasn't locked a specific MediaSourceId
         if self.selectedMediaSourceId == nil, let sources = item.MediaSources, !sources.isEmpty {
@@ -1169,9 +1306,12 @@ struct CinemaPlayerView: View {
                 preferredMediaSourceId: selectedMediaSourceId,
                 useUniversalEngine: !useAVPlayerMode,
                 audioStreamIndex: request.preferredAudioStreamIndex,
-                subtitleStreamIndex: request.preferredSubtitleStreamIndex
+                subtitleStreamIndex: request.preferredSubtitleStreamIndex,
+                stamp: stamp
             )
         }
+
+        guard !Task.isCancelled, !sessionBox.hasShutdown, emby.isCurrentSession(stamp) else { return }
 
         guard let resolved = resolvedOpt else {
             streamError = "无法解析视频流地址，请检查网络或切换备用线路"
@@ -1189,17 +1329,26 @@ struct CinemaPlayerView: View {
         isResolvingStream = false
         didAutoSkipIntroThisEpisode = false
 
+        let sessionGen = sessionBox.lifecycle.beginSession(
+            stamp: stamp,
+            itemId: item.Id,
+            mediaSourceId: resolved.mediaSource?.Id ?? selectedMediaSourceId,
+            playSessionId: resolved.playSessionId
+        )
+        sessionBox.activePlayMethod = resolved.playMethod
+
         trickplay.configure(
             item: item,
             mediaSourceId: resolved.mediaSource?.Id,
-            mpvChapters: mpvController.chapters,
+            mpvChapters: mpvChapters,
             emby: emby
         )
 
         if useAVPlayerMode {
-            mpvController.setPaused(true)
-            await startAVPlayer(resolved: resolved, resumeSeconds: resumeTarget)
+            mpvController?.setPaused(true)
+            await startAVPlayer(resolved: resolved, resumeSeconds: resumeTarget, generation: sessionGen, stamp: stamp)
         } else {
+            let mpv = engineHolder.ensureMPV()
             let activeSource = resolved.mediaSource
             let allStreams = activeSource?.MediaStreams ?? item.MediaStreams ?? []
             let audioStreams = allStreams.filter { $0.Type == "Audio" }
@@ -1225,7 +1374,7 @@ struct CinemaPlayerView: View {
             let effectiveSubOff = (request.preferredSubtitleStreamIndex == -1) ||
                 (request.preferredSubtitleStreamIndex == nil && request.preferredLocalSubtitlePath == nil && rememberedSubOff)
 
-            let savedOnlineSubs = OnlineSubtitleService.shared.savedSubtitles(for: item.Id)
+            let savedOnlineSubs = OnlineSubtitleService.shared.savedSubtitles(for: item.Id, profileId: stamp.profileId)
             let prechosenLocalPath = request.preferredLocalSubtitlePath
             let hasAutoSelectedSavedSub = !effectiveSubOff && (
                 prechosenLocalPath != nil ||
@@ -1234,7 +1383,9 @@ struct CinemaPlayerView: View {
 
             var externalSubsToAttach: [ExternalServerSubtitle] = []
             for saved in savedOnlineSubs {
-                let path = OnlineSubtitleService.shared.localFileURL(for: saved, itemId: item.Id).path
+                guard let path = OnlineSubtitleService.shared.localFileURL(for: saved, itemId: item.Id, profileId: stamp.profileId)?.path else {
+                    continue
+                }
                 let shouldSelect: Bool = {
                     guard !effectiveSubOff else { return false }
                     if let prechosenLocalPath { return prechosenLocalPath == path }
@@ -1285,7 +1436,7 @@ struct CinemaPlayerView: View {
                 return nil
             }()
 
-            mpvController.loadStream(
+            mpv.loadStream(
                 url: resolved.url,
                 headers: resolved.headers,
                 proxyURL: resolved.proxyURL,
@@ -1297,24 +1448,42 @@ struct CinemaPlayerView: View {
         }
 
         let startTicks = Int64(resumeTarget * 10_000_000)
-        hasReportedStart = true
 
-        // Register Cmd+Q safe termination flush hook (uses accuratePlaybackTime even when HUD is hidden!)
+        // Register Cmd+Q safe termination flush hook (uses idempotent lifecycle.consumeStopIntent!)
         let capturedItem = item
         let capturedMsId = resolved.mediaSource?.Id ?? selectedMediaSourceId
         let capturedPsId = resolved.playSessionId
         let isAV = useAVPlayerMode
         let capturedAV = avPlayer
         let mpvRef = mpvController
+        let boxRef = sessionBox
         emby.activeSessionHook = EmbyService.ActivePlaybackSessionHook(
+            stamp: stamp,
             item: capturedItem,
             mediaSourceId: capturedMsId,
             playSessionId: capturedPsId,
-            hasReportedStart: { true },
+            playMethod: resolved.playMethod,
+            hasReportedStart: { boxRef.lifecycle.canSendProgress || boxRef.lifecycle.startState == .pending },
             currentPositionProvider: { [weak mpvRef, weak capturedAV] in
-                let pos = isAV ? (capturedAV?.currentTime().seconds ?? 0) : (mpvRef?.accuratePlaybackTime ?? 0)
-                let dur = (mpvRef?.timeline.duration ?? 0) > 0 ? (mpvRef?.timeline.duration ?? 0) : capturedItem.durationSeconds
+                let pos: Double = {
+                    if isAV {
+                        let s = capturedAV?.currentTime().seconds ?? 0
+                        return s.isFinite && s >= 0 ? s : 0
+                    }
+                    return mpvRef?.accuratePlaybackTime ?? 0
+                }()
+                let dur: Double = {
+                    if isAV {
+                        let d = capturedAV?.currentItem?.duration.seconds ?? 0
+                        return d.isFinite && d > 0 ? d : capturedItem.durationSeconds
+                    }
+                    let d = mpvRef?.timeline.duration ?? 0
+                    return d.isFinite && d > 0 ? d : capturedItem.durationSeconds
+                }()
                 return (pos, dur)
+            },
+            consumeStopIntent: {
+                boxRef.lifecycle.consumeStopIntent(for: sessionGen)
             },
             engineShutdown: { [weak mpvRef, weak capturedAV] in
                 capturedAV?.pause()
@@ -1330,47 +1499,47 @@ struct CinemaPlayerView: View {
             return item.ProductionYear.map(String.init)
         }()
         let hasNext = (nextEpisodeInQueue != nil)
-        NowPlayingManager.shared.activate(
+        sessionBox.nowPlayingOwnerToken = NowPlayingManager.shared.activate(
             title: item.Name,
             subtitle: npSubtitle,
             artworkURL: emby.posterURL(for: item, maxWidth: 600),
-            duration: item.durationSeconds,
+            duration: activeDuration,
             elapsed: resumeTarget,
-            rate: useAVPlayerMode ? avRate : mpvController.playbackSpeed,
+            rate: useAVPlayerMode ? avRate : mpvPlaybackSpeed,
             isPlaying: true,
             handlers: NowPlayingManager.Handlers(
                 onPlay: {
-                    if isAV { capturedAV?.play() } else { mpvRef.setPaused(false) }
+                    if isAV { capturedAV?.play() } else { mpvRef?.setPaused(false) }
                 },
                 onPause: {
-                    if isAV { capturedAV?.pause() } else { mpvRef.setPaused(true) }
+                    if isAV { capturedAV?.pause() } else { mpvRef?.setPaused(true) }
                 },
                 onTogglePlayPause: {
                     if isAV {
                         if (capturedAV?.rate ?? 0) > 0 { capturedAV?.pause() } else { capturedAV?.play() }
                     } else {
-                        mpvRef.togglePlayPause()
+                        mpvRef?.togglePlayPause()
                     }
                 },
                 onSkipForward: { delta in
                     if isAV, let p = capturedAV {
                         p.seek(to: CMTime(seconds: p.currentTime().seconds + delta, preferredTimescale: 600))
                     } else {
-                        mpvRef.seekRelative(by: delta)
+                        mpvRef?.seekRelative(by: delta)
                     }
                 },
                 onSkipBackward: { delta in
                     if isAV, let p = capturedAV {
                         p.seek(to: CMTime(seconds: max(p.currentTime().seconds - delta, 0), preferredTimescale: 600))
                     } else {
-                        mpvRef.seekRelative(by: -delta)
+                        mpvRef?.seekRelative(by: -delta)
                     }
                 },
                 onSeekTo: { targetSec in
                     if isAV, let p = capturedAV {
                         p.seek(to: CMTime(seconds: max(targetSec, 0), preferredTimescale: 600))
                     } else {
-                        mpvRef.seekAbsolute(to: targetSec)
+                        mpvRef?.seekAbsolute(to: targetSec)
                     }
                 },
                 onNextTrack: hasNext ? {
@@ -1381,17 +1550,30 @@ struct CinemaPlayerView: View {
             )
         )
 
-        Task {
-            await emby.reportPlaybackStart(
-                itemId: item.Id,
-                mediaSourceId: resolved.mediaSource?.Id ?? selectedMediaSourceId,
-                playSessionId: resolved.playSessionId,
-                positionTicks: startTicks
-            )
+        if sessionBox.lifecycle.markStartPending(for: sessionGen) {
+            Task {
+                guard sessionBox.lifecycle.isCurrent(generation: sessionGen, stamp: stamp),
+                      emby.isCurrentSession(stamp) else { return }
+                sessionBox.lifecycle.markStartSent(for: sessionGen)
+                await emby.reportPlaybackStart(
+                    itemId: item.Id,
+                    mediaSourceId: resolved.mediaSource?.Id ?? selectedMediaSourceId,
+                    playSessionId: resolved.playSessionId,
+                    positionTicks: startTicks,
+                    playMethod: resolved.playMethod,
+                    stamp: stamp
+                )
+                sessionBox.lifecycle.markStartConfirmed(for: sessionGen)
+            }
         }
     }
 
-    private func startAVPlayer(resolved: ResolvedPlaybackStream, resumeSeconds: Double) async {
+    private func startAVPlayer(
+        resolved: ResolvedPlaybackStream,
+        resumeSeconds: Double,
+        generation: UInt64,
+        stamp: SessionStamp
+    ) async {
         let asset = AVURLAsset(
             url: resolved.url,
             options: ["AVURLAssetHTTPHeaderFieldsKey": resolved.headers]
@@ -1405,37 +1587,60 @@ struct CinemaPlayerView: View {
             let target = CMTime(seconds: resumeSeconds, preferredTimescale: 600)
             await player.seek(to: target)
         }
+        guard !Task.isCancelled, sessionBox.lifecycle.isCurrent(generation: generation, stamp: stamp) else {
+            player.pause()
+            return
+        }
 
         if let preLocalPath = request.preferredLocalSubtitlePath,
            let text = try? String(contentsOfFile: preLocalPath, encoding: .utf8) {
             self.externalCues = SubtitleParser.parse(text)
         } else if request.preferredSubtitleStreamIndex == nil,
                   !request.inheritedSubDisabled,
-                  let saved = OnlineSubtitleService.shared.savedSubtitles(for: item.Id).first(where: \.isSelectedDefault),
-                  let text = try? String(contentsOf: OnlineSubtitleService.shared.localFileURL(for: saved, itemId: item.Id), encoding: .utf8) {
+                  let saved = OnlineSubtitleService.shared.savedSubtitles(for: item.Id, profileId: stamp.profileId).first(where: \.isSelectedDefault),
+                  let savedURL = OnlineSubtitleService.shared.localFileURL(for: saved, itemId: item.Id, profileId: stamp.profileId),
+                  let text = try? String(contentsOf: savedURL, encoding: .utf8) {
             self.externalCues = SubtitleParser.parse(text)
         } else if let ms = resolved.mediaSource,
                   let sub = ms.MediaStreams?.first(where: { $0.Type == "Subtitle" && $0.isTextSubtitle }),
                   request.preferredSubtitleStreamIndex != -1 && !request.inheritedSubDisabled,
-                  let vttURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
-            if let (data, _) = try? await URLSession.shared.data(from: vttURL),
+                  let vttURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub),
+                  NetworkSessionFactory.isAllowedDownloadURL(vttURL, allowedOrigin: emby.activeServerOriginURL) {
+            let subSession = NetworkSessionFactory.makeEphemeralSession(
+                timeout: 10,
+                resourceTimeout: 15,
+                userAgent: ClientIdentity.userAgent
+            )
+            defer { subSession.invalidateAndCancel() }
+            if let (data, res) = try? await subSession.data(from: vttURL),
+               sessionBox.lifecycle.isCurrent(generation: generation, stamp: stamp),
+               (res as? HTTPURLResponse).map({ (200...299).contains($0.statusCode) }) ?? true,
                let text = OnlineSubtitleService.decodeSubtitleBytesToUTF8(data) {
                 self.externalCues = SubtitleParser.parse(text)
             }
         }
 
+        guard sessionBox.lifecycle.isCurrent(generation: generation, stamp: stamp) else {
+            player.pause()
+            return
+        }
+
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         avTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-            let sec = time.seconds
-            guard sec.isFinite && sec >= 0 else { return }
-            self.avIsPlaying = player.rate > 0
-            if !self.externalCues.isEmpty {
-                let nextCue = self.externalCues.first(where: { sec >= $0.startTime && sec <= $0.endTime })?.text ?? ""
-                if self.activeCueText != nextCue {
-                    self.activeCueText = nextCue
+            MainActor.assumeIsolated {
+                guard sessionBox.lifecycle.isCurrent(generation: generation, stamp: stamp),
+                      emby.isCurrentSession(stamp) else { return }
+                let sec = time.seconds
+                guard sec.isFinite && sec >= 0 else { return }
+                self.avIsPlaying = player.rate > 0
+                if !self.externalCues.isEmpty {
+                    let nextCue = self.externalCues.first(where: { sec >= $0.startTime && sec <= $0.endTime })?.text ?? ""
+                    if self.activeCueText != nextCue {
+                        self.activeCueText = nextCue
+                    }
                 }
+                self.handlePlaybackTick(seconds: sec, paused: player.rate == 0)
             }
-            self.handlePlaybackTick(seconds: sec, paused: player.rate == 0)
         }
 
         avEndObserver = NotificationCenter.default.addObserver(
@@ -1443,8 +1648,12 @@ struct CinemaPlayerView: View {
             object: playerItem,
             queue: .main
         ) { _ in
-            if let nextEp = nextEpisodeInQueue {
-                switchToEpisode(nextEp)
+            MainActor.assumeIsolated {
+                guard sessionBox.lifecycle.isCurrent(generation: generation, stamp: stamp),
+                      emby.isCurrentSession(stamp) else { return }
+                if let nextEp = nextEpisodeInQueue {
+                    switchToEpisode(nextEp)
+                }
             }
         }
 
@@ -1456,15 +1665,20 @@ struct CinemaPlayerView: View {
 
     private func hydrateEpisodeQueueIfNeeded() async {
         guard request.episodeQueue.isEmpty, request.item.isEpisode else { return }
+        let stamp = request.sessionStamp ?? emby.currentSessionStamp
+        guard let stamp, emby.isCurrentSession(stamp) else { return }
         var targetItem = fullDetailItem ?? request.item
         if targetItem.SeriesId == nil {
-            if let det = await emby.fetchItemDetail(itemId: targetItem.Id) {
+            if let det = await emby.fetchItemDetail(itemId: targetItem.Id, stamp: stamp),
+               !Task.isCancelled, emby.isCurrentSession(stamp) {
                 self.fullDetailItem = det
                 targetItem = det
             }
         }
-        guard let seriesId = targetItem.SeriesId, !seriesId.isEmpty else { return }
-        let fetched = await emby.fetchEpisodes(seriesId: seriesId, seasonId: targetItem.SeasonId)
+        guard !Task.isCancelled, emby.isCurrentSession(stamp),
+              let seriesId = targetItem.SeriesId, !seriesId.isEmpty else { return }
+        let fetched = await emby.fetchEpisodes(seriesId: seriesId, seasonId: targetItem.SeasonId, stamp: stamp)
+        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
         let filtered: [EmbyItem] = {
             if targetItem.SeasonId == nil, let sNum = targetItem.ParentIndexNumber {
                 let matchingSeason = fetched.filter { $0.ParentIndexNumber == sNum }
@@ -1480,6 +1694,8 @@ struct CinemaPlayerView: View {
     }
 
     private func handlePlaybackTick(seconds: Double, paused: Bool) {
+        guard sessionBox.lifecycle.canSendProgress || !sessionBox.lifecycle.didConsumeStop else { return }
+
         if let bounds = introChapterBounds, seconds >= bounds.start && seconds <= bounds.end - 3 {
             let shouldAutoSkip = item.isEpisode &&
                 (seriesMemory.profile(for: item.SeriesId)?.autoSkipIntro == true) &&
@@ -1494,7 +1710,7 @@ struct CinemaPlayerView: View {
                 if useAVPlayerMode, let p = avPlayer {
                     p.seek(to: CMTime(seconds: bounds.end, preferredTimescale: 600))
                 } else {
-                    mpvController.seekAbsolute(to: bounds.end)
+                    mpvController?.seekAbsolute(to: bounds.end)
                 }
                 triggerSubtitleLoadedToast("已自动跳过片头")
             } else if activeIntroEndSeconds != bounds.end {
@@ -1508,8 +1724,8 @@ struct CinemaPlayerView: View {
             }
         }
 
+        let total = activeDuration
         if let nextEp = nextEpisodeInQueue {
-            let total = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
             let outroStart = resolvedOutroStartSeconds(totalDuration: total)
             let remaining = total - seconds
             let wantUpNext = total > 180 && seconds >= outroStart && remaining > 0.5
@@ -1531,28 +1747,39 @@ struct CinemaPlayerView: View {
         }
 
         let now = CFAbsoluteTimeGetCurrent()
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
         NowPlayingManager.shared.updateProgress(
-            duration: knownDur,
+            duration: total,
             elapsed: seconds,
-            rate: useAVPlayerMode ? avRate : mpvController.playbackSpeed,
-            isPlaying: !paused
+            rate: useAVPlayerMode ? avRate : mpvPlaybackSpeed,
+            isPlaying: !paused,
+            ownerToken: sessionBox.nowPlayingOwnerToken
         )
 
-        guard !clock.isMenuOpen, seconds > 1, now - clock.lastProgressReport >= 12 else { return }
+        guard !clock.isMenuOpen,
+              sessionBox.lifecycle.canSendProgress,
+              emby.isCurrentSession(sessionBox.lifecycle.stamp),
+              seconds > 1,
+              now - clock.lastProgressReport >= 12 else { return }
         clock.lastProgressReport = now
-        emby.recordLocalPlaybackProgress(item: item, seconds: seconds, knownDuration: knownDur)
+        emby.recordLocalPlaybackProgress(item: item, seconds: seconds, knownDuration: total)
 
         let ticks = Int64(seconds * 10_000_000)
         let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
         let psId = resolvedStream?.playSessionId
+        let playMethod = sessionBox.activePlayMethod
+        let stamp = sessionBox.lifecycle.stamp
+        let gen = sessionBox.lifecycle.generation
         Task {
-            await emby.reportPlaybackProgress(
+            guard sessionBox.lifecycle.isCurrent(generation: gen, stamp: stamp),
+                  emby.isCurrentSession(stamp) else { return }
+            _ = await emby.reportPlaybackProgress(
                 itemId: item.Id,
                 mediaSourceId: msId,
                 playSessionId: psId,
                 positionTicks: ticks,
-                isPaused: paused
+                isPaused: paused,
+                playMethod: playMethod,
+                stamp: stamp
             )
         }
     }
@@ -1560,23 +1787,22 @@ struct CinemaPlayerView: View {
     private func closeAndSyncProgress() {
         emby.activeSessionHook = nil
         NSCursor.setHiddenUntilMouseMoves(false)
-        if isMiniPlayerBinding, let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
+        if isMiniPlayerBinding, let win = clock.playerWindow ?? NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
             isMiniPlayerBinding = false
             MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: true, restoreTrafficLightsVisible: true)
         } else {
             setWindowTrafficLightsVisible(true, animated: false)
         }
         let finalPos = activeCurrentTime
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
-        let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
-        let psId = resolvedStream?.playSessionId
+        let knownDur = activeDuration
+        let stopPayload = sessionBox.lifecycle.consumeStopIntent()
 
-        if finalPos > 2 {
+        if finalPos > 2 && emby.isCurrentSession(stopPayload?.stamp) {
             emby.recordLocalPlaybackProgress(item: item, seconds: finalPos, knownDuration: knownDur)
         }
 
         if enteredFullscreenInPlayer,
-           let win = NSApplication.shared.keyWindow,
+           let win = clock.playerWindow ?? NSApplication.shared.keyWindow,
            win.styleMask.contains(.fullScreen) {
             win.toggleFullScreen(nil)
         }
@@ -1585,15 +1811,18 @@ struct CinemaPlayerView: View {
         onClose()
 
         Task {
-            if hasReportedStart {
+            if let stopPayload, stopPayload.shouldReportStop, emby.isCurrentSession(stopPayload.stamp) {
                 await emby.reportPlaybackStopped(
-                    itemId: item.Id,
-                    mediaSourceId: msId,
-                    playSessionId: psId,
-                    positionTicks: Int64(max(finalPos, 0) * 10_000_000)
+                    itemId: stopPayload.itemId,
+                    mediaSourceId: stopPayload.mediaSourceId,
+                    playSessionId: stopPayload.playSessionId,
+                    positionTicks: Int64(max(finalPos, 0) * 10_000_000),
+                    stamp: stopPayload.stamp
                 )
             }
-            await emby.refreshContinueWatchingAfterPlayback()
+            if emby.isCurrentSession(stopPayload?.stamp) {
+                await emby.refreshContinueWatchingAfterPlayback()
+            }
         }
     }
 
@@ -1601,18 +1830,17 @@ struct CinemaPlayerView: View {
         MiniPlayerWindowCoordinator.isTransitioningEpisode = true
         emby.activeSessionHook = nil
         let finalPos = activeCurrentTime
-        let knownDur = mpvController.timeline.duration > 0 ? mpvController.timeline.duration : item.durationSeconds
-        let msId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
-        let psId = resolvedStream?.playSessionId
+        let knownDur = activeDuration
+        let stopPayload = sessionBox.lifecycle.consumeStopIntent()
 
-        if finalPos > 2 {
+        if finalPos > 2 && emby.isCurrentSession(stopPayload?.stamp) {
             emby.recordLocalPlaybackProgress(item: item, seconds: finalPos, knownDuration: knownDur)
         }
 
-        let currentSpeed = useAVPlayerMode ? avRate : mpvController.playbackSpeed
-        let currentAudioLang = mpvController.audioTracks.first(where: \.isSelected)?.lang
-        let currentSubOff = !useAVPlayerMode && mpvController.selectedSubtitleId == 0
-        let currentSubLang = mpvController.subtitleTracks.first(where: \.isSelected)?.lang
+        let currentSpeed = useAVPlayerMode ? avRate : mpvPlaybackSpeed
+        let currentAudioLang = mpvController?.audioTracks.first(where: \.isSelected)?.lang
+        let currentSubOff = !useAVPlayerMode && (mpvController?.selectedSubtitleId == 0)
+        let currentSubLang = mpvController?.subtitleTracks.first(where: \.isSelected)?.lang
 
         let validPreResolved: (detail: EmbyItem, stream: ResolvedPlaybackStream)? = {
             guard let pre = preResolvedNextCache,
@@ -1626,12 +1854,13 @@ struct CinemaPlayerView: View {
         teardownEngines()
 
         Task {
-            if hasReportedStart {
+            if let stopPayload, stopPayload.shouldReportStop, emby.isCurrentSession(stopPayload.stamp) {
                 await emby.reportPlaybackStopped(
-                    itemId: item.Id,
-                    mediaSourceId: msId,
-                    playSessionId: psId,
-                    positionTicks: Int64(max(finalPos, 0) * 10_000_000)
+                    itemId: stopPayload.itemId,
+                    mediaSourceId: stopPayload.mediaSourceId,
+                    playSessionId: stopPayload.playSessionId,
+                    positionTicks: Int64(max(finalPos, 0) * 10_000_000),
+                    stamp: stopPayload.stamp
                 )
             }
         }
@@ -1644,24 +1873,33 @@ struct CinemaPlayerView: View {
             inheritedSubLang: currentSubLang,
             inheritedSubDisabled: currentSubOff,
             preResolvedDetail: validPreResolved?.detail,
-            preResolvedStream: validPreResolved?.stream
+            preResolvedStream: validPreResolved?.stream,
+            sessionStamp: stopPayload?.stamp ?? emby.currentSessionStamp
         ))
     }
 
     private func preResolveNextEpisodeMetadataOnce(_ nextEp: EmbyItem) {
+        let gen = sessionBox.lifecycle.generation
+        let stamp = sessionBox.lifecycle.stamp
+        guard let stamp, emby.isCurrentSession(stamp) else { return }
         inFlightPreResolveNextId = nextEp.Id
         let useUniversal = !useAVPlayerMode
         let rememberedSig = nextEp.isEpisode ? seriesMemory.profile(for: nextEp.SeriesId)?.preferredVideoSpecSignature : nil
 
-        Task {
+        sessionBox.preResolveTask?.cancel()
+        sessionBox.preResolveTask = Task {
             let detail: EmbyItem
             if nextEp.MediaSources != nil {
                 detail = nextEp
-            } else if let fetched = await emby.fetchItemDetail(itemId: nextEp.Id) {
+            } else if let fetched = await emby.fetchItemDetail(itemId: nextEp.Id, stamp: stamp),
+                      !Task.isCancelled, emby.isCurrentSession(stamp) {
                 detail = fetched
             } else {
                 detail = nextEp
             }
+            guard !Task.isCancelled,
+                  sessionBox.lifecycle.isCurrent(generation: gen, stamp: stamp),
+                  emby.isCurrentSession(stamp) else { return }
 
             let chosenSourceId: String? = {
                 guard let sources = detail.MediaSources, !sources.isEmpty else { return nil }
@@ -1671,8 +1909,12 @@ struct CinemaPlayerView: View {
             if let stream = await emby.resolvePlaybackStream(
                 for: detail,
                 preferredMediaSourceId: chosenSourceId,
-                useUniversalEngine: useUniversal
-            ) {
+                useUniversalEngine: useUniversal,
+                stamp: stamp
+            ),
+               !Task.isCancelled,
+               sessionBox.lifecycle.isCurrent(generation: gen, stamp: stamp),
+               emby.isCurrentSession(stamp) {
                 self.preResolvedNextCache = (
                     itemId: nextEp.Id,
                     detail: detail,
@@ -1699,12 +1941,18 @@ struct CinemaPlayerView: View {
     }
 
     private func teardownEngines() {
+        sessionBox.hasShutdown = true
+        sessionBox.preResolveTask?.cancel()
+        sessionBox.preResolveTask = nil
+        sessionBox.reconnectTask?.cancel()
+        sessionBox.reconnectTask = nil
         emby.activeSessionHook = nil
-        NowPlayingManager.shared.deactivate()
+        NowPlayingManager.shared.deactivate(ownerToken: sessionBox.nowPlayingOwnerToken)
+        sessionBox.nowPlayingOwnerToken = nil
         sleepBlocker.release()
         trickplay.reset()
         cleanupAVPlayer()
-        mpvController.shutdown()
+        engineHolder.shutdownMPV()
     }
 
     private func openOnlineSubtitleDrawer() {
@@ -1723,7 +1971,7 @@ struct CinemaPlayerView: View {
         if useAVPlayerMode {
             externalCues = SubtitleParser.parse(utf8Content)
         } else {
-            mpvController.addExternalSubtitle(
+            mpvController?.addExternalSubtitle(
                 fileOrURL: localURL.path,
                 title: saved.displayTitle,
                 lang: saved.langCode
@@ -1768,7 +2016,7 @@ struct CinemaPlayerView: View {
             if useAVPlayerMode, let text = try? String(contentsOf: utf8URL, encoding: .utf8) {
                 externalCues = SubtitleParser.parse(text)
             } else {
-                mpvController.addExternalSubtitle(fileOrURL: utf8URL.path, title: "本地 · \(name)", lang: "chi")
+                mpvController?.addExternalSubtitle(fileOrURL: utf8URL.path, title: "本地 · \(name)", lang: "chi")
             }
             triggerSubtitleLoadedToast("已挂载本地字幕：\(name)")
         }
@@ -1813,7 +2061,7 @@ struct CinemaPlayerView: View {
             UserDefaults.standard.set(clamped, forKey: "emby_player_volume")
         } else {
             let clamped = min(max(newVol, 0), 130)
-            mpvController.setVolume(clamped)
+            mpvController?.setVolume(clamped)
         }
         if newVol > 5 {
             clock.preMuteVolume = newVol
@@ -1828,7 +2076,7 @@ struct CinemaPlayerView: View {
                 avVolume = 0
                 avPlayer?.volume = 0
             } else {
-                mpvController.setVolume(0)
+                mpvController?.setVolume(0)
             }
         } else {
             let restore = clock.preMuteVolume > 5 ? clock.preMuteVolume : 100
@@ -1871,7 +2119,7 @@ struct CinemaPlayerView: View {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 120_000_000)
             let now = CFAbsoluteTimeGetCurrent()
-            let videoReady = useAVPlayerMode || mpvController.hasFirstFrame
+            let videoReady = useAVPlayerMode || mpvHasFirstFrame
             let hasContextPill = (showUpNextPill && !dismissedUpNextPrompt && nextEpisodeInQueue != nil)
                 || (activeIntroEndSeconds != nil && !dismissedIntroSkip)
 
@@ -1938,8 +2186,8 @@ struct CinemaPlayerView: View {
     private func installKeyboardShortcuts() {
         mouseMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
             guard !clock.isMenuOpen,
-                  let win = event.window,
-                  win == (clock.canvasNSView?.window ?? NSApplication.shared.keyWindow) else {
+                  let hostWin = clock.playerWindow ?? clock.canvasNSView?.window ?? NSApplication.shared.keyWindow,
+                  event.window === hostWin else {
                 return event
             }
             let pt = event.locationInWindow
@@ -1956,8 +2204,8 @@ struct CinemaPlayerView: View {
         }
 
         scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            guard let win = event.window,
-                  win == (clock.canvasNSView?.window ?? NSApplication.shared.keyWindow) else {
+            guard let hostWin = clock.playerWindow ?? clock.canvasNSView?.window ?? NSApplication.shared.keyWindow,
+                  event.window === hostWin else {
                 return event
             }
             if (showEpisodeDrawer || showSubtitleSearchDrawer), let nsView = clock.canvasNSView {
@@ -1981,6 +2229,10 @@ struct CinemaPlayerView: View {
         }
 
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let hostWin = clock.playerWindow ?? clock.canvasNSView?.window ?? NSApplication.shared.keyWindow,
+                  event.window === hostWin else {
+                return event
+            }
             if event.window?.firstResponder is NSText {
                 if event.keyCode == 53 {
                     event.window?.makeFirstResponder(nil)
@@ -2007,14 +2259,14 @@ struct CinemaPlayerView: View {
                 return event
 
             case 8: // C (Cycle Subtitle Track)
-                if !useAVPlayerMode && cleanMods.isEmpty {
-                    let result = mpvController.cycleSubtitleTrack()
+                if !useAVPlayerMode, let mpv = mpvController, cleanMods.isEmpty {
+                    let result = mpv.cycleSubtitleTrack()
                     if item.isEpisode, let sid = item.SeriesId {
                         seriesMemory.update(for: sid) {
                             if let tr = result.selectedTrack {
                                 $0.isSubDisabled = false
                                 if !tr.lang.isEmpty { $0.preferredSubLang = tr.lang }
-                            } else if mpvController.selectedSubtitleId == 0 {
+                            } else if mpv.selectedSubtitleId == 0 {
                                 $0.isSubDisabled = true
                             }
                         }
@@ -2038,7 +2290,7 @@ struct CinemaPlayerView: View {
                         avIsPlaying = false
                         avPlayer?.currentItem?.step(byCount: -1)
                     } else {
-                        mpvController.stepFrame(forward: false)
+                        mpvController?.stepFrame(forward: false)
                     }
                     wakeFullHUD()
                     triggerSubtitleLoadedToast("逐帧后退")
@@ -2053,7 +2305,7 @@ struct CinemaPlayerView: View {
                         avIsPlaying = false
                         avPlayer?.currentItem?.step(byCount: 1)
                     } else {
-                        mpvController.stepFrame(forward: true)
+                        mpvController?.stepFrame(forward: true)
                     }
                     wakeFullHUD()
                     triggerSubtitleLoadedToast("逐帧前进")
@@ -2062,19 +2314,19 @@ struct CinemaPlayerView: View {
                 return event
 
             case 6: // Z (Subtitle Sync Earlier: -0.1s, or Shift+Z = -0.5s)
-                if !useAVPlayerMode && cleanMods.subtracting(.shift).isEmpty {
+                if !useAVPlayerMode, let mpv = mpvController, cleanMods.subtracting(.shift).isEmpty {
                     let step = cleanMods.contains(.shift) ? -0.5 : -0.1
-                    mpvController.adjustSubtitleDelay(by: step)
-                    triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpvController.subtitleDelay))
+                    mpv.adjustSubtitleDelay(by: step)
+                    triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpv.subtitleDelay))
                     return nil
                 }
                 return event
 
             case 7: // X (Subtitle Sync Later: +0.1s, or Shift+X = +0.5s)
-                if !useAVPlayerMode && cleanMods.subtracting(.shift).isEmpty {
+                if !useAVPlayerMode, let mpv = mpvController, cleanMods.subtracting(.shift).isEmpty {
                     let step = cleanMods.contains(.shift) ? 0.5 : 0.1
-                    mpvController.adjustSubtitleDelay(by: step)
-                    triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpvController.subtitleDelay))
+                    mpv.adjustSubtitleDelay(by: step)
+                    triggerSubtitleLoadedToast(String(format: "字幕同步：%+.1fs", mpv.subtitleDelay))
                     return nil
                 }
                 return event
@@ -2084,7 +2336,7 @@ struct CinemaPlayerView: View {
                 if useAVPlayerMode {
                     if avIsPlaying { avPlayer?.pause() } else { avPlayer?.play() }
                 } else {
-                    mpvController.togglePlayPause()
+                    mpvController?.togglePlayPause()
                 }
                 return nil
 
@@ -2094,7 +2346,7 @@ struct CinemaPlayerView: View {
                     let t = max(p.currentTime().seconds - 10, 0)
                     p.seek(to: CMTime(seconds: t, preferredTimescale: 600))
                 } else {
-                    mpvController.seekRelative(by: -10)
+                    mpvController?.seekRelative(by: -10)
                 }
                 return nil
 
@@ -2102,7 +2354,7 @@ struct CinemaPlayerView: View {
                 if !event.isARepeat {
                     clock.isRightArrowDown = true
                     clock.didEnterHoldFastForward = false
-                    clock.preHoldSpeed = useAVPlayerMode ? avRate : mpvController.playbackSpeed
+                    clock.preHoldSpeed = useAVPlayerMode ? avRate : mpvPlaybackSpeed
                 } else if clock.isRightArrowDown && !clock.didEnterHoldFastForward {
                     clock.didEnterHoldFastForward = true
                     let boostSpeed = max(clock.preHoldSpeed, 2.0)
@@ -2110,7 +2362,7 @@ struct CinemaPlayerView: View {
                         avRate = boostSpeed
                         avPlayer?.rate = Float(boostSpeed)
                     } else {
-                        mpvController.setSpeed(boostSpeed)
+                        mpvController?.setSpeed(boostSpeed)
                     }
                     withAnimation(.easeOut(duration: 0.14)) {
                         isHoldingFastForward = true
@@ -2146,14 +2398,14 @@ struct CinemaPlayerView: View {
 
             case 53: // Esc
                 if showSubtitleSearchDrawer {
-                    NSApplication.shared.keyWindow?.makeFirstResponder(nil)
+                    hostWin.makeFirstResponder(nil)
                     withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
                 } else if showEpisodeDrawer {
                     withAnimation(.easeOut(duration: 0.2)) { showEpisodeDrawer = false }
                 } else if isMiniPlayerBinding {
                     toggleMiniPlayerMode()
-                } else if let win = NSApplication.shared.keyWindow, win.styleMask.contains(.fullScreen) {
-                    win.toggleFullScreen(nil)
+                } else if hostWin.styleMask.contains(.fullScreen) {
+                    hostWin.toggleFullScreen(nil)
                 } else {
                     closeAndSyncProgress()
                 }
@@ -2165,6 +2417,13 @@ struct CinemaPlayerView: View {
         }
 
         keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { event in
+            guard let hostWin = clock.playerWindow ?? clock.canvasNSView?.window ?? NSApplication.shared.keyWindow,
+                  event.window === hostWin else {
+                return event
+            }
+            if event.window?.firstResponder is NSText {
+                return event
+            }
             if event.keyCode == 124 && clock.isRightArrowDown {
                 clock.isRightArrowDown = false
                 if clock.didEnterHoldFastForward {
@@ -2174,7 +2433,7 @@ struct CinemaPlayerView: View {
                         avRate = restore
                         avPlayer?.rate = Float(restore)
                     } else {
-                        mpvController.setSpeed(restore)
+                        mpvController?.setSpeed(restore)
                     }
                     withAnimation(.easeOut(duration: 0.16)) {
                         isHoldingFastForward = false
@@ -2185,7 +2444,7 @@ struct CinemaPlayerView: View {
                         let t = p.currentTime().seconds + 10
                         p.seek(to: CMTime(seconds: t, preferredTimescale: 600))
                     } else {
-                        mpvController.seekRelative(by: 10)
+                        mpvController?.seekRelative(by: 10)
                     }
                 }
                 return nil

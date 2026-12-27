@@ -20,6 +20,10 @@ struct MediaDetailView: View {
     @ViewState private var isLoadingEpisodes = false
     @ViewState private var isLoadingCollection = false
     @ViewState private var isSeriesLinkHovered = false
+    @ViewState private var episodesRequestGen: UInt64 = 0
+    @ViewState private var seasonActionTask: Task<Void, Never>? = nil
+    @ViewState private var statusBannerText: String? = nil
+    @ViewState private var statusBannerIsError: Bool = false
 
     // Pre-Playback Selectors (Video Source, Audio, Subtitle & Saved Online Subtitles)
     @ObservedObject private var subtitleService = OnlineSubtitleService.shared
@@ -188,8 +192,22 @@ struct MediaDetailView: View {
             .padding(.bottom, 64)
         }
         .ignoresSafeArea(edges: .top)
-        .task(id: initialItem.Id) {
+        .task(id: "\(emby.activeProfileId ?? "")|\(initialItem.Id)") {
             await loadFullDetails()
+        }
+        .onDisappear {
+            seasonActionTask?.cancel()
+            seasonActionTask = nil
+        }
+        .onChange(of: emby.activeProfileId) { _, _ in
+            seasonActionTask?.cancel()
+            seasonActionTask = nil
+            episodesRequestGen &+= 1
+            episodes = []
+            seasons = []
+            collectionItems = []
+            similarItems = []
+            statusBannerText = nil
         }
         .onReceive(emby.$localPlaybackSnapshots) { _ in
             self.item = emby.overlayLiveUserData(on: self.item)
@@ -316,7 +334,9 @@ struct MediaDetailView: View {
                                     onOpenParentSeries(seriesId)
                                 } else {
                                     Task {
-                                        if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                        let stamp = emby.currentSessionStamp
+                                        if let series = await emby.fetchItemDetail(itemId: seriesId, stamp: stamp),
+                                           emby.isCurrentSession(stamp) {
                                             onOpenItem(series)
                                         }
                                     }
@@ -466,9 +486,10 @@ struct MediaDetailView: View {
                                                 mediaSourceId: activeMediaSource?.Id,
                                                 preferredAudioStreamIndex: selectedAudioIndex,
                                                 preferredSubtitleStreamIndex: chosenSaved != nil ? nil : selectedSubtitleIndex,
-                                                preferredLocalSubtitlePath: chosenSaved.map { subtitleService.localFileURL(for: $0, itemId: targetEp.Id).path },
+                                                preferredLocalSubtitlePath: chosenSaved.flatMap { subtitleService.localFileURL(for: $0, itemId: targetEp.Id, profileId: emby.activeProfileId)?.path },
                                                 preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
-                                                episodeQueue: episodes
+                                                episodeQueue: episodes,
+                                                sessionStamp: emby.currentSessionStamp
                                             ))
                                         }
                                     )
@@ -622,7 +643,7 @@ struct MediaDetailView: View {
                     }
 
                     // 3. Subtitle Track Selector (Includes Saved Online Subtitles + Pre-Playback Online Search!)
-                    let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id)
+                    let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id, profileId: emby.activeProfileId)
                     if !availableSources.isEmpty || !subtitleStreams.isEmpty || !savedSubs.isEmpty {
                         let currentSubTitle: String = {
                             if selectedSubtitleIndex == -1 { return "关闭字幕" }
@@ -659,7 +680,7 @@ struct MediaDetailView: View {
                             ) {
                                 selectedSubtitleIndex = -1
                                 selectedSavedSubtitleId = nil
-                                subtitleService.markSelectedSavedSubtitle(id: nil, for: streamTargetItem.Id)
+                                subtitleService.markSelectedSavedSubtitle(id: nil, for: streamTargetItem.Id, profileId: emby.activeProfileId)
                             }
 
                             if !savedSubs.isEmpty {
@@ -676,7 +697,7 @@ struct MediaDetailView: View {
                                     ) {
                                         selectedSubtitleIndex = nil
                                         selectedSavedSubtitleId = saved.id
-                                        subtitleService.markSelectedSavedSubtitle(id: saved.id, for: streamTargetItem.Id)
+                                        subtitleService.markSelectedSavedSubtitle(id: saved.id, for: streamTargetItem.Id, profileId: emby.activeProfileId)
                                     }
                                 }
                             }
@@ -695,7 +716,7 @@ struct MediaDetailView: View {
                                     ) {
                                         selectedSavedSubtitleId = nil
                                         selectedSubtitleIndex = sub.Index
-                                        subtitleService.markSelectedSavedSubtitle(id: nil, for: streamTargetItem.Id)
+                                        subtitleService.markSelectedSavedSubtitle(id: nil, for: streamTargetItem.Id, profileId: emby.activeProfileId)
                                     }
                                 }
                             }
@@ -900,14 +921,16 @@ struct MediaDetailView: View {
                                 )
                                 .contextMenu {
                                     Button {
-                                        Task {
+                                        seasonActionTask?.cancel()
+                                        seasonActionTask = Task {
                                             await markWholeSeasonPlayed(seriesId: seriesId, season: season, played: true)
                                         }
                                     } label: {
                                         Label("标记\(season.Name)为已观看", systemImage: "checkmark.circle")
                                     }
                                     Button {
-                                        Task {
+                                        seasonActionTask?.cancel()
+                                        seasonActionTask = Task {
                                             await markWholeSeasonPlayed(seriesId: seriesId, season: season, played: false)
                                         }
                                     } label: {
@@ -951,7 +974,8 @@ struct MediaDetailView: View {
                             checked: allCurrentPlayed,
                             symbolName: "checkmark.circle"
                         ) {
-                            Task {
+                            seasonActionTask?.cancel()
+                            seasonActionTask = Task {
                                 await markWholeSeasonPlayed(seriesId: seriesId, season: currentSeasonObj, played: true)
                             }
                         }
@@ -960,7 +984,8 @@ struct MediaDetailView: View {
                             checked: false,
                             symbolName: "eye.slash"
                         ) {
-                            Task {
+                            seasonActionTask?.cancel()
+                            seasonActionTask = Task {
                                 await markWholeSeasonPlayed(seriesId: seriesId, season: currentSeasonObj, played: false)
                             }
                         }
@@ -968,6 +993,32 @@ struct MediaDetailView: View {
                 }
             }
             .padding(.horizontal, 44)
+
+            if let banner = statusBannerText {
+                HStack(spacing: 8) {
+                    Image(systemName: statusBannerIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12.5))
+                    Text(banner)
+                        .font(.system(size: 12.5, weight: .medium))
+                    Spacer()
+                    Button {
+                        statusBannerText = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .foregroundStyle(statusBannerIsError ? Color(red: 1.0, green: 0.72, blue: 0.65) : .white.opacity(0.9))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(statusBannerIsError ? Color.red.opacity(0.18) : Color.white.opacity(0.09))
+                )
+                .padding(.horizontal, 44)
+            }
 
             if isLoadingEpisodes {
                 HStack {
@@ -1060,7 +1111,7 @@ struct MediaDetailView: View {
     // MARK: - Helpers
 
     private var selectedSavedSubtitle: SavedLocalSubtitle? {
-        let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id)
+        let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id, profileId: emby.activeProfileId)
         guard selectedSubtitleIndex != -1, !savedSubs.isEmpty else { return nil }
         if let wantedId = selectedSavedSubtitleId,
            let match = savedSubs.first(where: { $0.id == wantedId }) {
@@ -1080,10 +1131,11 @@ struct MediaDetailView: View {
             mediaSourceId: activeMediaSource?.Id,
             preferredAudioStreamIndex: selectedAudioIndex,
             preferredSubtitleStreamIndex: chosenSaved != nil ? nil : selectedSubtitleIndex,
-            preferredLocalSubtitlePath: chosenSaved.map { subtitleService.localFileURL(for: $0, itemId: item.Id).path },
+            preferredLocalSubtitlePath: chosenSaved.flatMap { subtitleService.localFileURL(for: $0, itemId: item.Id, profileId: emby.activeProfileId)?.path },
             preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
             startFromBeginning: fromBeginning,
-            episodeQueue: movieSeriesQueue
+            episodeQueue: movieSeriesQueue,
+            sessionStamp: emby.currentSessionStamp
         ))
     }
 
@@ -1098,7 +1150,7 @@ struct MediaDetailView: View {
         let streams = src.MediaStreams ?? []
         selectedAudioIndex = streams.first(where: { $0.Type == "Audio" && $0.IsDefault == true })?.Index
             ?? streams.first(where: { $0.Type == "Audio" })?.Index
-        let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id)
+        let savedSubs = subtitleService.savedSubtitles(for: streamTargetItem.Id, profileId: emby.activeProfileId)
         if let defSaved = savedSubs.first(where: \.isSelectedDefault) {
             selectedSavedSubtitleId = defSaved.id
             selectedSubtitleIndex = nil
@@ -1110,7 +1162,10 @@ struct MediaDetailView: View {
     }
 
     private func loadFullDetails() async {
-        if let full = await emby.fetchItemDetail(itemId: initialItem.Id) {
+        guard let stamp = emby.currentSessionStamp else { return }
+        statusBannerText = nil
+        if let full = await emby.fetchItemDetail(itemId: initialItem.Id, stamp: stamp) {
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
             self.item = full
             if let sources = full.MediaSources, !sources.isEmpty {
                 let rememberedSig = SeriesPlaybackMemoryStore.shared.profile(for: activeSeriesId)?.preferredVideoSpecSignature
@@ -1118,10 +1173,16 @@ struct MediaDetailView: View {
                 self.selectedMediaSourceId = chosen.Id
                 syncDefaultTracks(for: chosen)
             }
+        } else if !Task.isCancelled && emby.isCurrentSession(stamp) {
+            statusBannerIsError = true
+            statusBannerText = "未能获取最新影片详情，当前显示为缓存信息"
         }
 
+        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+
         if item.isSeries {
-            let fetchedSeasons = await emby.fetchSeasons(seriesId: item.Id)
+            let fetchedSeasons = await emby.fetchSeasons(seriesId: item.Id, stamp: stamp)
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
             self.seasons = fetchedSeasons
             if let firstRegular = fetchedSeasons.first(where: { ($0.IndexNumber ?? 1) > 0 }) ?? fetchedSeasons.first {
                 self.selectedSeasonId = firstRegular.Id
@@ -1131,7 +1192,8 @@ struct MediaDetailView: View {
             }
             syncDefaultTracksForActiveSource()
         } else if item.isEpisode, let seriesId = item.SeriesId {
-            let fetchedSeasons = await emby.fetchSeasons(seriesId: seriesId)
+            let fetchedSeasons = await emby.fetchSeasons(seriesId: seriesId, stamp: stamp)
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
             self.seasons = fetchedSeasons
             let targetSeason = item.SeasonId ?? fetchedSeasons.first?.Id
             self.selectedSeasonId = targetSeason
@@ -1139,15 +1201,20 @@ struct MediaDetailView: View {
         } else if item.isBoxSet {
             isLoadingCollection = true
             self.collectionSectionTitle = "合集收录作品"
-            self.collectionItems = await emby.fetchCollectionItems(boxSetId: item.Id)
+            let fetchedCollection = await emby.fetchCollectionItems(boxSetId: item.Id, stamp: stamp)
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+            self.collectionItems = fetchedCollection
             isLoadingCollection = false
         }
 
+        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+
         let simTargetId = (item.isEpisode ? item.SeriesId : item.Id) ?? item.Id
         if item.isMovie {
-            async let simTask = emby.fetchSimilar(itemId: simTargetId)
+            async let simTask = emby.fetchSimilar(itemId: simTargetId, stamp: stamp)
             async let seriesTask = emby.fetchMovieSeriesCollection(for: item)
             let (fetchedSimilar, franchise) = await (simTask, seriesTask)
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
             if let franchise, franchise.items.count >= 2 {
                 self.collectionSectionTitle = franchise.title
                 self.collectionItems = franchise.items
@@ -1158,34 +1225,67 @@ struct MediaDetailView: View {
                 self.similarItems = fetchedSimilar
             }
         } else {
-            self.similarItems = await emby.fetchSimilar(itemId: simTargetId)
+            let fetchedSimilar = await emby.fetchSimilar(itemId: simTargetId, stamp: stamp)
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+            self.similarItems = fetchedSimilar
         }
     }
 
     private func loadEpisodes(seriesId: String, seasonId: String?) async {
+        episodesRequestGen &+= 1
+        let gen = episodesRequestGen
+        guard let stamp = emby.currentSessionStamp else { return }
         isLoadingEpisodes = true
-        self.episodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: seasonId)
+        let outcome = await emby.fetchEpisodesResult(seriesId: seriesId, seasonId: seasonId, stamp: stamp)
+        guard !Task.isCancelled, gen == episodesRequestGen, emby.isCurrentSession(stamp) else { return }
+        if let failure = outcome.failure, !failure.isCancellation {
+            statusBannerIsError = true
+            statusBannerText = failure.userMessage.isEmpty ? "加载分集列表失败" : failure.userMessage
+        } else {
+            self.episodes = outcome.items
+        }
         isLoadingEpisodes = false
     }
 
     private func markWholeSeasonPlayed(seriesId: String, season: EmbyItem?, played: Bool) async {
+        guard let stamp = emby.currentSessionStamp else { return }
         let targetSeasonId = season?.Id ?? selectedSeasonId
         let targetEpisodes: [EmbyItem]
         if targetSeasonId == selectedSeasonId && !episodes.isEmpty {
             targetEpisodes = episodes
         } else {
-            targetEpisodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: targetSeasonId)
+            let outcome = await emby.fetchEpisodesResult(seriesId: seriesId, seasonId: targetSeasonId, stamp: stamp)
+            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+            targetEpisodes = outcome.items
         }
         let epIds = targetEpisodes.map(\.Id)
-        _ = await emby.setSeasonPlayed(
+        let result = await emby.setSeasonPlayed(
             seasonId: targetSeasonId,
             episodeIds: epIds,
-            played: played
+            played: played,
+            expectedStamp: stamp
         )
-        if targetSeasonId == selectedSeasonId {
-            self.episodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: selectedSeasonId)
+        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+
+        if result.isTotalFailure {
+            statusBannerIsError = true
+            statusBannerText = "更新整季观看状态失败，已恢复原状态"
+        } else if result.isPartialSuccess {
+            statusBannerIsError = true
+            statusBannerText = "部分剧集同步失败（成功 \(result.succeededIds.count) 集，失败 \(result.failedIds.count) 集），失败项已回滚"
+        } else {
+            statusBannerIsError = false
+            statusBannerText = played ? "已标记本季全部 \(result.succeededIds.count) 集为已观看" : "已标记本季全部 \(result.succeededIds.count) 集为未观看"
         }
-        if let refreshed = await emby.fetchItemDetail(itemId: item.Id) {
+
+        if targetSeasonId == selectedSeasonId {
+            let refreshedEps = await emby.fetchEpisodesResult(seriesId: seriesId, seasonId: selectedSeasonId, stamp: stamp)
+            if !Task.isCancelled && emby.isCurrentSession(stamp) && refreshedEps.failure == nil {
+                self.episodes = refreshedEps.items
+            }
+        }
+        if let refreshed = await emby.fetchItemDetail(itemId: item.Id, stamp: stamp),
+           !Task.isCancelled && emby.isCurrentSession(stamp) {
             self.item = refreshed
         }
     }
@@ -1407,6 +1507,8 @@ private struct SeasonPillButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -1440,6 +1542,7 @@ private struct DetailCircleToggleButton: View {
         .animation(.spring(response: 0.22, dampingFraction: 0.8), value: isHovered)
         .onHover { isHovered = $0 }
         .help(helpText)
+        .accessibilityLabel(helpText)
     }
 }
 
@@ -1505,5 +1608,6 @@ private struct CastMemberCardButton: View {
         .onHover { isHovered = $0 }
         .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isHovered)
         .help(canOpenFilmography ? "查看 \(person.Name) 的馆藏作品" : person.Name)
+        .accessibilityLabel(person.Role.map { "\(person.Name)，饰 \($0)" } ?? person.Name)
     }
 }
