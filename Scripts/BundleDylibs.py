@@ -14,7 +14,12 @@ import sys
 from collections import deque
 
 SYSTEM_PREFIXES = ("/System/", "/usr/lib/")
-SEARCH_DIRS = ["/opt/homebrew/lib", "/opt/homebrew/opt/mpv/lib", "/usr/local/lib"]
+HOMEBREW_PREFIX = os.environ.get("HOMEBREW_PREFIX", "/opt/homebrew")
+SEARCH_DIRS = [
+    os.path.join(HOMEBREW_PREFIX, "lib"),
+    os.path.join(HOMEBREW_PREFIX, "opt/mpv/lib"),
+    "/usr/local/lib",
+]
 
 
 def run_out(cmd):
@@ -100,6 +105,11 @@ def main():
     # Map binary_in_bundle_or_real -> list of (raw_dep_string, target_basename)
     queue = deque()
 
+    # Prefer Lutra's embedded windowless MoltenVK libmpv.2.dylib when built via Scripts/BuildMoltenVKLibmpv.sh
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    embedded_mpv_cand = os.path.join(project_root, ".build", "embedded-mpv", "lib", "libmpv.2.dylib")
+    embedded_mpv_real = os.path.realpath(embedded_mpv_cand) if os.path.exists(embedded_mpv_cand) else None
+
     # Seed with main executable
     main_rpaths = parse_rpaths(main_bin)
     main_rewrites = []
@@ -107,6 +117,9 @@ def main():
         real = resolve_dep(dep, os.path.dirname(main_bin), main_rpaths)
         if real:
             base = os.path.basename(real)
+            if base.startswith("libmpv.") and embedded_mpv_real:
+                real = embedded_mpv_real
+                base = os.path.basename(real)
             main_rewrites.append((dep, base))
             if base not in bundled:
                 bundled[base] = real
@@ -114,8 +127,8 @@ def main():
 
     # Also seed dynamically loaded Vulkan-on-Metal driver (libMoltenVK.dylib) for libplacebo vo=gpu-next
     for mvk_cand in (
-        "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
-        "/opt/homebrew/lib/libMoltenVK.dylib",
+        os.path.join(HOMEBREW_PREFIX, "opt/molten-vk/lib/libMoltenVK.dylib"),
+        os.path.join(HOMEBREW_PREFIX, "lib/libMoltenVK.dylib"),
         "/usr/local/opt/molten-vk/lib/libMoltenVK.dylib",
         "/usr/local/lib/libMoltenVK.dylib",
     ):
@@ -201,6 +214,42 @@ def main():
         sys.exit(1)
 
     print(f"   Verified 0 external Homebrew dependencies across {len(all_targets)} Mach-O binaries.")
+
+    # Audit LC_BUILD_VERSION minos across main executable and all bundled dylibs
+    def parse_minos(binary_path):
+        out = run_out(["otool", "-l", binary_path])
+        lines = out.splitlines()
+        for i, line in enumerate(lines):
+            if "LC_BUILD_VERSION" in line:
+                for j in range(i + 1, min(i + 8, len(lines))):
+                    m = re.match(r"^\s*minos\s+(\d+(?:\.\d+)*)", lines[j])
+                    if m:
+                        return m.group(1)
+        return None
+
+    def ver_tuple(v):
+        return tuple(int(p) for p in v.split("."))
+
+    main_minos = parse_minos(main_bin) or "unknown"
+    higher_dylibs = []
+    max_minos = main_minos if main_minos != "unknown" else "0.0"
+    for target in all_targets[1:]:
+        dm = parse_minos(target)
+        if dm:
+            if ver_tuple(dm) > ver_tuple(max_minos):
+                max_minos = dm
+            if main_minos != "unknown" and ver_tuple(dm) > ver_tuple(main_minos):
+                higher_dylibs.append((os.path.basename(target), dm))
+    if higher_dylibs:
+        sample = ", ".join(f"{n} ({v})" for n, v in sorted(higher_dylibs, key=lambda x: ver_tuple(x[1]), reverse=True)[:5])
+        print(
+            f"   WARNING [minos]: main binary minos={main_minos}, but {len(higher_dylibs)} bundled dylib(s) require up to macOS {max_minos} (e.g. {sample}).",
+            file=sys.stderr,
+        )
+        if "--strict-minos" in sys.argv:
+            sys.exit(2)
+    else:
+        print(f"   Verified minos consistency: main={main_minos}, max bundled dylib={max_minos}.")
 
 
 if __name__ == "__main__":

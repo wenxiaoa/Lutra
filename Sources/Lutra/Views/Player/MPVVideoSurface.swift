@@ -247,8 +247,15 @@ final class MPVHostView: NSView {
 // MARK: - Background MPV Engine Worker
 
 private final class MPVAsyncEngine {
+    /// Dedicated retained callback box so `mpv_set_wakeup_callback` can NEVER dereference a freed engine.
+    private final class WakeupContext {
+        weak var engine: MPVAsyncEngine?
+        init(engine: MPVAsyncEngine) { self.engine = engine }
+    }
+
     private let queue = DispatchQueue(label: "com.embytv.mpv.engine", qos: .userInitiated)
     private var mpv: OpaquePointer?
+    private var wakeupContextPtr: UnsafeMutableRawPointer?
     private var retainedBridge: CMPVRenderBridge?
     private var isShuttingDown = false
     private var lastTimePublish: CFAbsoluteTime = 0
@@ -314,13 +321,14 @@ private final class MPVAsyncEngine {
         self.mpv = handle
 
         if useMetalVulkan && metalWid != 0 {
-            // Native Apple Metal (CAMetalLayer + MoltenVK + libplacebo vo=gpu-next):
-            // Unlocks zero-copy VK_EXT_metal_objects, VK_EXT_hdr_metadata, and full Dolby Vision Profile 5/8 dynamic RPU reshaping!
+            // Native Apple Metal (CAMetalLayer + MoltenVK + libplacebo vo=gpu-next via embedded 'moltenvk' --wid context):
+            // Unlocks zero-copy VK_EXT_metal_objects, VK_EXT_hdr_metadata, and full Dolby Vision Profile 5/8 dynamic RPU reshaping
+            // strictly inside our own CAMetalLayer (never 'macvk', which spawns a standalone mpv NSWindow!).
             var widVal = metalWid
             mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
             setOption(handle, "vo", "gpu-next")
             setOption(handle, "gpu-api", "vulkan")
-            setOption(handle, "gpu-context", "macvk")
+            setOption(handle, "gpu-context", "moltenvk")
             setOption(handle, "tone-mapping", "spline")
             setOption(handle, "hdr-compute-peak", "yes")
         } else {
@@ -384,12 +392,14 @@ private final class MPVAsyncEngine {
         mpv_observe_property(handle, 18, "sub-text-ass", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 19, "vo-configured", MPV_FORMAT_FLAG)
 
-        let retainedSelf = Unmanaged.passUnretained(self).toOpaque()
+        let box = WakeupContext(engine: self)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        self.wakeupContextPtr = boxPtr
         mpv_set_wakeup_callback(handle, { ctx in
             guard let ctx else { return }
-            let engine = Unmanaged<MPVAsyncEngine>.fromOpaque(ctx).takeUnretainedValue()
-            engine.scheduleDrainEvents()
-        }, retainedSelf)
+            let wakeupBox = Unmanaged<WakeupContext>.fromOpaque(ctx).takeUnretainedValue()
+            wakeupBox.engine?.scheduleDrainEvents()
+        }, boxPtr)
 
         let readyCB = onReadyForRenderContext
         DispatchQueue.main.async {
@@ -472,15 +482,21 @@ private final class MPVAsyncEngine {
     }
 
     func shutdown() {
-        queue.async { [weak self] in
-            guard let self, !self.isShuttingDown else { return }
+        // Strongly retain `self` until wakeup callback deregistration, mpv_terminate_destroy,
+        // WakeupContext release, and CAMetalLayer bridge release ALL complete in exact order.
+        queue.async { [self] in
+            guard !self.isShuttingDown else { return }
             self.isShuttingDown = true
             if let handle = self.mpv {
                 mpv_set_wakeup_callback(handle, nil, nil)
                 mpv_terminate_destroy(handle)
                 self.mpv = nil
             }
-            // Release CAMetalLayer bridge AFTER mpv_terminate_destroy finishes tearing down MoltenVK swapchain!
+            if let ptr = self.wakeupContextPtr {
+                self.wakeupContextPtr = nil
+                let box = Unmanaged<WakeupContext>.fromOpaque(ptr).takeRetainedValue()
+                box.engine = nil
+            }
             self.retainedBridge = nil
         }
     }

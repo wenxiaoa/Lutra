@@ -3,14 +3,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+HOMEBREW_PREFIX="${HOMEBREW_PREFIX:-/opt/homebrew}"
+export HOMEBREW_PREFIX
+export PATH="${HOMEBREW_PREFIX}/bin:/usr/local/bin:$PATH"
+
 APP_NAME="Lutra"
-VERSION="${LUTRA_VERSION:-1.3.0}"
-BUILD_NUM="${LUTRA_BUILD:-14}"
+VERSION="${LUTRA_VERSION:-1.3.1}"
+BUILD_NUM="${LUTRA_BUILD:-15}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 DMG_PATH="dist/${APP_NAME}-${VERSION}-arm64.dmg"
+
+chmod +x Scripts/BuildMoltenVKLibmpv.sh
+./Scripts/BuildMoltenVKLibmpv.sh
 
 echo "==> 1/6 Building ${APP_NAME} ${VERSION} (Release arm64)..."
 swift build -c release
@@ -23,7 +30,11 @@ cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
 echo "==> 3/6 Bundling self-contained libmpv + MoltenVK Frameworks closure..."
-python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}"
+if [[ "${LUTRA_STRICT_MINOS:-0}" == "1" ]]; then
+    python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}" --strict-minos
+else
+    python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}"
+fi
 mkdir -p "${RESOURCES_DIR}/vulkan/icd.d"
 cat > "${RESOURCES_DIR}/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
 {
