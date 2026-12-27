@@ -1,4 +1,5 @@
 import CoreFoundation
+import CryptoKit
 import Foundation
 
 // MARK: - Multi-Source Online Subtitle Search, UTF-8 Normalizer & Per-Item Persistence
@@ -72,10 +73,12 @@ final class OnlineSubtitleService: ObservableObject {
     private let rootDirectory: URL
 
     private init() {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 10
-        cfg.timeoutIntervalForResource = 18
-        self.urlSession = URLSession(configuration: cfg)
+        self.urlSession = NetworkSessionFactory.makeEphemeralSession(
+            timeout: 10,
+            resourceTimeout: 18,
+            maxConnectionsPerHost: 4,
+            userAgent: Self.browserUA
+        )
 
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -85,20 +88,24 @@ final class OnlineSubtitleService: ObservableObject {
         try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
     }
 
-    // MARK: - Optional Assrt Token Management (Hardware Keychain)
+    // MARK: - Optional Assrt Token Management (Hardware Keychain with real OSStatus)
 
     var assrtToken: String {
         KeychainStore.readToken(for: Self.assrtKeychainAccount) ?? ""
     }
 
-    func updateAssrtToken(_ raw: String) {
+    @discardableResult
+    func updateAssrtToken(_ raw: String) -> KeychainWriteResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result: KeychainWriteResult
         if trimmed.isEmpty {
-            KeychainStore.deleteToken(for: Self.assrtKeychainAccount)
+            let status = KeychainStore.deleteTokenResult(for: Self.assrtKeychainAccount)
+            result = (status == errSecSuccess || status == errSecItemNotFound) ? .success : .failure(status)
         } else {
-            KeychainStore.saveToken(trimmed, for: Self.assrtKeychainAccount)
+            result = KeychainStore.saveTokenResult(trimmed, for: Self.assrtKeychainAccount)
         }
         revision &+= 1
+        return result
     }
 
     // MARK: - Default Query Builder
@@ -126,6 +133,7 @@ final class OnlineSubtitleService: ObservableObject {
         customQuery: String?,
         emby: EmbyService
     ) async -> [OnlineSubtitleCandidate] {
+        let stamp = emby.currentSessionStamp
         let trimmedCustom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let defaultQ = Self.defaultQuery(for: item)
         let isDefaultSearch = trimmedCustom.isEmpty || trimmedCustom.caseInsensitiveCompare(defaultQ) == .orderedSame
@@ -133,8 +141,9 @@ final class OnlineSubtitleService: ObservableObject {
         // Fetch parent Series metadata if this is an episode so we get Series IMDb ID + English OriginalTitle!
         var parentSeries: EmbyItem? = nil
         if item.isEpisode, let seriesId = item.SeriesId, !seriesId.isEmpty {
-            parentSeries = await emby.fetchItemDetail(itemId: seriesId)
+            parentSeries = await emby.fetchItemDetail(itemId: seriesId, stamp: stamp)
         }
+        if let stamp, !emby.isCurrentSession(stamp) { return [] }
 
         // Build deduplicated Thunder keyword queries
         var thunderQueries: [String] = []
@@ -204,6 +213,7 @@ final class OnlineSubtitleService: ObservableObject {
             : []
 
         let (thunderRes, openSubRes, assrtRes, embyRes) = await (thunderTask, openSubTask, assrtTask, embyRemoteTask)
+        if let stamp, !emby.isCurrentSession(stamp) { return [] }
 
         var seenKeys = Set<String>()
         var merged: [OnlineSubtitleCandidate] = []
@@ -597,17 +607,28 @@ final class OnlineSubtitleService: ObservableObject {
         targetDurationSeconds: Double = 0,
         emby: EmbyService
     ) async throws -> (saved: SavedLocalSubtitle, localURL: URL, utf8Content: String, qualityWarning: String?) {
+        let stamp = emby.currentSessionStamp
+        guard let profileId = stamp?.profileId else {
+            throw NSError(domain: "LutraSubtitle", code: -10, userInfo: [NSLocalizedDescriptionKey: "当前未登录有效账号"])
+        }
+        let serverOrigin = emby.activeServerOriginURL
+
         switch candidate.delivery {
         case .directURL(let urlString):
-            guard let url = URL(string: urlString) else {
-                throw NSError(domain: "LutraSubtitle", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效的字幕下载地址"])
+            guard let url = URL(string: urlString),
+                  NetworkSessionFactory.isAllowedDownloadURL(url, allowedOrigin: serverOrigin) else {
+                throw NSError(domain: "LutraSubtitle", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效或不安全的字幕下载地址"])
             }
-            let (rawBytes, suggestedExt) = try await fetchSubtitleBytes(from: url, fallbackExt: candidate.formatExt)
+            let (rawBytes, suggestedExt) = try await fetchSubtitleBytes(from: url, fallbackExt: candidate.formatExt, allowedOrigin: serverOrigin)
+            guard emby.isCurrentSession(stamp) else {
+                throw CancellationError()
+            }
             return try persistSubtitleBytes(
                 rawBytes,
                 ext: suggestedExt,
                 candidate: candidate,
                 itemId: item.Id,
+                profileId: profileId,
                 targetDurationSeconds: targetDurationSeconds
             )
 
@@ -630,49 +651,59 @@ final class OnlineSubtitleService: ObservableObject {
             let detail = try JSONDecoder().decode(AssrtDetailResponse.self, from: detailData)
             let subDetail = detail.sub?.subs?.first
 
-            // Prefer direct .ass/.srt entry inside filelist if available
             if let fileEntries = subDetail?.filelist,
                let bestEntry = fileEntries.first(where: {
                    let lower = ($0.f ?? "").lowercased()
                    return lower.hasSuffix(".ass") || lower.hasSuffix(".srt") || lower.hasSuffix(".ssa") || lower.hasSuffix(".vtt")
                }),
                let directStr = bestEntry.url,
-               let directURL = URL(string: directStr) {
+               let directURL = URL(string: directStr),
+               NetworkSessionFactory.isAllowedDownloadURL(directURL, allowedOrigin: serverOrigin) {
                 let ext = Self.normalizedFormat(URL(fileURLWithPath: bestEntry.f ?? "").pathExtension)
-                let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: directURL, fallbackExt: ext)
-                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, targetDurationSeconds: targetDurationSeconds)
+                let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: directURL, fallbackExt: ext, allowedOrigin: serverOrigin)
+                guard emby.isCurrentSession(stamp) else { throw CancellationError() }
+                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, profileId: profileId, targetDurationSeconds: targetDurationSeconds)
             }
 
-            if let archiveStr = subDetail?.url, let archiveURL = URL(string: archiveStr) {
-                let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: archiveURL, fallbackExt: candidate.formatExt)
-                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, targetDurationSeconds: targetDurationSeconds)
+            if let archiveStr = subDetail?.url,
+               let archiveURL = URL(string: archiveStr),
+               NetworkSessionFactory.isAllowedDownloadURL(archiveURL, allowedOrigin: serverOrigin) {
+                let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: archiveURL, fallbackExt: candidate.formatExt, allowedOrigin: serverOrigin)
+                guard emby.isCurrentSession(stamp) else { throw CancellationError() }
+                return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, profileId: profileId, targetDurationSeconds: targetDurationSeconds)
             }
             throw NSError(domain: "LutraSubtitle", code: -4, userInfo: [NSLocalizedDescriptionKey: "未找到可下载的字幕文件链接"])
 
         case .embyServerRemote(let subtitleId):
-            let beforeDetail = await emby.fetchItemDetail(itemId: item.Id)
+            let beforeDetail = await emby.fetchItemDetail(itemId: item.Id, stamp: stamp)
             let existingIndices = Set((beforeDetail?.MediaSources?.first?.MediaStreams ?? []).map(\.Index))
-            let ok = await emby.downloadServerRemoteSubtitle(itemId: item.Id, subtitleId: subtitleId)
+            let ok = await emby.downloadServerRemoteSubtitle(itemId: item.Id, subtitleId: subtitleId, stamp: stamp)
             guard ok else {
                 throw NSError(domain: "LutraSubtitle", code: -5, userInfo: [NSLocalizedDescriptionKey: "服务端下载远程字幕失败"])
             }
             try? await Task.sleep(nanoseconds: 500_000_000)
-            if let refreshed = await emby.fetchItemDetail(itemId: item.Id),
+            guard emby.isCurrentSession(stamp) else { throw CancellationError() }
+            if let refreshed = await emby.fetchItemDetail(itemId: item.Id, stamp: stamp),
                let ms = refreshed.MediaSources?.first,
                let streams = ms.MediaStreams {
                 let targetSub = streams.first(where: { $0.Type == "Subtitle" && !existingIndices.contains($0.Index) })
                     ?? streams.last(where: { $0.Type == "Subtitle" && $0.IsExternal == true })
                 if let sub = targetSub,
-                   let streamURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
-                    let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: streamURL, fallbackExt: candidate.formatExt)
-                    return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, targetDurationSeconds: targetDurationSeconds)
+                   let streamURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub),
+                   NetworkSessionFactory.isAllowedDownloadURL(streamURL, allowedOrigin: serverOrigin) {
+                    let (rawBytes, finalExt) = try await fetchSubtitleBytes(from: streamURL, fallbackExt: candidate.formatExt, allowedOrigin: serverOrigin)
+                    guard emby.isCurrentSession(stamp) else { throw CancellationError() }
+                    return try persistSubtitleBytes(rawBytes, ext: finalExt, candidate: candidate, itemId: item.Id, profileId: profileId, targetDurationSeconds: targetDurationSeconds)
                 }
             }
             throw NSError(domain: "LutraSubtitle", code: -6, userInfo: [NSLocalizedDescriptionKey: "服务端已保存字幕，但未能读取字幕流"])
         }
     }
 
-    private func fetchSubtitleBytes(from url: URL, fallbackExt: String) async throws -> (Data, String) {
+    private func fetchSubtitleBytes(from url: URL, fallbackExt: String, allowedOrigin: URL?) async throws -> (Data, String) {
+        guard NetworkSessionFactory.isAllowedDownloadURL(url, allowedOrigin: allowedOrigin) else {
+            throw NSError(domain: "LutraSubtitle", code: -9, userInfo: [NSLocalizedDescriptionKey: "字幕下载地址未通过安全校验"])
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = 14
         req.setValue(Self.browserUA, forHTTPHeaderField: "User-Agent")
@@ -683,15 +714,22 @@ final class OnlineSubtitleService: ObservableObject {
         guard data.count > 16 else {
             throw NSError(domain: "LutraSubtitle", code: -7, userInfo: [NSLocalizedDescriptionKey: "下载到的字幕内容为空"])
         }
+        guard data.count <= ZipArchiveExtractor.maxArchiveBytes else {
+            throw ZipExtractionError.archiveTooLarge
+        }
 
-        // Automatically unpack ZIP archives (PK\x03\x04) using macOS built-in /usr/bin/ditto
+        // Safely unpack ZIP archives (PK\x03\x04) in-memory with strict path, symlink, entry-count & size-bomb limits
         if data.count > 4, data[0] == 0x50, data[1] == 0x4B, data[2] == 0x03, data[3] == 0x04 {
-            if let unpacked = Self.extractSubtitleFromZipData(data) {
-                return unpacked
-            }
+            let unpacked = try ZipArchiveExtractor.extractBestSubtitle(from: data)
+            return (unpacked.data, unpacked.ext)
         }
 
         return (data, fallbackExt)
+    }
+
+    nonisolated static func stableFileStem(for identifier: String) -> String {
+        let digest = SHA256.hash(data: Data(identifier.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     private func persistSubtitleBytes(
@@ -699,6 +737,7 @@ final class OnlineSubtitleService: ObservableObject {
         ext: String,
         candidate: OnlineSubtitleCandidate,
         itemId: String,
+        profileId: String,
         targetDurationSeconds: Double
     ) throws -> (saved: SavedLocalSubtitle, localURL: URL, utf8Content: String, qualityWarning: String?) {
         guard let utf8String = Self.decodeSubtitleBytesToUTF8(rawData),
@@ -706,7 +745,6 @@ final class OnlineSubtitleService: ObservableObject {
             throw NSError(domain: "LutraSubtitle", code: -8, userInfo: [NSLocalizedDescriptionKey: "无法解析字幕文本编码"])
         }
 
-        // Non-blocking quality inspection to flag incomplete crowd fragments (e.g. starting at 50:56)
         let coverage = SubtitleParser.inspectTimelineCoverage(utf8String)
         let warning: String? = {
             if coverage.cueCount == 0 {
@@ -723,7 +761,6 @@ final class OnlineSubtitleService: ObservableObject {
             return nil
         }()
 
-        // Detect actual format from content so .ass disguised as .srt gets proper ASS handling in libmpv!
         let actualExt: String = {
             if utf8String.contains("[Script Info]") || utf8String.contains("\nDialogue:") {
                 return "ass"
@@ -734,10 +771,10 @@ final class OnlineSubtitleService: ObservableObject {
             return Self.normalizedFormat(ext)
         }()
 
-        let itemDir = directoryForItem(itemId)
+        let itemDir = directoryForItem(itemId, profileId: profileId)
         try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
 
-        let safeHash = String(abs(candidate.id.hashValue))
+        let safeHash = Self.stableFileStem(for: candidate.id)
         let fileName = "sub_\(safeHash).\(actualExt)"
         let fileURL = itemDir.appendingPathComponent(fileName)
         try Data(utf8String.utf8).write(to: fileURL, options: .atomic)
@@ -754,23 +791,24 @@ final class OnlineSubtitleService: ObservableObject {
             isSelectedDefault: true
         )
 
-        var list = savedSubtitles(for: itemId).map { existing -> SavedLocalSubtitle in
+        var list = savedSubtitles(for: itemId, profileId: profileId).map { existing -> SavedLocalSubtitle in
             var copy = existing
             copy.isSelectedDefault = false
             return copy
         }
         list.removeAll { $0.id == entry.id || $0.fileName == entry.fileName }
         list.insert(entry, at: 0)
-        saveManifest(list, for: itemId)
+        saveManifest(list, for: itemId, profileId: profileId)
         revision &+= 1
 
         return (entry, fileURL, utf8String, warning)
     }
 
-    // MARK: - Saved Subtitles Lookup & Selection Persistence
+    // MARK: - Profile-Scoped Saved Subtitles Lookup & Selection Persistence
 
-    func savedSubtitles(for itemId: String) -> [SavedLocalSubtitle] {
-        let itemDir = directoryForItem(itemId)
+    func savedSubtitles(for itemId: String, profileId: String?) -> [SavedLocalSubtitle] {
+        guard let profileId, !profileId.isEmpty else { return [] }
+        let itemDir = directoryForItem(itemId, profileId: profileId)
         let manifestURL = itemDir.appendingPathComponent("manifest.json")
         guard let data = try? Data(contentsOf: manifestURL),
               let decoded = try? JSONDecoder().decode([SavedLocalSubtitle].self, from: data) else {
@@ -781,17 +819,25 @@ final class OnlineSubtitleService: ObservableObject {
         }
     }
 
-    func localFileURL(for saved: SavedLocalSubtitle, itemId: String) -> URL {
-        directoryForItem(itemId).appendingPathComponent(saved.fileName)
+    func localFileURL(for saved: SavedLocalSubtitle, itemId: String, profileId: String?) -> URL? {
+        guard let profileId, !profileId.isEmpty else { return nil }
+        return directoryForItem(itemId, profileId: profileId).appendingPathComponent(saved.fileName)
     }
 
-    func markSelectedSavedSubtitle(id: String?, for itemId: String) {
-        var list = savedSubtitles(for: itemId)
+    func markSelectedSavedSubtitle(id: String?, for itemId: String, profileId: String?) {
+        guard let profileId, !profileId.isEmpty else { return }
+        var list = savedSubtitles(for: itemId, profileId: profileId)
         guard !list.isEmpty else { return }
         for i in list.indices {
             list[i].isSelectedDefault = (list[i].id == id)
         }
-        saveManifest(list, for: itemId)
+        saveManifest(list, for: itemId, profileId: profileId)
+        revision &+= 1
+    }
+
+    func deleteData(forProfile profileId: String) {
+        let dir = directoryForProfile(profileId)
+        try? FileManager.default.removeItem(at: dir)
         revision &+= 1
     }
 
@@ -816,13 +862,21 @@ final class OnlineSubtitleService: ObservableObject {
         revision &+= 1
     }
 
-    private func directoryForItem(_ itemId: String) -> URL {
-        let safe = itemId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
-        return rootDirectory.appendingPathComponent(safe.isEmpty ? "default" : safe, isDirectory: true)
+    private func directoryForProfile(_ profileId: String) -> URL {
+        let encoded = Data(profileId.utf8).base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "=", with: "")
+        return rootDirectory.appendingPathComponent("p_\(encoded)", isDirectory: true)
     }
 
-    private func saveManifest(_ list: [SavedLocalSubtitle], for itemId: String) {
-        let manifestURL = directoryForItem(itemId).appendingPathComponent("manifest.json")
+    private func directoryForItem(_ itemId: String, profileId: String) -> URL {
+        let safe = itemId.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+        return directoryForProfile(profileId).appendingPathComponent(safe.isEmpty ? "default" : safe, isDirectory: true)
+    }
+
+    private func saveManifest(_ list: [SavedLocalSubtitle], for itemId: String, profileId: String) {
+        let manifestURL = directoryForItem(itemId, profileId: profileId).appendingPathComponent("manifest.json")
         if let data = try? JSONEncoder().encode(list) {
             try? data.write(to: manifestURL, options: .atomic)
         }
@@ -890,41 +944,7 @@ final class OnlineSubtitleService: ObservableObject {
         return String(data: data, encoding: .isoLatin1)
     }
 
-    private nonisolated static func extractSubtitleFromZipData(_ zipData: Data) -> (Data, String)? {
-        let fm = FileManager.default
-        let workDir = fm.temporaryDirectory.appendingPathComponent("lutra_zip_\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: workDir) }
-        guard (try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)) != nil else { return nil }
-
-        let zipPath = workDir.appendingPathComponent("archive.zip")
-        guard (try? zipData.write(to: zipPath)) != nil else { return nil }
-
-        let unpackDir = workDir.appendingPathComponent("out", isDirectory: true)
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        proc.arguments = ["-x", "-k", zipPath.path, unpackDir.path]
-        guard (try? proc.run()) != nil else { return nil }
-        proc.waitUntilExit()
-
-        guard let enumerator = fm.enumerator(at: unpackDir, includingPropertiesForKeys: nil) else { return nil }
-        var candidates: [URL] = []
-        for case let fileURL as URL in enumerator {
-            let ext = fileURL.pathExtension.lowercased()
-            if ["ass", "ssa", "srt", "vtt"].contains(ext) {
-                candidates.append(fileURL)
-            }
-        }
-        // Prefer .ass over .srt when both exist in a fansub pack
-        candidates.sort { a, b in
-            let aAss = ["ass", "ssa"].contains(a.pathExtension.lowercased())
-            let bAss = ["ass", "ssa"].contains(b.pathExtension.lowercased())
-            if aAss != bAss { return aAss }
-            return a.lastPathComponent.count < b.lastPathComponent.count
-        }
-        guard let chosen = candidates.first,
-              let bytes = try? Data(contentsOf: chosen) else { return nil }
-        return (bytes, normalizedFormat(chosen.pathExtension))
-    }
+    // Removed insecure /usr/bin/ditto helper — ZIP extraction now uses ZipArchiveExtractor in-memory.
 
     // MARK: - Formatting & Classification Helpers
 

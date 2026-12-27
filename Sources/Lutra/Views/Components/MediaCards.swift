@@ -137,9 +137,10 @@ struct UpNextWideCard: View {
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
+                let stamp = emby.currentSessionStamp
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled else { return }
-                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
+                guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id, stamp: stamp)
             }
 
             VStack(alignment: .leading, spacing: 2.5) {
@@ -157,6 +158,11 @@ struct UpNextWideCard: View {
             .contentShape(Rectangle())
             .onTapGesture(perform: onOpenDetail)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.displayTitle)，\(item.upNextSubtitle)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text("查看详情"), onOpenDetail)
+        .accessibilityAction(named: Text(!effectivePlayed && liveItem.resumeSeconds > 15 ? "继续播放" : "立即播放"), onPlay)
         .contextMenu {
             MediaItemContextMenu(
                 item: item,
@@ -327,11 +333,17 @@ struct LandscapeShowcaseCard: View {
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
+                let stamp = emby.currentSessionStamp
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled else { return }
-                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
+                guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id, stamp: stamp)
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.Name)，\(secondaryMetaLine)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text("查看详情"), onSelect)
+        .accessibilityAction(named: Text("立即播放"), onPlayDirect)
         .contextMenu {
             MediaItemContextMenu(
                 item: item,
@@ -542,9 +554,10 @@ struct PosterCardView: View {
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
+                let stamp = emby.currentSessionStamp
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled else { return }
-                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
+                guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id, stamp: stamp)
             }
 
             // Fixed-Height Crisp Typography Footer (Guaranteed Baseline Alignment Across Row!)
@@ -561,6 +574,11 @@ struct PosterCardView: View {
             }
             .frame(width: width, height: 35, alignment: .topLeading)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.Name)，\(posterSubtitle)")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(named: Text("查看详情"), onSelect)
+        .accessibilityAction(named: Text("立即播放"), onPlayDirect)
         .contextMenu {
             MediaItemContextMenu(
                 item: item,

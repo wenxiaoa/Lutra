@@ -209,11 +209,15 @@ struct EpisodeQuickDrawer: View {
 
 struct TopRightPlaybackInfoCard: View {
     let sourceFileName: String
+    var playMethod: EmbyPlayMethod? = nil
     let modeDescription: String
     let specBadges: [String]
     @ObservedObject var timeline: MPVTimelineState
 
     private var cleanConnectionLabel: String {
+        if let playMethod {
+            return playMethod.badgeLabel
+        }
         if modeDescription.localizedCaseInsensitiveContains("HLS") {
             return "HLS"
         }

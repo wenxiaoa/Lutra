@@ -9,9 +9,10 @@ struct ResolvedPlaybackStream {
     let playSessionId: String?
     let mediaSource: EmbyMediaSource?
     let allMediaSources: [EmbyMediaSource]
-    let modeDescription: String // e.g. "原画直连 Direct Play"
+    let playMethod: EmbyPlayMethod
+    let modeDescription: String
     let isHLS: Bool
-    let proxyURL: String?       // Auto-detected macOS system HTTP proxy if applicable
+    let proxyURL: String?
 }
 
 enum PlayerEnginePreference: String, CaseIterable, Identifiable {
@@ -40,7 +41,10 @@ final class EmbyService: ObservableObject {
     @Published var accessToken: String = ""
     @Published var userId: String = ""
 
-    // Saved server profiles (with Terminus backup lines)
+    // Monotonic session epoch incremented on every profile switch, re-auth, or logout (`A -> B -> A` safe!)
+    @Published private(set) var sessionEpoch: UInt64 = 0
+
+    // Saved server profiles (with Terminus backup lines; accessTokens live ONLY in Keychain!)
     @Published var savedServers: [SavedServerProfile] = []
     @Published var activeProfileId: String?
 
@@ -56,8 +60,15 @@ final class EmbyService: ObservableObject {
     @Published var isAuthenticating = false
     @Published var errorMessage: String?
 
-    // Zero-latency local playback progress cache + library/favorites customization revision counters
-    @Published var localPlaybackSnapshots: [String: (seconds: Double, duration: Double, updatedAt: Date)] = [:]
+    // Local playback progress cache + library/favorites customization revision counters
+    struct LocalPlaybackSnapshot: Equatable {
+        let seconds: Double
+        let duration: Double
+        var updatedAt: Date
+        var serverConfirmed: Bool
+    }
+
+    @Published var localPlaybackSnapshots: [String: LocalPlaybackSnapshot] = [:]
     @Published var libraryPrefsRevision: Int = 0
     @Published var favoritesRevision: Int = 0
     @Published var cachedFavoriteItems: [EmbyItem] = []
@@ -69,33 +80,51 @@ final class EmbyService: ObservableObject {
     var explicitlyUnplayedIds: Set<String> = []
     var verifiedUserDataIds: Set<String> = []
     var inFlightUserDataProbeIds: Set<String> = []
+    var itemUserDataMutationSeq: [String: UInt64] = [:]
     var pendingViewportProbeIds: [String] = []
     var viewportProbeWorkerTask: Task<Void, Never>? = nil
     var movieDetailMemoryCache: [String: EmbyItem] = [:]
     var franchiseCollectionCache: [String: (title: String, items: [EmbyItem])] = [:]
 
+    // Serial snapshot writer to prevent older disk writes from overwriting newer state or resurrecting deleted profiles
+    let snapshotWriteQueue = DispatchQueue(label: "com.local.lutra.homeSnapshotWriter", qos: .utility)
+
     // Graceful Cmd+Q termination hook for active playback session
     struct ActivePlaybackSessionHook {
+        let stamp: SessionStamp?
         let item: EmbyItem
         let mediaSourceId: String?
         let playSessionId: String?
+        let playMethod: EmbyPlayMethod
         let hasReportedStart: () -> Bool
         let currentPositionProvider: () -> (seconds: Double, duration: Double)
+        let consumeStopIntent: () -> PlayerSessionLifecycle.StopPayload?
         let engineShutdown: () -> Void
     }
     var activeSessionHook: ActivePlaybackSessionHook?
 
     // Preferences
     @Published var enginePreference: PlayerEnginePreference {
-        didSet { UserDefaults.standard.set(enginePreference.rawValue, forKey: "emby_engine_pref") }
+        didSet { defaults.set(enginePreference.rawValue, forKey: "emby_engine_pref") }
     }
 
     let deviceId: String
+    let defaults: UserDefaults
     let session: URLSession
     let standardItemFields = "Overview,OriginalTitle,ProviderIds,Chapters,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
 
     var isLoggedIn: Bool {
-        !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty
+        !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty && activeProfileId != nil
+    }
+
+    var currentSessionStamp: SessionStamp? {
+        guard isLoggedIn, let pid = activeProfileId else { return nil }
+        return SessionStamp(profileId: pid, epoch: sessionEpoch)
+    }
+
+    func isCurrentSession(_ stamp: SessionStamp?) -> Bool {
+        guard let stamp, let current = currentSessionStamp else { return false }
+        return stamp == current
     }
 
     var activeProfile: SavedServerProfile? {
@@ -103,31 +132,42 @@ final class EmbyService: ObservableObject {
         return savedServers.first(where: { $0.id == id })
     }
 
-    init() {
-        Self.migrateLegacyDefaultsIfNeeded()
+    var activeServerOriginURL: URL? {
+        URL(string: cleanBaseURL)
+    }
 
-        if let savedDevice = UserDefaults.standard.string(forKey: "emby_device_id"), !savedDevice.isEmpty {
+    init(defaults: UserDefaults = .standard, customSession: URLSession? = nil, autoLoadProfiles: Bool = true) {
+        self.defaults = defaults
+        if autoLoadProfiles && defaults === UserDefaults.standard {
+            Self.migrateLegacyDefaultsIfNeeded()
+        }
+
+        if let savedDevice = defaults.string(forKey: "emby_device_id"), !savedDevice.isEmpty {
             self.deviceId = savedDevice
         } else {
             let newId = UUID().uuidString.lowercased()
-            UserDefaults.standard.set(newId, forKey: "emby_device_id")
+            defaults.set(newId, forKey: "emby_device_id")
             self.deviceId = newId
         }
 
-        self.enginePreference = PlayerEnginePreference(rawValue: UserDefaults.standard.string(forKey: "emby_engine_pref") ?? "") ?? .universalMetal
+        self.enginePreference = PlayerEnginePreference(rawValue: defaults.string(forKey: "emby_engine_pref") ?? "") ?? .universalMetal
 
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 25
-        config.httpMaximumConnectionsPerHost = 4 // Gentle request rate for Terminus firewall protection
-        config.httpAdditionalHeaders = [
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
-        ]
-        self.session = URLSession(configuration: config)
+        if let customSession {
+            self.session = customSession
+        } else {
+            self.session = NetworkSessionFactory.makeDefaultSession(
+                timeout: 25,
+                maxConnectionsPerHost: 4,
+                userAgent: ClientIdentity.userAgent
+            )
+        }
 
-        loadSavedProfiles()
+        if autoLoadProfiles {
+            loadSavedProfiles()
+        }
     }
 
-    // MARK: - Profile Persistence & Backup Line Management
+    // MARK: - Profile Persistence & Backup Line Management (Keychain-Only Credentials)
 
     private static func migrateLegacyDefaultsIfNeeded() {
         let current = UserDefaults.standard
@@ -143,63 +183,96 @@ final class EmbyService: ObservableObject {
     }
 
     private func loadSavedProfiles() {
-        var didMigratePlaintextTokens = false
-        if let data = UserDefaults.standard.data(forKey: "emby_saved_profiles_v1"),
+        var didScrubLegacyPlaintext = false
+        var lastKeychainWarning: String? = nil
+
+        if let data = defaults.data(forKey: "emby_saved_profiles_v1"),
            var decoded = try? JSONDecoder().decode([SavedServerProfile].self, from: data) {
             for idx in decoded.indices {
                 let pid = decoded[idx].id
-                if let kcToken = KeychainStore.readToken(for: pid), !kcToken.isEmpty {
-                    if !decoded[idx].accessToken.isEmpty {
-                        didMigratePlaintextTokens = true
-                    }
+                let legacyPlaintext = decoded[idx].accessToken
+                if !legacyPlaintext.isEmpty {
+                    didScrubLegacyPlaintext = true
+                }
+                switch KeychainStore.readTokenResult(for: pid) {
+                case .found(let kcToken):
                     decoded[idx].accessToken = kcToken
-                } else if !decoded[idx].accessToken.isEmpty {
-                    if KeychainStore.saveToken(decoded[idx].accessToken, for: pid) {
-                        didMigratePlaintextTokens = true
+                case .notFound:
+                    if !legacyPlaintext.isEmpty {
+                        let saveRes = KeychainStore.saveTokenResult(legacyPlaintext, for: pid)
+                        if !saveRes.isSuccess {
+                            lastKeychainWarning = saveRes.errorDescription
+                            decoded[idx].accessToken = ""
+                        }
+                    } else {
+                        decoded[idx].accessToken = ""
                     }
+                case .failure(let status):
+                    lastKeychainWarning = KeychainStore.describeStatus(status)
+                    decoded[idx].accessToken = ""
                 }
             }
             self.savedServers = decoded
         }
 
-        if didMigratePlaintextTokens {
-            persistProfiles()
+        if didScrubLegacyPlaintext {
+            _ = persistProfiles(saveTokensToKeychain: false)
         }
 
-        let lastActiveId = UserDefaults.standard.string(forKey: "emby_active_profile_id")
+        let lastActiveId = defaults.string(forKey: "emby_active_profile_id")
         if let id = lastActiveId, let prof = savedServers.first(where: { $0.id == id }) {
-            applyProfile(prof)
-        } else if let first = savedServers.first {
+            if !prof.accessToken.isEmpty {
+                applyProfile(prof)
+            } else {
+                self.errorMessage = lastKeychainWarning ?? "无法从系统钥匙串读取已保存的登录凭据，请重新登录"
+            }
+        } else if let first = savedServers.first, lastActiveId != nil, !first.accessToken.isEmpty {
             applyProfile(first)
         }
     }
 
-    private func persistProfiles() {
+    @discardableResult
+    private func persistProfiles(saveTokensToKeychain: Bool = true) -> Bool {
+        var allKeychainOK = true
         var scrubbedForDefaults: [SavedServerProfile] = []
         scrubbedForDefaults.reserveCapacity(savedServers.count)
 
         for prof in savedServers {
-            var copy = prof
-            if !prof.accessToken.isEmpty {
-                if KeychainStore.saveToken(prof.accessToken, for: prof.id) {
-                    copy.accessToken = ""
+            if saveTokensToKeychain && !prof.accessToken.isEmpty {
+                let res = KeychainStore.saveTokenResult(prof.accessToken, for: prof.id)
+                if !res.isSuccess {
+                    allKeychainOK = false
+                    self.errorMessage = "无法将登录凭据安全写入系统钥匙串：\(res.errorDescription ?? "")"
                 }
-            } else if KeychainStore.readToken(for: prof.id) != nil {
-                copy.accessToken = ""
             }
+            // NEVER write plaintext accessToken to UserDefaults!
+            var copy = prof
+            copy.accessToken = ""
             scrubbedForDefaults.append(copy)
         }
 
         if let data = try? JSONEncoder().encode(scrubbedForDefaults) {
-            UserDefaults.standard.set(data, forKey: "emby_saved_profiles_v1")
+            defaults.set(data, forKey: "emby_saved_profiles_v1")
         }
-        UserDefaults.standard.set(activeProfileId, forKey: "emby_active_profile_id")
+        if let activeProfileId {
+            defaults.set(activeProfileId, forKey: "emby_active_profile_id")
+        } else {
+            defaults.removeObject(forKey: "emby_active_profile_id")
+        }
+        return allKeychainOK
     }
 
     func applyProfile(_ profile: SavedServerProfile) {
-        let resolvedToken = !profile.accessToken.isEmpty
-            ? profile.accessToken
-            : (KeychainStore.readToken(for: profile.id) ?? "")
+        let resolvedToken: String = {
+            if !profile.accessToken.isEmpty { return profile.accessToken }
+            if case .found(let tok) = KeychainStore.readTokenResult(for: profile.id) {
+                return tok
+            }
+            return ""
+        }()
+
+        resetVolatileSessionState()
+        self.sessionEpoch &+= 1
         self.activeProfileId = profile.id
         self.serverURL = profile.activeURL
         self.apiPrefix = profile.apiPrefix
@@ -207,21 +280,49 @@ final class EmbyService: ObservableObject {
         self.userId = profile.userId
         self.username = profile.username
         self.accessToken = resolvedToken
-        if let idx = savedServers.firstIndex(where: { $0.id == profile.id }), savedServers[idx].accessToken != resolvedToken {
+        if resolvedToken.isEmpty {
+            self.errorMessage = "该账号的登录凭据不可用或已失效，请重新登录"
+        }
+
+        if let idx = savedServers.firstIndex(where: { $0.id == profile.id }),
+           savedServers[idx].accessToken != resolvedToken {
             savedServers[idx].accessToken = resolvedToken
         }
+
+        SeriesPlaybackMemoryStore.shared.switchProfile(to: profile.id)
+        ImagePipeline.shared.resetMemoryForAccountSwitch()
+        loadKnownUserDataSets(for: profile.id)
+        _ = persistProfiles()
+        loadCachedHomeSnapshot(for: profile.id)
+    }
+
+    private func resetVolatileSessionState() {
+        viewportProbeWorkerTask?.cancel()
+        viewportProbeWorkerTask = nil
+        pendingViewportProbeIds.removeAll()
+        activeSessionHook = nil
+        isLoadingHome = false
+        errorMessage = nil
+
+        libraries = []
+        resumeItems = []
+        nextUpItems = []
+        latestMovies = []
+        latestShows = []
+        librarySections = []
+        cachedFavoriteItems = []
+
+        localPlaybackSnapshots.removeAll()
+        favoriteItemIds.removeAll()
+        playedItemIds.removeAll()
         explicitlyUnfavoritedIds.removeAll()
         explicitlyUnplayedIds.removeAll()
         verifiedUserDataIds.removeAll()
         inFlightUserDataProbeIds.removeAll()
-        viewportProbeWorkerTask?.cancel()
-        viewportProbeWorkerTask = nil
-        pendingViewportProbeIds.removeAll()
+        itemUserDataMutationSeq.removeAll()
         movieDetailMemoryCache.removeAll()
         franchiseCollectionCache.removeAll()
-        loadKnownUserDataSets(for: profile.id)
-        persistProfiles()
-        loadCachedHomeSnapshot(for: profile.id)
+        Self.clearWikidataSeriesMemo()
     }
 
     // MARK: - Local SWR Home Snapshot Cache (< 15ms Cold Launch)
@@ -270,7 +371,8 @@ final class EmbyService: ObservableObject {
     }
 
     func persistCurrentHomeSnapshot(for profileId: String) {
-        guard let url = Self.homeSnapshotFileURL(for: profileId) else { return }
+        guard savedServers.contains(where: { $0.id == profileId }),
+              let url = Self.homeSnapshotFileURL(for: profileId) else { return }
         let snapshot = HomeSnapshotCache(
             libraries: libraries,
             resumeItems: resumeItems,
@@ -280,16 +382,17 @@ final class EmbyService: ObservableObject {
             sections: librarySections.map { CachedLibraryShelf(library: $0.library, items: $0.items) },
             savedAt: Date()
         )
-        Task.detached(priority: .utility) {
-            if let encoded = try? JSONEncoder().encode(snapshot) {
-                try? encoded.write(to: url, options: .atomic)
-            }
+        guard let encoded = try? JSONEncoder().encode(snapshot) else { return }
+        snapshotWriteQueue.async {
+            try? encoded.write(to: url, options: .atomic)
         }
     }
 
-    private static func deleteCachedHomeSnapshot(for profileId: String) {
+    private func deleteCachedHomeSnapshot(for profileId: String) {
         guard let url = Self.homeSnapshotFileURL(for: profileId) else { return }
-        try? FileManager.default.removeItem(at: url)
+        snapshotWriteQueue.async {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     // MARK: - Graceful App Termination Flush (Cmd + Q Safe Progress Sync)
@@ -298,9 +401,10 @@ final class EmbyService: ObservableObject {
         guard let hook = activeSessionHook else { return }
         activeSessionHook = nil
 
+        let stopPayload = hook.consumeStopIntent()
         let (finalPos, knownDur) = hook.currentPositionProvider()
-        if finalPos > 2 {
-            recordLocalPlaybackProgress(item: hook.item, seconds: finalPos, knownDuration: knownDur)
+        if finalPos > 2 && isCurrentSession(hook.stamp) {
+            recordLocalPlaybackProgress(item: hook.item, seconds: finalPos, knownDuration: knownDur, serverConfirmed: false)
             if let pid = activeProfileId, let url = Self.homeSnapshotFileURL(for: pid) {
                 let snapshot = HomeSnapshotCache(
                     libraries: libraries,
@@ -312,16 +416,19 @@ final class EmbyService: ObservableObject {
                     savedAt: Date()
                 )
                 if let encoded = try? JSONEncoder().encode(snapshot) {
-                    try? encoded.write(to: url, options: .atomic)
+                    snapshotWriteQueue.sync {
+                        try? encoded.write(to: url, options: .atomic)
+                    }
                 }
             }
         }
 
-        let didStart = hook.hasReportedStart()
+        let didStart = (stopPayload?.shouldReportStop ?? hook.hasReportedStart())
         hook.engineShutdown()
 
-        guard didStart else { return }
-        let stopTicks = Int64(max(finalPos, 0) * 10_000_000)
+        guard didStart, stopPayload != nil else { return }
+        let stopTicks = Int64(min(max(finalPos, 0), 864_000) * 10_000_000)
+        let capturedStamp = hook.stamp
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor [weak self] in
@@ -329,7 +436,8 @@ final class EmbyService: ObservableObject {
                     itemId: hook.item.Id,
                     mediaSourceId: hook.mediaSourceId,
                     playSessionId: hook.playSessionId,
-                    positionTicks: stopTicks
+                    positionTicks: stopTicks,
+                    stamp: capturedStamp
                 )
             }
             group.addTask {
@@ -348,7 +456,7 @@ final class EmbyService: ObservableObject {
         if let idx = savedServers.firstIndex(where: { $0.id == activeProfileId }) {
             savedServers[idx].activeURL = normalized
             savedServers[idx].lastConnectedAt = Date()
-            persistProfiles()
+            _ = persistProfiles(saveTokensToKeychain: false)
         }
         await fetchHomeContent(force: true)
     }
@@ -359,7 +467,7 @@ final class EmbyService: ObservableObject {
               let idx = savedServers.firstIndex(where: { $0.id == activeProfileId }) else { return }
         if !savedServers[idx].allLines.contains(normalized) {
             savedServers[idx].backupURLs.append(normalized)
-            persistProfiles()
+            _ = persistProfiles(saveTokensToKeychain: false)
         }
     }
 
@@ -370,7 +478,7 @@ final class EmbyService: ObservableObject {
             savedServers[idx].activeURL = savedServers[idx].primaryURL
             self.serverURL = savedServers[idx].primaryURL
         }
-        persistProfiles()
+        _ = persistProfiles(saveTokensToKeychain: false)
     }
 
     func updateServerDisplayName(_ rawName: String) {
@@ -379,7 +487,7 @@ final class EmbyService: ObservableObject {
               let idx = savedServers.firstIndex(where: { $0.id == activeProfileId }) else { return }
         savedServers[idx].name = trimmed
         self.serverName = trimmed
-        persistProfiles()
+        _ = persistProfiles(saveTokensToKeychain: false)
     }
 
     private var hiddenResumeStorageKey: String {
@@ -387,20 +495,20 @@ final class EmbyService: ObservableObject {
     }
 
     func loadHiddenResumeIds() -> Set<String> {
-        let arr = UserDefaults.standard.stringArray(forKey: hiddenResumeStorageKey) ?? []
+        let arr = defaults.stringArray(forKey: hiddenResumeStorageKey) ?? []
         return Set(arr)
     }
 
     func markHiddenFromResume(_ itemId: String) {
         var current = loadHiddenResumeIds()
         current.insert(itemId)
-        UserDefaults.standard.set(Array(current), forKey: hiddenResumeStorageKey)
+        defaults.set(Array(current), forKey: hiddenResumeStorageKey)
     }
 
     func unmarkHiddenFromResume(_ itemId: String) {
         var current = loadHiddenResumeIds()
         if current.remove(itemId) != nil {
-            UserDefaults.standard.set(Array(current), forKey: hiddenResumeStorageKey)
+            defaults.set(Array(current), forKey: hiddenResumeStorageKey)
         }
     }
 
@@ -415,11 +523,11 @@ final class EmbyService: ObservableObject {
     }
 
     func loadHiddenLibraryIds() -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: hiddenLibrariesKey) ?? [])
+        Set(defaults.stringArray(forKey: hiddenLibrariesKey) ?? [])
     }
 
     func loadOrderedLibraryIds() -> [String] {
-        UserDefaults.standard.stringArray(forKey: orderedLibrariesKey) ?? []
+        defaults.stringArray(forKey: orderedLibrariesKey) ?? []
     }
 
     func isLibraryHidden(_ libId: String) -> Bool {
@@ -462,7 +570,7 @@ final class EmbyService: ObservableObject {
             hidden.insert(libId)
             becameVisible = false
         }
-        UserDefaults.standard.set(Array(hidden), forKey: hiddenLibrariesKey)
+        defaults.set(Array(hidden), forKey: hiddenLibrariesKey)
         libraryPrefsRevision &+= 1
 
         if !becameVisible {
@@ -479,7 +587,7 @@ final class EmbyService: ObservableObject {
         guard target != idx else { return }
         ids.remove(at: idx)
         ids.insert(libId, at: target)
-        UserDefaults.standard.set(ids, forKey: orderedLibrariesKey)
+        defaults.set(ids, forKey: orderedLibrariesKey)
         libraryPrefsRevision &+= 1
         reorderLoadedSections(using: ids)
     }
@@ -489,14 +597,14 @@ final class EmbyService: ObservableObject {
         guard let idx = ids.firstIndex(of: libId), idx > 0 else { return }
         ids.remove(at: idx)
         ids.insert(libId, at: 0)
-        UserDefaults.standard.set(ids, forKey: orderedLibrariesKey)
+        defaults.set(ids, forKey: orderedLibrariesKey)
         libraryPrefsRevision &+= 1
         Task { await fetchHomeContent(force: true) }
     }
 
     func resetLibraryDisplayPreferences() {
-        UserDefaults.standard.removeObject(forKey: hiddenLibrariesKey)
-        UserDefaults.standard.removeObject(forKey: orderedLibrariesKey)
+        defaults.removeObject(forKey: hiddenLibrariesKey)
+        defaults.removeObject(forKey: orderedLibrariesKey)
         libraryPrefsRevision &+= 1
         Task { await fetchHomeContent(force: true) }
     }
@@ -509,44 +617,40 @@ final class EmbyService: ObservableObject {
 
     func deleteServerProfile(_ profile: SavedServerProfile) {
         KeychainStore.deleteToken(for: profile.id)
-        Self.deleteCachedHomeSnapshot(for: profile.id)
-        Self.deleteKnownUserDataSets(for: profile.id)
+        deleteCachedHomeSnapshot(for: profile.id)
+        deleteKnownUserDataSets(for: profile.id)
+        defaults.removeObject(forKey: "emby_hidden_resume_\(profile.id)")
+        defaults.removeObject(forKey: "emby_hidden_libs_\(profile.id)")
+        defaults.removeObject(forKey: "emby_ordered_libs_\(profile.id)")
+        SeriesPlaybackMemoryStore.shared.deleteData(for: profile.id)
+        OnlineSubtitleService.shared.deleteData(forProfile: profile.id)
+        SearchHistoryStore.clear(for: profile.id, defaults: defaults)
+
         savedServers.removeAll { $0.id == profile.id }
         if activeProfileId == profile.id {
-            if let next = savedServers.first {
+            if let next = savedServers.first, !next.accessToken.isEmpty {
                 applyProfile(next)
                 Task { await fetchHomeContent(force: true) }
             } else {
                 logout()
+                _ = persistProfiles(saveTokensToKeychain: false)
             }
         } else {
-            persistProfiles()
+            _ = persistProfiles(saveTokensToKeychain: false)
         }
     }
 
     func logout() {
+        resetVolatileSessionState()
+        sessionEpoch &+= 1
         accessToken = ""
         userId = ""
+        serverURL = ""
+        username = ""
         activeProfileId = nil
-        libraries = []
-        resumeItems = []
-        nextUpItems = []
-        latestMovies = []
-        latestShows = []
-        librarySections = []
-        cachedFavoriteItems = []
-        favoriteItemIds = []
-        playedItemIds = []
-        explicitlyUnfavoritedIds = []
-        explicitlyUnplayedIds = []
-        verifiedUserDataIds = []
-        inFlightUserDataProbeIds = []
-        viewportProbeWorkerTask?.cancel()
-        viewportProbeWorkerTask = nil
-        pendingViewportProbeIds = []
-        movieDetailMemoryCache = [:]
-        franchiseCollectionCache = [:]
-        UserDefaults.standard.removeObject(forKey: "emby_active_profile_id")
+        SeriesPlaybackMemoryStore.shared.switchProfile(to: nil)
+        ImagePipeline.shared.resetMemoryForAccountSwitch()
+        defaults.removeObject(forKey: "emby_active_profile_id")
     }
 
     // MARK: - URL & Headers Construction
@@ -555,8 +659,9 @@ final class EmbyService: ObservableObject {
         var str = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !str.isEmpty else { return "" }
         if !str.lowercased().hasPrefix("http://") && !str.lowercased().hasPrefix("https://") {
-            let isLocalIP = str.hasPrefix("192.168.") || str.hasPrefix("10.") || str.hasPrefix("127.") || str.hasPrefix("localhost") || str.hasPrefix("172.")
-            str = (isLocalIP ? "http://" : "https://") + str
+            let hostPart = str.split(separator: "/").first?.split(separator: ":").first.map(String.init) ?? str
+            let isLocal = NetworkSessionFactory.isLocalNetworkHost(hostPart)
+            str = (isLocal ? "http://" : "https://") + str
         }
         while str.hasSuffix("/") {
             str.removeLast()
@@ -572,18 +677,14 @@ final class EmbyService: ObservableObject {
     }
 
     var clientAuthHeaderValue: String {
-        let base = "MediaBrowser Client=\"CineTV\", Device=\"Mac\", DeviceId=\"\(deviceId)\", Version=\"1.0.0\""
-        if accessToken.isEmpty {
-            return base
-        }
-        return "\(base), Token=\"\(accessToken)\""
+        ClientIdentity.embyAuthorizationHeader(deviceId: deviceId, token: accessToken)
     }
 
     var standardHeaders: [String: String] {
         var h: [String: String] = [
             "X-Emby-Authorization": clientAuthHeaderValue,
             "Accept": "application/json",
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+            "User-Agent": ClientIdentity.userAgent
         ]
         if !accessToken.isEmpty {
             h["X-Emby-Token"] = accessToken
@@ -593,15 +694,12 @@ final class EmbyService: ObservableObject {
 
     var redirectSafeStreamHeaders: [String: String] {
         [
-            "User-Agent": "CineTV/1.0 (Macintosh; arm64)"
+            "User-Agent": ClientIdentity.userAgent
         ]
     }
 
     nonisolated static func redactSensitiveTokens(in raw: String) -> String {
-        guard !raw.isEmpty else { return raw }
-        return raw
-            .replacingOccurrences(of: "api_key=[^&\\s\"')]+", with: "api_key=[REDACTED]", options: .regularExpression)
-            .replacingOccurrences(of: "Token=\"[^\"]+\"", with: "Token=\"[REDACTED]\"", options: .regularExpression)
+        NetworkSessionFactory.redactSensitiveTokens(in: raw)
     }
 
     func endpointURL(_ path: String, baseOverride: String? = nil, prefixOverride: String? = nil) -> URL? {
@@ -619,20 +717,7 @@ final class EmbyService: ObservableObject {
     }
 
     private func describeHTTPError(statusCode: Int) -> String {
-        switch statusCode {
-        case 401:
-            return "认证失败（HTTP 401）：请检查用户名与密码是否正确"
-        case 403:
-            return "访问被拒绝（HTTP 403）：若连接的是 Terminus / 终点站，请确认代理节点非中国大陆/日本/Cloudflare IP，或稍候再试"
-        case 404:
-            return "接口未找到（HTTP 404）：请检查服务器地址和端口是否正确，或确认未触发防火墙临时限制"
-        case 429:
-            return "请求受限（HTTP 429 Emby Locked）：登录尝试过多或超出同时观看设备上限，约 30 分钟后自动恢复"
-        case 500...599:
-            return "服务器暂时繁忙（HTTP \(statusCode)）：可尝试切换备用线路"
-        default:
-            return "请求失败（HTTP \(statusCode)）"
-        }
+        NetworkSessionFactory.classifyHTTPStatus(statusCode).userMessage
     }
 
     // MARK: - Authentication (Auto-detects /emby or root prefix)
@@ -649,7 +734,7 @@ final class EmbyService: ObservableObject {
         defer { isAuthenticating = false }
 
         let normalizedBase = Self.normalizeServerURL(server)
-        guard !normalizedBase.isEmpty else {
+        guard !normalizedBase.isEmpty, let parsedServerURL = URL(string: normalizedBase), parsedServerURL.host?.isEmpty == false else {
             errorMessage = "请输入有效的 Emby 服务器地址"
             return false
         }
@@ -672,9 +757,9 @@ final class EmbyService: ObservableObject {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.setValue("CineTV/1.0 (Macintosh; arm64)", forHTTPHeaderField: "User-Agent")
+            request.setValue(ClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue(
-                "MediaBrowser Client=\"CineTV\", Device=\"Mac\", DeviceId=\"\(deviceId)\", Version=\"1.0.0\"",
+                ClientIdentity.embyAuthorizationHeader(deviceId: deviceId, token: nil),
                 forHTTPHeaderField: "X-Emby-Authorization"
             )
 
@@ -697,6 +782,17 @@ final class EmbyService: ObservableObject {
                 }
 
                 let auth = try JSONDecoder().decode(EmbyAuthResponse.self, from: data)
+                guard !auth.AccessToken.isEmpty, !auth.User.Id.isEmpty else {
+                    lastError = "服务端返回的登录凭据无效，请稍后重试"
+                    break
+                }
+
+                let profileId = "\(normalizedBase)|\(auth.User.Id)"
+                let keychainResult = KeychainStore.saveTokenResult(auth.AccessToken, for: profileId)
+                guard keychainResult.isSuccess else {
+                    lastError = "无法将登录凭据安全写入系统钥匙串：\(keychainResult.errorDescription ?? "")"
+                    break
+                }
 
                 var resolvedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if resolvedName.isEmpty {
@@ -704,7 +800,7 @@ final class EmbyService: ObservableObject {
                        let sName = info.ServerName, !sName.isEmpty {
                         resolvedName = sName
                     } else {
-                        resolvedName = URL(string: normalizedBase)?.host ?? "Emby 媒体库"
+                        resolvedName = parsedServerURL.host ?? "Emby 媒体库"
                     }
                 }
 
@@ -712,7 +808,6 @@ final class EmbyService: ObservableObject {
                     .map { Self.normalizeServerURL($0) }
                     .filter { !$0.isEmpty && $0 != normalizedBase }
 
-                let profileId = "\(normalizedBase)|\(auth.User.Id)"
                 let profile = SavedServerProfile(
                     id: profileId,
                     name: resolvedName,
@@ -743,8 +838,9 @@ final class EmbyService: ObservableObject {
                 await fetchHomeContent(force: true)
                 return true
             } catch {
-                let cleanDesc = Self.redactSensitiveTokens(in: error.localizedDescription)
-                lastError = "网络连接失败：\(cleanDesc)（如使用公益服/海外服，请检查系统代理或节点连接）"
+                let failure = NetworkSessionFactory.classifyError(error, serverURL: parsedServerURL)
+                if failure.isCancellation { return false }
+                lastError = failure.userMessage
                 break
             }
         }
@@ -757,7 +853,7 @@ final class EmbyService: ObservableObject {
         guard let url = endpointURL("/System/Info/Public", baseOverride: base, prefixOverride: prefix) else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
-        req.setValue("CineTV/1.0 (Macintosh; arm64)", forHTTPHeaderField: "User-Agent")
+        req.setValue(ClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
         guard let (data, res) = try? await session.data(for: req),
               let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             return nil
@@ -768,36 +864,48 @@ final class EmbyService: ObservableObject {
     // MARK: - Home Content (Watch Now + Libraries, Direct On-Demand Mode)
 
     func fetchHomeContent(force: Bool = false) async {
-        guard isLoggedIn else { return }
+        guard let stamp = currentSessionStamp else { return }
         if isLoadingHome && !force { return }
         isLoadingHome = true
         errorMessage = nil
-        defer { isLoadingHome = false }
+        defer {
+            if isCurrentSession(stamp) {
+                isLoadingHome = false
+            }
+        }
 
-        async let viewsTask = fetchViews()
-        async let favoritesTask: Void = syncFavoritesRegistryFromServer()
-        async let resumeTask = fetchItems(
-            path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+        async let viewsTask = fetchViewsResult(stamp: stamp)
+        async let favoritesTask: Void = syncFavoritesRegistryFromServer(stamp: stamp)
+        async let resumeTask = fetchItemsWithResult(
+            path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+            stamp: stamp
         )
-        async let nextUpTask = fetchItems(
-            path: "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+        async let nextUpTask = fetchItemsWithResult(
+            path: "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+            stamp: stamp
         )
 
-        let fetchedViews = await viewsTask
+        let viewsOutcome = await viewsTask
         _ = await favoritesTask
-        let fetchedResume = await resumeTask
-        let fetchedNextUp = await nextUpTask
+        let resumeOutcome = await resumeTask
+        let nextUpOutcome = await nextUpTask
+
+        guard isCurrentSession(stamp) else { return }
+
+        if let firstFailure = [viewsOutcome.failure, resumeOutcome.failure, nextUpOutcome.failure].compactMap({ $0 }).first(where: { !$0.isCancellation }) {
+            self.errorMessage = firstFailure.userMessage
+        }
 
         let hiddenIds = loadHiddenResumeIds()
-        let filteredResume = fetchedResume
+        let filteredResume = resumeOutcome.items
             .filter { !hiddenIds.contains($0.Id) }
             .map { overlayFreshLocalProgress(on: $0) }
         let resumeIds = Set(filteredResume.map(\.Id))
-        let filteredNextUp = fetchedNextUp
+        let filteredNextUp = nextUpOutcome.items
             .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
             .map { overlayFreshLocalProgress(on: $0) }
 
-        let orderedViews = sortLibrariesByUserOrder(fetchedViews)
+        let orderedViews = sortLibrariesByUserOrder(viewsOutcome.items)
         let hiddenLibs = loadHiddenLibraryIds()
         let enabledViews = orderedViews.filter { !hiddenLibs.contains($0.Id) }
 
@@ -807,13 +915,16 @@ final class EmbyService: ObservableObject {
         }()
 
         let targetLibs = Array(curatedViews.prefix(12))
+        let capturedUserId = userId
+        let capturedFields = standardItemFields
         var indexedSections: [(Int, EmbyItem, [EmbyItem])] = []
         await withTaskGroup(of: (Int, EmbyItem, [EmbyItem]).self) { group in
             for (index, lib) in targetLibs.enumerated() {
                 group.addTask { [weak self] in
                     guard let self else { return (index, lib, []) }
                     let latestInLib = await self.fetchItems(
-                        path: "/Users/\(self.userId)/Items/Latest?ParentId=\(lib.Id)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(self.standardItemFields)"
+                        path: "/Users/\(capturedUserId)/Items/Latest?ParentId=\(lib.Id)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(capturedFields)",
+                        stamp: stamp
                     )
                     return (index, lib, latestInLib)
                 }
@@ -822,6 +933,8 @@ final class EmbyService: ObservableObject {
                 indexedSections.append(entry)
             }
         }
+        guard isCurrentSession(stamp) else { return }
+
         let sections = indexedSections
             .sorted { $0.0 < $1.0 }
             .map { (library: $0.1, items: $0.2.map { self.overlayLiveUserData(on: $0) }) }
@@ -842,27 +955,41 @@ final class EmbyService: ObservableObject {
             resolvedShows = Array(showSectionItems.prefix(16))
         } else {
             async let moviesTask = fetchItems(
-                path: "/Users/\(userId)/Items/Latest?Limit=20&IncludeItemTypes=Movie&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+                path: "/Users/\(userId)/Items/Latest?Limit=20&IncludeItemTypes=Movie&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+                stamp: stamp
             )
             async let showsTask = fetchItems(
-                path: "/Users/\(userId)/Items/Latest?Limit=20&IncludeItemTypes=Series&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
+                path: "/Users/\(userId)/Items/Latest?Limit=20&IncludeItemTypes=Series&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+                stamp: stamp
             )
             resolvedMovies = await moviesTask.filter { !$0.isEpisode }
             resolvedShows = await showsTask.filter { !$0.isEpisode }
         }
 
+        guard isCurrentSession(stamp) else { return }
+
         withAnimation(.easeOut(duration: 0.32)) {
-            self.libraries = orderedViews
-            self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }
-            self.nextUpItems = filteredNextUp.map { overlayLiveUserData(on: $0) }
-            self.librarySections = sections
-            self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
-            self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
+            if viewsOutcome.didSucceed || !orderedViews.isEmpty {
+                self.libraries = orderedViews
+            }
+            if resumeOutcome.didSucceed || !filteredResume.isEmpty {
+                self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }
+            }
+            if nextUpOutcome.didSucceed || !filteredNextUp.isEmpty {
+                self.nextUpItems = filteredNextUp.map { overlayLiveUserData(on: $0) }
+            }
+            if !sections.isEmpty {
+                self.librarySections = sections
+            }
+            if !resolvedMovies.isEmpty {
+                self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
+            }
+            if !resolvedShows.isEmpty {
+                self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
+            }
         }
 
-        if let pid = activeProfileId {
-            persistCurrentHomeSnapshot(for: pid)
-        }
+        persistCurrentHomeSnapshot(for: stamp.profileId)
 
         var homeVisibleIds: [String] = []
         var seenVisible = Set<String>()
@@ -879,23 +1006,28 @@ final class EmbyService: ObservableObject {
             .prefix(8)
 
         if !homeFavoriteCandidates.isEmpty {
+            let candidates = Array(homeFavoriteCandidates)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                for id in homeFavoriteCandidates {
-                    guard !Task.isCancelled else { break }
-                    await self.probeItemUserDataIfNeeded(itemId: id)
+                for id in candidates {
+                    guard !Task.isCancelled, self.isCurrentSession(stamp) else { break }
+                    await self.probeItemUserDataIfNeeded(itemId: id, stamp: stamp)
                 }
             }
         }
     }
 
     func fetchViews() async -> [EmbyItem] {
-        await fetchItems(path: "/Users/\(userId)/Views")
+        await fetchViewsResult(stamp: currentSessionStamp).items
     }
 
-    // MARK: - Paginated Library Browsing (Never crawls full library!)
+    private func fetchViewsResult(stamp: SessionStamp?) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
+        await fetchItemsWithResult(path: "/Users/\(userId)/Views", stamp: stamp)
+    }
 
-    func fetchLibraryPage(
+    // MARK: - Paginated Library Browsing (Distinguishes Failure vs Empty!)
+
+    func fetchLibraryPageResult(
         parentId: String? = nil,
         includeItemTypes: String? = nil,
         personId: String? = nil,
@@ -905,8 +1037,10 @@ final class EmbyService: ObservableObject {
         watchedFilter: Bool? = nil,
         genre: String? = nil,
         startIndex: Int = 0,
-        limit: Int = 36
-    ) async -> (items: [EmbyItem], total: Int) {
+        limit: Int = 36,
+        stamp: SessionStamp? = nil
+    ) async -> (items: [EmbyItem], total: Int, failure: NetworkFailure?) {
+        let effectiveStamp = stamp ?? currentSessionStamp
         var components = URLComponents()
         var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "Recursive", value: "true"),
@@ -935,17 +1069,17 @@ final class EmbyService: ObservableObject {
         if !filters.isEmpty {
             queryItems.append(URLQueryItem(name: "Filters", value: filters.joined(separator: ",")))
         }
-
         if let genre, !genre.isEmpty {
             queryItems.append(URLQueryItem(name: "Genres", value: genre))
         }
 
         components.queryItems = queryItems
         let query = components.percentEncodedQuery ?? ""
-        return await fetchItemsWithCount(path: "/Users/\(userId)/Items?\(query)")
+        let outcome = await fetchItemsWithResult(path: "/Users/\(userId)/Items?\(query)", stamp: effectiveStamp)
+        return (outcome.items, outcome.total, outcome.failure)
     }
 
-    func fetchGenres(parentId: String?, includeItemTypes: String?) async -> [String] {
+    func fetchGenres(parentId: String?, includeItemTypes: String?, stamp: SessionStamp? = nil) async -> [String] {
         var comps = URLComponents()
         var q: [URLQueryItem] = [
             URLQueryItem(name: "UserId", value: userId),
@@ -960,21 +1094,24 @@ final class EmbyService: ObservableObject {
         }
         comps.queryItems = q
         let query = comps.percentEncodedQuery ?? ""
-        let items = await fetchItems(path: "/Genres?\(query)")
+        let items = await fetchItems(path: "/Genres?\(query)", stamp: stamp ?? currentSessionStamp)
         return items.map(\.Name).filter { !$0.isEmpty }
     }
 
     // MARK: - Item Details, Seasons, Episodes, Similar & Search
 
-    func fetchItemDetail(itemId: String) async -> EmbyItem? {
-        guard let url = endpointURL("/Users/\(userId)/Items/\(itemId)") else { return nil }
+    func fetchItemDetail(itemId: String, stamp: SessionStamp? = nil) async -> EmbyItem? {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp),
+              let url = endpointURL("/Users/\(userId)/Items/\(itemId)") else { return nil }
         var req = URLRequest(url: url)
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         do {
             let (data, res) = try await session.data(for: req)
+            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
             if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) { return nil }
             let decoded = try JSONDecoder().decode(EmbyItem.self, from: data)
-            applyAuthoritativeItemUserData(decoded)
+            applyAuthoritativeItemUserData(decoded, stamp: effectiveStamp)
             let overlaid = overlayLiveUserData(on: decoded)
             movieDetailMemoryCache[overlaid.Id] = overlaid
             return overlaid
@@ -983,28 +1120,41 @@ final class EmbyService: ObservableObject {
         }
     }
 
-    func fetchSeasons(seriesId: String) async -> [EmbyItem] {
-        await fetchItems(path: "/Shows/\(seriesId)/Seasons?UserId=\(userId)&Fields=Overview,PrimaryImageAspectRatio")
+    func fetchSeasons(seriesId: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
+        await fetchItems(
+            path: "/Shows/\(seriesId)/Seasons?UserId=\(userId)&Fields=Overview,PrimaryImageAspectRatio",
+            stamp: stamp ?? currentSessionStamp
+        )
     }
 
-    func fetchEpisodes(seriesId: String, seasonId: String? = nil) async -> [EmbyItem] {
+    func fetchEpisodes(seriesId: String, seasonId: String? = nil, stamp: SessionStamp? = nil) async -> [EmbyItem] {
+        let res = await fetchEpisodesResult(seriesId: seriesId, seasonId: seasonId, stamp: stamp)
+        return res.items
+    }
+
+    func fetchEpisodesResult(
+        seriesId: String,
+        seasonId: String? = nil,
+        stamp: SessionStamp? = nil
+    ) async -> (items: [EmbyItem], failure: NetworkFailure?) {
         var path = "/Shows/\(seriesId)/Episodes?UserId=\(userId)&Fields=\(standardItemFields)"
         if let seasonId, !seasonId.isEmpty {
             path += "&SeasonId=\(seasonId)"
         }
-        let eps = await fetchItems(path: path)
-        return eps.map { overlayLiveUserData(on: $0) }
+        let outcome = await fetchItemsWithResult(path: path, stamp: stamp ?? currentSessionStamp)
+        return (outcome.items.map { overlayLiveUserData(on: $0) }, outcome.failure)
     }
 
-    func fetchSimilar(itemId: String) async -> [EmbyItem] {
+    func fetchSimilar(itemId: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
         await fetchItems(
-            path: "/Items/\(itemId)/Similar?UserId=\(userId)&Limit=14&Fields=Overview,PrimaryImageAspectRatio,ProductionYear,CommunityRating"
+            path: "/Items/\(itemId)/Similar?UserId=\(userId)&Limit=14&Fields=Overview,PrimaryImageAspectRatio,ProductionYear,CommunityRating",
+            stamp: stamp ?? currentSessionStamp
         )
     }
 
-    func fetchCollectionItems(boxSetId: String) async -> [EmbyItem] {
+    func fetchCollectionItems(boxSetId: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
         let path = "/Users/\(userId)/Items?ParentId=\(boxSetId)&SortBy=ProductionYear,PremiereDate,SortName&SortOrder=Ascending&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
-        let children = await fetchItems(path: path)
+        let children = await fetchItems(path: path, stamp: stamp ?? currentSessionStamp)
         return children.map { overlayLiveUserData(on: $0) }
     }
 
@@ -1028,9 +1178,9 @@ final class EmbyService: ObservableObject {
         return endpointURL("/Items/\(itemId)/Images/Chapter/\(chapterIndex)?maxWidth=\(maxWidth)&quality=84&tag=\(tag)")
     }
 
-    func search(query: String) async -> [EmbyItem] {
+    func searchResult(query: String, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], failure: NetworkFailure?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty else { return ([], nil) }
         var comps = URLComponents()
         comps.queryItems = [
             URLQueryItem(name: "Recursive", value: "true"),
@@ -1041,11 +1191,15 @@ final class EmbyService: ObservableObject {
             URLQueryItem(name: "Fields", value: standardItemFields)
         ]
         let q = comps.percentEncodedQuery ?? ""
-        return await fetchItems(path: "/Users/\(userId)/Items?\(q)")
-            .filter { $0.itemType != "CollectionFolder" }
+        let outcome = await fetchItemsWithResult(path: "/Users/\(userId)/Items?\(q)", stamp: stamp ?? currentSessionStamp)
+        return (outcome.items.filter { $0.itemType != "CollectionFolder" }, outcome.failure)
     }
 
-    // MARK: - Artwork URL Builders (Apple TV / Infuse Multi-Aspect Artwork)
+    func search(query: String) async -> [EmbyItem] {
+        await searchResult(query: query).items
+    }
+
+    // MARK: - Artwork URL Builders
 
     func posterURL(for item: EmbyItem, maxWidth: Int = 460) -> URL? {
         if item.isEpisode, let seriesId = item.SeriesId {
@@ -1134,7 +1288,9 @@ final class EmbyService: ObservableObject {
         }
     }
 
-    func searchServerRemoteSubtitles(itemId: String, language: String, mediaSourceId: String?) async -> [RemoteSubtitleResult] {
+    func searchServerRemoteSubtitles(itemId: String, language: String, mediaSourceId: String?, stamp: SessionStamp? = nil) async -> [RemoteSubtitleResult] {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return [] }
         var path = "/Items/\(itemId)/RemoteSearch/Subtitles/\(language)"
         if let msId = mediaSourceId, !msId.isEmpty,
            let encoded = msId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
@@ -1145,6 +1301,8 @@ final class EmbyService: ObservableObject {
         req.timeoutInterval = 5.0
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         guard let (data, res) = try? await session.data(for: req),
+              !Task.isCancelled,
+              isCurrentSession(effectiveStamp),
               let http = res as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let list = try? JSONDecoder().decode([RemoteSubtitleResult].self, from: data) else {
@@ -1153,8 +1311,10 @@ final class EmbyService: ObservableObject {
         return list.filter { !$0.Id.isEmpty && !$0.Name.isEmpty }
     }
 
-    func downloadServerRemoteSubtitle(itemId: String, subtitleId: String) async -> Bool {
-        guard let encodedSubId = subtitleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+    func downloadServerRemoteSubtitle(itemId: String, subtitleId: String, stamp: SessionStamp? = nil) async -> Bool {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp),
+              let encodedSubId = subtitleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let url = endpointURL("/Items/\(itemId)/RemoteSearch/Subtitles/\(encodedSubId)") else {
             return false
         }
@@ -1163,6 +1323,7 @@ final class EmbyService: ObservableObject {
         req.timeoutInterval = 14.0
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
         guard let (_, res) = try? await session.data(for: req),
+              isCurrentSession(effectiveStamp),
               let http = res as? HTTPURLResponse else {
             return false
         }
@@ -1171,41 +1332,55 @@ final class EmbyService: ObservableObject {
 
     // MARK: - Internal Item Fetch Helpers
 
-    func fetchItems(path: String) async -> [EmbyItem] {
-        await fetchItemsWithCount(path: path).items
+    func fetchItems(path: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
+        await fetchItemsWithResult(path: path, stamp: stamp).items
     }
 
-    func fetchItemsWithCount(path: String) async -> (items: [EmbyItem], total: Int) {
-        let res = await fetchItemsWithStatus(path: path)
-        return (res.items, res.total)
+    func fetchItemsWithStatus(path: String, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], total: Int, didSucceed: Bool) {
+        let res = await fetchItemsWithResult(path: path, stamp: stamp)
+        return (res.items, res.total, res.didSucceed)
     }
 
-    func fetchItemsWithStatus(path: String) async -> (items: [EmbyItem], total: Int, didSucceed: Bool) {
-        guard let url = endpointURL(path) else { return ([], 0, false) }
+    func fetchItemsWithResult(
+        path: String,
+        stamp: SessionStamp? = nil
+    ) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
+        let effectiveStamp = stamp ?? currentSessionStamp
+        guard let effectiveStamp, isCurrentSession(effectiveStamp) else {
+            return ([], 0, false, NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "STALE-SESSION"))
+        }
+        guard let url = endpointURL(path) else {
+            return ([], 0, false, NetworkFailure(kind: .other(nil, "Invalid URL"), userMessage: "请求地址无效", diagnosticCode: "BAD-URL"))
+        }
         var req = URLRequest(url: url)
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
         do {
             let (data, res) = try await session.data(for: req)
+            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else {
+                return ([], 0, false, NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "CANCELLED"))
+            }
             if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let failure = NetworkSessionFactory.classifyHTTPStatus(http.statusCode)
                 if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 429 {
-                    self.errorMessage = describeHTTPError(statusCode: http.statusCode)
+                    self.errorMessage = failure.userMessage
                 }
-                return ([], 0, false)
+                return ([], 0, false, failure)
             }
             if let wrapped = try? JSONDecoder().decode(EmbyItemsResponse.self, from: data) {
-                harvestPositiveUserData(from: wrapped.Items)
+                harvestPositiveUserData(from: wrapped.Items, stamp: effectiveStamp)
                 let overlaid = wrapped.Items.map { overlayLiveUserData(on: $0) }
-                return (overlaid, wrapped.TotalRecordCount ?? overlaid.count, true)
+                return (overlaid, wrapped.TotalRecordCount ?? overlaid.count, true, nil)
             }
             if let array = try? JSONDecoder().decode([EmbyItem].self, from: data) {
-                harvestPositiveUserData(from: array)
+                harvestPositiveUserData(from: array, stamp: effectiveStamp)
                 let overlaid = array.map { overlayLiveUserData(on: $0) }
-                return (overlaid, overlaid.count, true)
+                return (overlaid, overlaid.count, true, nil)
             }
+            return ([], 0, false, NetworkFailure(kind: .decoding("Invalid JSON"), userMessage: "服务器响应格式异常，请稍后重试", diagnosticCode: "DECODE"))
         } catch {
-            // Silently return empty on transient cancellations
+            let failure = NetworkSessionFactory.classifyError(error, serverURL: activeServerOriginURL)
+            return ([], 0, false, failure)
         }
-        return ([], 0, false)
     }
 }

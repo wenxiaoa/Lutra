@@ -10,10 +10,15 @@ struct SettingsView: View {
 
     @ViewState private var newBackupLine: String = ""
     @ViewState private var isRefreshing: Bool = false
-    @ViewState private var diskCacheBytes: Int = 0
-    @ViewState private var didClearCacheToast: Bool = false
+    @ViewState private var imageCacheBytes: Int = 0
+    @ViewState private var subtitleCacheBytes: Int = 0
+    @ViewState private var didClearImageToast: Bool = false
+    @ViewState private var didClearSubsToast: Bool = false
+    @ViewState private var confirmDeleteSubtitles: Bool = false
+    @ViewState private var confirmDeleteProfile: SavedServerProfile? = nil
     @ViewState private var assrtTokenInput: String = ""
-    @ViewState private var didSaveAssrtTokenToast: Bool = false
+    @ViewState private var assrtStatusText: String? = nil
+    @ViewState private var assrtStatusIsError: Bool = false
     @ViewState private var isCheckingUpdate: Bool = false
     @ViewState private var updateStatusText: String? = nil
     @ViewState private var latestReleaseURL: URL? = nil
@@ -21,7 +26,7 @@ struct SettingsView: View {
         rawValue: UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? ""
     ) ?? .peakEvening
 
-    private static let currentAppVersion = "1.3.0"
+    private static var currentAppVersion: String { ClientIdentity.appVersion }
 
     var body: some View {
         ZStack {
@@ -511,12 +516,13 @@ struct SettingsView: View {
                                     .buttonStyle(.plain)
 
                                     Button {
-                                        emby.deleteServerProfile(prof)
+                                        confirmDeleteProfile = prof
                                     } label: {
                                         Image(systemName: "trash")
                                             .foregroundStyle(.white.opacity(0.45))
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("删除服务器档案 \(prof.name)")
                                 }
                             }
                             .padding(.horizontal, 14)
@@ -558,17 +564,25 @@ struct SettingsView: View {
                                 )
 
                             Button {
-                                OnlineSubtitleService.shared.updateAssrtToken(assrtTokenInput)
+                                let res = OnlineSubtitleService.shared.updateAssrtToken(assrtTokenInput)
                                 withAnimation(.easeOut(duration: 0.2)) {
-                                    didSaveAssrtTokenToast = true
+                                    if res.isSuccess {
+                                        assrtStatusIsError = false
+                                        assrtStatusText = "已保存"
+                                    } else {
+                                        assrtStatusIsError = true
+                                        assrtStatusText = res.errorDescription ?? "钥匙串保存失败"
+                                    }
                                 }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        didSaveAssrtTokenToast = false
+                                if res.isSuccess {
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            if !assrtStatusIsError { assrtStatusText = nil }
+                                        }
                                     }
                                 }
                             } label: {
-                                Text(didSaveAssrtTokenToast ? "已保存" : "保存密钥")
+                                Text((assrtStatusText == "已保存") ? "已保存" : "保存密钥")
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 14)
@@ -577,46 +591,48 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.plain)
                         }
+
+                        if let msg = assrtStatusText, assrtStatusIsError {
+                            Text(msg)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.red.opacity(0.95))
+                        }
                     }
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
-                    // 5B. Artwork & Memory Cache Management Card
+                    // 5B. Separated Artwork Cache & Downloaded Subtitles Management Card
                     VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("存储与本地文件")
+                                .font(.system(size: 15.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.95))
+                            Text("图片缓存可随时安全重建；已下载字幕会按账号隔离保存，删除前需要二次确认")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.52))
+                        }
+
                         HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("存储与图片缓存")
-                                    .font(.system(size: 15.5, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.95))
-                                Text("观影时会自动释放内存中的解码海报位图；本地磁盘缓存可加速冷启动与片库滑动加载")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.52))
-                            }
-
+                            Text("海报与背景图磁盘缓存")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
                             Spacer()
-
                             HStack(spacing: 12) {
-                                Text(didClearCacheToast ? "已清空" : Self.formatBytes(diskCacheBytes))
+                                Text(didClearImageToast ? "已清空" : Self.formatBytes(imageCacheBytes))
                                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.white.opacity(0.82))
-
                                 Button {
-                                    ImagePipeline.shared.clearAllCaches()
-                                    OnlineSubtitleService.shared.clearAllDownloadedSubtitles()
-                                    diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes() + OnlineSubtitleService.shared.diskUsageBytes()
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        didClearCacheToast = true
-                                    }
+                                    ImagePipeline.shared.clearDiskAndMemoryCaches()
+                                    imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+                                    withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = true }
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            didClearCacheToast = false
-                                        }
+                                        withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = false }
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: "trash")
+                                        Image(systemName: "photo.on.rectangle")
                                             .font(.system(size: 11.5, weight: .semibold))
-                                        Text("清空缓存")
+                                        Text("清空图片缓存")
                                             .font(.system(size: 12.5, weight: .semibold))
                                     }
                                     .foregroundStyle(.white)
@@ -627,11 +643,41 @@ struct SettingsView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+
+                        Divider().opacity(0.14)
+
+                        HStack(alignment: .center) {
+                            Text("已下载的外挂字幕")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                            Spacer()
+                            HStack(spacing: 12) {
+                                Text(didClearSubsToast ? "已删除" : Self.formatBytes(subtitleCacheBytes))
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.82))
+                                Button {
+                                    confirmDeleteSubtitles = true
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                        Text("删除已下载字幕")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.red.opacity(0.95))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .liquidGlassCapsule(interactive: true, tint: .red.opacity(0.14))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(subtitleCacheBytes == 0)
+                            }
+                        }
                     }
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
-                    // 6. Lutra 1.2 Brand Footer & One-Click GitHub Update Checker
+                    // 6. Lutra Brand Footer & One-Click GitHub Update Checker
                     HStack(spacing: 12) {
                         Image(nsImage: NSApplication.shared.applicationIconImage)
                             .resizable()
@@ -708,8 +754,46 @@ struct SettingsView: View {
             }
         }
         .onAppear {
-            diskCacheBytes = ImagePipeline.shared.diskCacheUsageBytes() + OnlineSubtitleService.shared.diskUsageBytes()
+            imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+            subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes()
             assrtTokenInput = OnlineSubtitleService.shared.assrtToken
+        }
+        .confirmationDialog(
+            "确定要删除全部已下载的外挂字幕吗？",
+            isPresented: $confirmDeleteSubtitles,
+            titleVisibility: .visible
+        ) {
+            Button("删除所有已下载字幕", role: .destructive) {
+                OnlineSubtitleService.shared.clearAllDownloadedSubtitles()
+                subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes()
+                withAnimation(.easeOut(duration: 0.2)) { didClearSubsToast = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                    withAnimation(.easeOut(duration: 0.2)) { didClearSubsToast = false }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作会删除本地所有账号保存的在线字幕文件，且无法撤销。")
+        }
+        .confirmationDialog(
+            "确定要删除服务器档案“\(confirmDeleteProfile?.name ?? "")”吗？",
+            isPresented: Binding(
+                get: { confirmDeleteProfile != nil },
+                set: { if !$0 { confirmDeleteProfile = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除档案与本地凭据", role: .destructive) {
+                if let prof = confirmDeleteProfile {
+                    emby.deleteServerProfile(prof)
+                }
+                confirmDeleteProfile = nil
+            }
+            Button("取消", role: .cancel) {
+                confirmDeleteProfile = nil
+            }
+        } message: {
+            Text("将同时移除钥匙串中的登录凭据以及该账号的播放记忆、搜索历史和已下载外挂字幕。")
         }
     }
 
@@ -737,11 +821,18 @@ struct SettingsView: View {
         isCheckingUpdate = true
         defer { isCheckingUpdate = false }
 
+        let updateSession = NetworkSessionFactory.makeEphemeralSession(
+            timeout: 8,
+            resourceTimeout: 10,
+            userAgent: ClientIdentity.userAgent
+        )
+        defer { updateSession.invalidateAndCancel() }
+
         var req = URLRequest(url: apiURL)
         req.timeoutInterval = 8
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
 
-        guard let (data, res) = try? await URLSession.shared.data(for: req),
+        guard let (data, res) = try? await updateSession.data(for: req),
               let http = res as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let release = try? JSONDecoder().decode(GitHubLatestReleaseDTO.self, from: data),

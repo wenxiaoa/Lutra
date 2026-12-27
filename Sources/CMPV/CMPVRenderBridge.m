@@ -49,7 +49,15 @@ static BOOL cmpv_configure_moltenvk_icd_if_available(void) {
             setenv("VK_ICD_FILENAMES", resolvedICD.UTF8String, 1);
             setenv("VK_DRIVER_FILES", resolvedICD.UTF8String, 1);
             setenv("MVK_CONFIG_LOG_LEVEL", "0", 1);
-            isConfigured = YES;
+
+            // Runtime safety probe: NEVER use 'macvk' (which ignores --wid and spawns an external mpv NSWindow!).
+            // Only enable CAMetalLayer + vo=gpu-next when libmpv embeds our 'moltenvk' CAMetalLayer --wid context.
+            mpv_handle *probe = mpv_create();
+            if (probe != NULL) {
+                int rc = mpv_set_option_string(probe, "gpu-context", "moltenvk");
+                mpv_destroy(probe);
+                isConfigured = (rc == 0);
+            }
         }
     });
     return isConfigured;
@@ -429,9 +437,13 @@ static void cmpv_render_update_callback(void *ctx) {
     CGFloat safeScale = scale > 0 ? scale : 2.0;
     [self setContentsScaleFactor:safeScale];
     if (_usesNativeMetalVulkan && _metalLayer && bounds.size.width > 1 && bounds.size.height > 1) {
+        CGSize pixelSize = CGSizeMake(round(bounds.size.width * safeScale), round(bounds.size.height * safeScale));
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         _metalLayer.frame = bounds;
+        if (!CGSizeEqualToSize(_metalLayer.drawableSize, pixelSize)) {
+            _metalLayer.drawableSize = pixelSize;
+        }
         [CATransaction commit];
     }
 }

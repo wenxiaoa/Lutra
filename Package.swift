@@ -1,5 +1,8 @@
 // swift-tools-version: 5.10
+import Foundation
 import PackageDescription
+
+let homebrewPrefix = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"] ?? "/opt/homebrew"
 
 let package = Package(
     name: "Lutra",
@@ -29,12 +32,17 @@ let package = Package(
                 .linkedFramework("Security"),
                 .linkedFramework("MediaPlayer"),
                 .unsafeFlags([
-                    "-L/opt/homebrew/lib",
+                    "-L\(homebrewPrefix)/lib",
                     "-lmpv",
                     "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/lib"
+                    "-Xlinker", "-rpath", "-Xlinker", "\(homebrewPrefix)/lib"
                 ])
             ]
+        ),
+        .testTarget(
+            name: "LutraTests",
+            dependencies: ["Lutra"],
+            path: "Tests/LutraTests"
         )
     ]
 )

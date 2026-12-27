@@ -1,6 +1,24 @@
 import SwiftUI
 import AppKit
 
+private final class HostWindowRef {
+    weak var window: NSWindow?
+}
+
+private struct HostWindowCapture: NSViewRepresentable {
+    let ref: HostWindowRef
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        DispatchQueue.main.async { ref.window = v.window }
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let win = nsView.window, ref.window !== win {
+            ref.window = win
+        }
+    }
+}
+
 struct RootView: View {
     @ObservedObject var emby: EmbyService
 
@@ -14,6 +32,7 @@ struct RootView: View {
     @ViewState private var isWindowFullscreen: Bool = false
     @ViewState private var didPerformColdLaunchSync: Bool = false
     @ViewState private var mouseBackMonitor: Any? = nil
+    private let hostWindowRef = HostWindowRef()
     private let maxDetailStackDepth = 8
 
     private var canNavigateBack: Bool {
@@ -120,7 +139,12 @@ struct RootView: View {
                             }
                         },
                         onSwitchEpisode: { nextReq in
-                            activePlayback = nextReq
+                            guard emby.isCurrentSession(nextReq.sessionStamp) || nextReq.sessionStamp == nil else { return }
+                            var stamped = nextReq
+                            if stamped.sessionStamp == nil {
+                                stamped.sessionStamp = emby.currentSessionStamp
+                            }
+                            activePlayback = stamped
                         }
                     )
                     .id(request.id)
@@ -135,8 +159,31 @@ struct RootView: View {
         )
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
+        .background(HostWindowCapture(ref: hostWindowRef).frame(width: 0, height: 0))
+        .onChange(of: emby.activeProfileId) { _, newProfile in
+            detailStack.removeAll()
+            openedLibrary = nil
+            searchText = ""
+            activePlayback = nil
+            isMiniPlayerActive = false
+            selectedTab = .home
+            if newProfile == nil {
+                didPerformColdLaunchSync = false
+            }
+        }
+        .onChange(of: emby.isLoggedIn) { _, loggedIn in
+            if !loggedIn {
+                detailStack.removeAll()
+                openedLibrary = nil
+                searchText = ""
+                activePlayback = nil
+                isMiniPlayerActive = false
+                selectedTab = .home
+                didPerformColdLaunchSync = false
+            }
+        }
         .onAppear {
-            isWindowFullscreen = NSApplication.shared.keyWindow?.styleMask.contains(.fullScreen) == true
+            isWindowFullscreen = (hostWindowRef.window ?? NSApplication.shared.keyWindow)?.styleMask.contains(.fullScreen) == true
             installMouseBackMonitorIfNeeded()
         }
         .onDisappear {
@@ -322,8 +369,10 @@ struct RootView: View {
                             }
                         }
                     } else {
+                        let stamp = emby.currentSessionStamp
                         Task {
-                            if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                            if let series = await emby.fetchItemDetail(itemId: seriesId, stamp: stamp),
+                               emby.isCurrentSession(stamp) {
                                 withAnimation(.easeInOut(duration: 0.22)) {
                                     appendRouteWithDepthCap(.item(series))
                                 }
@@ -368,8 +417,10 @@ struct RootView: View {
     }
 
     private func startPlayback(_ req: PlaybackLaunchRequest) {
+        var stamped = req
+        stamped.sessionStamp = emby.currentSessionStamp
         withAnimation(.easeInOut(duration: 0.2)) {
-            activePlayback = req
+            activePlayback = stamped
         }
     }
 
@@ -386,7 +437,11 @@ struct RootView: View {
     private func installMouseBackMonitorIfNeeded() {
         guard mouseBackMonitor == nil else { return }
         mouseBackMonitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { event in
-            // Button 3 = standard hardware Mouse Back side button on macOS
+            // Button 3 = standard hardware Mouse Back side button on macOS; strictly scoped to Lutra's host window.
+            guard let hostWin = hostWindowRef.window,
+                  event.window === hostWin else {
+                return event
+            }
             if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn && canNavigateBack {
                 navigateBackOneLevel()
                 return nil

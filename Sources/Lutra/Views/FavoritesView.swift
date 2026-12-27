@@ -27,6 +27,8 @@ struct FavoritesView: View {
     @ViewState private var sortOption: LibrarySortOption = .latest
     @ViewState private var isLoading: Bool = false
     @ViewState private var hasLoadedOnce: Bool = false
+    @ViewState private var loadError: NetworkFailure? = nil
+    @ViewState private var requestGeneration: UInt64 = 0
 
     private var activeFavoriteItems: [EmbyItem] {
         items.filter { item in
@@ -176,6 +178,30 @@ struct FavoritesView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 130)
+                } else if let failure = loadError, !hasAnyVisibleItems {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 38))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text(failure.userMessage.isEmpty ? "同步收藏列表失败" : failure.userMessage)
+                            .font(.headline)
+                            .foregroundStyle(.white.opacity(0.82))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                        Button {
+                            Task { await reloadFavorites() }
+                        } label: {
+                            Text("重试")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color.white.opacity(0.95), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 130)
                 } else if !hasAnyVisibleItems {
                     VStack(spacing: 12) {
                         Image(systemName: "heart.slash")
@@ -232,7 +258,14 @@ struct FavoritesView: View {
                 hasLoadedOnce = true
             }
         }
-        .task(id: "\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(emby.favoritesRevision)") {
+        .onChange(of: emby.activeProfileId) { _, _ in
+            requestGeneration &+= 1
+            items = []
+            hasLoadedOnce = false
+            loadError = nil
+            isLoading = false
+        }
+        .task(id: "\(emby.activeProfileId ?? "")|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(emby.favoritesRevision)") {
             await reloadFavorites()
         }
     }
@@ -342,14 +375,31 @@ struct FavoritesView: View {
     }
 
     private func reloadFavorites() async {
+        requestGeneration &+= 1
+        let gen = requestGeneration
+        guard let stamp = emby.currentSessionStamp else {
+            items = []
+            hasLoadedOnce = false
+            loadError = nil
+            isLoading = false
+            return
+        }
         isLoading = true
-        let fetched = await emby.fetchAllFavorites(
+        loadError = nil
+        let outcome = await emby.fetchAllFavoritesResult(
             sortBy: sortOption.sortBy,
             sortOrder: sortOption.sortOrder,
-            watchedFilter: watchedFilter.boolValue
+            watchedFilter: watchedFilter.boolValue,
+            stamp: stamp
         )
+        guard !Task.isCancelled, gen == requestGeneration, emby.isCurrentSession(stamp) else { return }
         withAnimation(.easeOut(duration: 0.2)) {
-            self.items = fetched
+            if let failure = outcome.failure, !failure.isCancellation {
+                self.loadError = failure
+            } else {
+                self.loadError = nil
+                self.items = outcome.items
+            }
             self.hasLoadedOnce = true
             self.isLoading = false
         }
