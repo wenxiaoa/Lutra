@@ -10,6 +10,9 @@ export PATH="${HOMEBREW_PREFIX}/bin:/usr/local/bin:$PATH"
 APP_NAME="Lutra"
 VERSION="${LUTRA_VERSION:-1.3.1}"
 BUILD_NUM="${LUTRA_BUILD:-15}"
+INSTALL_APP="${INSTALL_APP:-1}"
+INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+BUILD_DMG="${BUILD_DMG:-0}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
 CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -19,17 +22,17 @@ DMG_PATH="dist/${APP_NAME}-${VERSION}-arm64.dmg"
 chmod +x Scripts/BuildMoltenVKLibmpv.sh
 ./Scripts/BuildMoltenVKLibmpv.sh
 
-echo "==> 1/6 Building ${APP_NAME} ${VERSION} (Release arm64)..."
+echo "==> 1/5 Building ${APP_NAME} ${VERSION} (Release arm64)..."
 swift build -c release
 BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
 
-echo "==> 2/6 Creating macOS .app bundle structure..."
+echo "==> 2/5 Creating macOS .app bundle structure..."
 rm -rf "${BUNDLE_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
-echo "==> 3/6 Bundling self-contained libmpv + MoltenVK Frameworks closure..."
+echo "==> 3/5 Bundling self-contained libmpv + MoltenVK Frameworks closure..."
 if [[ "${LUTRA_STRICT_MINOS:-0}" == "1" ]]; then
     python3 Scripts/BundleDylibs.py "${BUNDLE_DIR}" --strict-minos
 else
@@ -47,7 +50,7 @@ cat > "${RESOURCES_DIR}/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
 }
 EOF
 
-echo "==> 4/6 Generating native Lutra AppIcon.icns..."
+echo "==> 4/5 Generating native Lutra AppIcon.icns..."
 ICONSET_TMP="$(mktemp -d)/AppIcon.iconset"
 swift Scripts/GenerateIcon.swift "${ICONSET_TMP}" "Resources/LutraMasterIcon.png"
 iconutil -c icns "${ICONSET_TMP}" -o "${RESOURCES_DIR}/AppIcon.icns"
@@ -97,12 +100,25 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
 </plist>
 EOF
 
-echo "==> 5/6 Ad-hoc signing ${BUNDLE_DIR}..."
+echo "==> 5/5 Ad-hoc signing ${BUNDLE_DIR}..."
 codesign --force --deep --sign - "${BUNDLE_DIR}"
 codesign --verify --deep --strict "${BUNDLE_DIR}"
 
-if [[ "${BUILD_DMG:-1}" == "1" ]]; then
-    echo "==> 6/6 Packaging drag-to-Applications installer ${DMG_PATH}..."
+if [[ "${INSTALL_APP}" == "1" ]]; then
+    TARGET_APP="${INSTALL_DIR}/${APP_NAME}.app"
+    echo "==> Installing ${APP_NAME}.app to ${TARGET_APP}..."
+    if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
+        echo "⚠️  ${APP_NAME} is currently running; please restart it after installation completes."
+    fi
+    rm -rf "${TARGET_APP}"
+    ditto "${BUNDLE_DIR}" "${TARGET_APP}"
+    xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
+    codesign --verify --deep --strict "${TARGET_APP}"
+    echo "✅ Installed directly to: ${TARGET_APP}"
+fi
+
+if [[ "${BUILD_DMG}" == "1" ]]; then
+    echo "==> Packaging drag-to-Applications installer ${DMG_PATH}..."
     rm -f "${DMG_PATH}"
     STAGING_DIR="$(mktemp -d)"
     cp -R "${BUNDLE_DIR}" "${STAGING_DIR}/${APP_NAME}.app"
@@ -121,6 +137,6 @@ if [[ "${BUILD_DMG:-1}" == "1" ]]; then
     rm -rf "${STAGING_DIR}"
     shasum -a 256 "${DMG_PATH}"
     echo "✅ Packaged DMG successfully: $(pwd)/${DMG_PATH}"
-else
+elif [[ "${INSTALL_APP}" != "1" ]]; then
     echo "✅ Packaged App successfully: $(pwd)/${BUNDLE_DIR}"
 fi

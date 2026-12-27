@@ -91,13 +91,13 @@
 # 1. 安装编译期依赖
 brew install mpv molten-vk meson ninja pkgconf
 
-# 2. 克隆仓库并运行回归测试 / 一键构建自包含 App 与 DMG 安装镜像
+# 2. 克隆仓库并运行回归测试 / 一键构建自包含 App 并直接安装到 /Applications/Lutra.app（默认不生成 DMG）
 git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 swift test
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.3.1-arm64.dmg`。
+编译产物将自动生成在 `dist/Lutra.app` 并直接安装到 `/Applications/Lutra.app`（如需跳过自动安装可设 `INSTALL_APP=0`，确需生成 `.dmg` 可显式传入 `BUILD_DMG=1`）。
 
 ---
 
@@ -106,7 +106,7 @@ swift test
 ```text
 Lutra/
 ├── Package.swift                 # SwiftPM 工程定义 (macOS 26 Solarium SDK)
-├── bundle.sh                     # 一键 Release 编译 + 动态库闭包内嵌 + 签名 + DMG 打包脚本
+├── bundle.sh                     # 一键 Release 编译 + 动态库闭包内嵌 + 签名 + 直装 /Applications（可选 BUILD_DMG=1）
 ├── Resources/
 │   ├── LutraMasterIcon.png       # 极简主义播放标识高清母版图标
 │   └── LutraLogo.png             # 透明通道 Squircle 应用图标
