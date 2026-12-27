@@ -58,6 +58,13 @@ private enum SyntheticFixtures {
         return (defaults, suiteName)
     }
 
+    static func makeTempSnapshotDir(name: String) -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lutra-tests-homecache-\(name)-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     static func makeMockSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]
@@ -239,9 +246,18 @@ final class LutraRegressionTests: XCTestCase {
     @MainActor
     func testEmbyServiceAccountSwitchClearsVolatileStateAndEpochs() throws {
         let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "acct")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "acct")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
 
-        let service = EmbyService(defaults: defaults, customSession: SyntheticFixtures.makeMockSession(), autoLoadProfiles: false)
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
         let profA = SavedServerProfile(
             id: "https://a.example|1", name: "A", primaryURL: "https://a.example",
             backupURLs: [], activeURL: "https://a.example", apiPrefix: "/emby",
@@ -281,9 +297,18 @@ final class LutraRegressionTests: XCTestCase {
     @MainActor
     func testSetSeasonPlayedPartialFailureSelectiveRollback() async throws {
         let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "season")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "season")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
 
-        let service = EmbyService(defaults: defaults, customSession: SyntheticFixtures.makeMockSession(), autoLoadProfiles: false)
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
         let prof = SavedServerProfile(
             id: "https://s.example|1", name: "S", primaryURL: "https://s.example",
             backupURLs: [], activeURL: "https://s.example", apiPrefix: "/emby",
@@ -317,9 +342,18 @@ final class LutraRegressionTests: XCTestCase {
     @MainActor
     func testFetchItemsDistinguishesFailureFromEmpty() async {
         let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "fetch")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "fetch")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
 
-        let service = EmbyService(defaults: defaults, customSession: SyntheticFixtures.makeMockSession(), autoLoadProfiles: false)
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
         let prof = SavedServerProfile(
             id: "https://s.example|1", name: "S", primaryURL: "https://s.example",
             backupURLs: [], activeURL: "https://s.example", apiPrefix: "/emby",
@@ -347,9 +381,18 @@ final class LutraRegressionTests: XCTestCase {
     @MainActor
     func testBuildAuthenticatedStreamURLDoesNotLeakKeyCrossOrigin() {
         let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "url")
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "url")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
 
-        let service = EmbyService(defaults: defaults, customSession: SyntheticFixtures.makeMockSession(), autoLoadProfiles: false)
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
         service.serverURL = "https://origin.example"
         service.accessToken = "super-secret-token"
 
@@ -545,5 +588,174 @@ final class LutraRegressionTests: XCTestCase {
         XCTAssertTrue(EmbyService.isValidFranchiseContinuation(candidateName: "钢铁侠 3", stem: "钢铁侠").isNumberedSequel)
         XCTAssertFalse(EmbyService.isValidFranchiseContinuation(candidateName: "钢铁侠幕后特辑", stem: "钢铁侠").matches)
         XCTAssertFalse(EmbyService.isValidFranchiseContinuation(candidateName: "钢铁侠女", stem: "钢铁侠").matches)
+    }
+
+    // 9. Home Fetch NextUp HTTP 400 Graceful Degradation & Error Gating
+    @MainActor
+    func testHomeFetchIgnoresOptionalNextUp400WhenCoreSucceeds() async {
+        let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "home400")
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "home400")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
+
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
+        let prof = SavedServerProfile(
+            id: "https://h.example|1", name: "H", primaryURL: "https://h.example",
+            backupURLs: [], activeURL: "https://h.example", apiPrefix: "/emby",
+            userId: "1", username: "u", accessToken: "tok", lastConnectedAt: Date()
+        )
+        service.savedServers = [prof]
+        service.applyProfile(prof)
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path.contains("/Shows/NextUp") {
+                return (SyntheticFixtures.httpResponse(url: url, status: 400), Data())
+            }
+            if url.path.contains("/Views") {
+                let body = #"{"Items":[{"Id":"lib1","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}],"TotalRecordCount":1}"#
+                return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(body.utf8))
+            }
+            if url.path.contains("/Items/Resume") {
+                let body = #"{"Items":[{"Id":"r1","Name":"Resume Movie","Type":"Movie","RunTimeTicks":36000000000}],"TotalRecordCount":1}"#
+                return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(body.utf8))
+            }
+            if url.path.contains("/Items/Latest") {
+                let body = #"[{"Id":"m1","Name":"Latest Movie","Type":"Movie"}]"#
+                return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(body.utf8))
+            }
+            return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+        }
+
+        await service.fetchHomeContent(force: true)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertEqual(service.libraries.count, 1)
+        XCTAssertEqual(service.resumeItems.count, 1)
+        XCTAssertTrue(service.nextUpItems.isEmpty)
+        XCTAssertFalse(service.latestMovies.isEmpty)
+    }
+
+    @MainActor
+    func testNextUp400FallsBackToMinimalQuery() async {
+        let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "nextupfb")
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "nextupfb")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
+
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
+        let prof = SavedServerProfile(
+            id: "https://h.example|1", name: "H", primaryURL: "https://h.example",
+            backupURLs: [], activeURL: "https://h.example", apiPrefix: "/emby",
+            userId: "1", username: "u", accessToken: "tok", lastConnectedAt: Date()
+        )
+        service.savedServers = [prof]
+        service.applyProfile(prof)
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path.contains("/Shows/NextUp") {
+                if url.query?.contains("Fields=") == true {
+                    return (SyntheticFixtures.httpResponse(url: url, status: 400), Data())
+                }
+                let body = #"{"Items":[{"Id":"ep1","Name":"Episode 1","Type":"Episode","SeriesId":"s1"}],"TotalRecordCount":1}"#
+                return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(body.utf8))
+            }
+            if url.path.contains("/Views") {
+                let body = #"{"Items":[{"Id":"lib1","Name":"Shows","Type":"CollectionFolder","CollectionType":"tvshows"}],"TotalRecordCount":1}"#
+                return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(body.utf8))
+            }
+            return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+        }
+
+        await service.fetchHomeContent(force: true)
+        XCTAssertNil(service.errorMessage)
+        XCTAssertEqual(service.nextUpItems.count, 1)
+        XCTAssertEqual(service.nextUpItems.first?.Id, "ep1")
+    }
+
+    @MainActor
+    func testHomeFetchSurfacesErrorWhenCoreViewsFail() async {
+        let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "corefail")
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "corefail")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
+
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
+        let prof = SavedServerProfile(
+            id: "https://h.example|1", name: "H", primaryURL: "https://h.example",
+            backupURLs: [], activeURL: "https://h.example", apiPrefix: "/emby",
+            userId: "1", username: "u", accessToken: "tok", lastConnectedAt: Date()
+        )
+        service.savedServers = [prof]
+        service.applyProfile(prof)
+
+        MockURLProtocol.handler = { req in
+            (SyntheticFixtures.httpResponse(url: req.url!, status: 500), Data())
+        }
+
+        await service.fetchHomeContent(force: true)
+        XCTAssertNotNil(service.errorMessage)
+        XCTAssertTrue(service.errorMessage?.contains("500") == true)
+    }
+
+    @MainActor
+    func testHomeFetchSurfaces401EvenIfOtherShelvesSucceed() async {
+        let (defaults, suite) = SyntheticFixtures.makeSuiteDefaults(name: "home401")
+        let snapDir = SyntheticFixtures.makeTempSnapshotDir(name: "home401")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: snapDir)
+        }
+
+        let service = EmbyService(
+            defaults: defaults,
+            customSession: SyntheticFixtures.makeMockSession(),
+            autoLoadProfiles: false,
+            homeSnapshotDirectory: snapDir
+        )
+        let prof = SavedServerProfile(
+            id: "https://h.example|1", name: "H", primaryURL: "https://h.example",
+            backupURLs: [], activeURL: "https://h.example", apiPrefix: "/emby",
+            userId: "1", username: "u", accessToken: "tok", lastConnectedAt: Date()
+        )
+        service.savedServers = [prof]
+        service.applyProfile(prof)
+
+        MockURLProtocol.handler = { req in
+            let url = req.url!
+            if url.path.contains("/Shows/NextUp") {
+                return (SyntheticFixtures.httpResponse(url: url, status: 401), Data())
+            }
+            if url.path.contains("/Views") {
+                let body = #"{"Items":[{"Id":"lib1","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}],"TotalRecordCount":1}"#
+                return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(body.utf8))
+            }
+            return (SyntheticFixtures.httpResponse(url: url, status: 200), Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+        }
+
+        await service.fetchHomeContent(force: true)
+        XCTAssertNotNil(service.errorMessage)
+        XCTAssertTrue(service.errorMessage?.contains("401") == true)
     }
 }

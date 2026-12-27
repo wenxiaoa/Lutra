@@ -111,7 +111,8 @@ final class EmbyService: ObservableObject {
     let deviceId: String
     let defaults: UserDefaults
     let session: URLSession
-    let standardItemFields = "Overview,OriginalTitle,ProviderIds,Chapters,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
+    let homeSnapshotDirectory: URL?
+    let standardItemFields = "Overview,OriginalTitle,ProviderIds,Chapters,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,DateCreated,PremiereDate,Taglines"
 
     var isLoggedIn: Bool {
         !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty && activeProfileId != nil
@@ -136,8 +137,14 @@ final class EmbyService: ObservableObject {
         URL(string: cleanBaseURL)
     }
 
-    init(defaults: UserDefaults = .standard, customSession: URLSession? = nil, autoLoadProfiles: Bool = true) {
+    init(
+        defaults: UserDefaults = .standard,
+        customSession: URLSession? = nil,
+        autoLoadProfiles: Bool = true,
+        homeSnapshotDirectory: URL? = nil
+    ) {
         self.defaults = defaults
+        self.homeSnapshotDirectory = homeSnapshotDirectory
         if autoLoadProfiles && defaults === UserDefaults.standard {
             Self.migrateLegacyDefaultsIfNeeded()
         }
@@ -327,11 +334,16 @@ final class EmbyService: ObservableObject {
 
     // MARK: - Local SWR Home Snapshot Cache (< 15ms Cold Launch)
 
-    static func homeSnapshotFileURL(for profileId: String) -> URL? {
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
+    static func homeSnapshotFileURL(for profileId: String, directoryOverride: URL? = nil) -> URL? {
+        let cacheDir: URL
+        if let directoryOverride {
+            cacheDir = directoryOverride
+        } else {
+            guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                return nil
+            }
+            cacheDir = appSupport.appendingPathComponent("Lutra/HomeCache", isDirectory: true)
         }
-        let cacheDir = appSupport.appendingPathComponent("Lutra/HomeCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
         let safeFileName = Data(profileId.utf8).base64EncodedString()
             .replacingOccurrences(of: "/", with: "_")
@@ -340,8 +352,12 @@ final class EmbyService: ObservableObject {
         return cacheDir.appendingPathComponent("home_\(safeFileName).json")
     }
 
+    func homeSnapshotFileURL(for profileId: String) -> URL? {
+        Self.homeSnapshotFileURL(for: profileId, directoryOverride: homeSnapshotDirectory)
+    }
+
     private func loadCachedHomeSnapshot(for profileId: String) {
-        guard let url = Self.homeSnapshotFileURL(for: profileId),
+        guard let url = homeSnapshotFileURL(for: profileId),
               let data = try? Data(contentsOf: url),
               let cached = try? JSONDecoder().decode(HomeSnapshotCache.self, from: data) else {
             return
@@ -372,7 +388,7 @@ final class EmbyService: ObservableObject {
 
     func persistCurrentHomeSnapshot(for profileId: String) {
         guard savedServers.contains(where: { $0.id == profileId }),
-              let url = Self.homeSnapshotFileURL(for: profileId) else { return }
+              let url = homeSnapshotFileURL(for: profileId) else { return }
         let snapshot = HomeSnapshotCache(
             libraries: libraries,
             resumeItems: resumeItems,
@@ -389,7 +405,7 @@ final class EmbyService: ObservableObject {
     }
 
     private func deleteCachedHomeSnapshot(for profileId: String) {
-        guard let url = Self.homeSnapshotFileURL(for: profileId) else { return }
+        guard let url = homeSnapshotFileURL(for: profileId) else { return }
         snapshotWriteQueue.async {
             try? FileManager.default.removeItem(at: url)
         }
@@ -405,7 +421,7 @@ final class EmbyService: ObservableObject {
         let (finalPos, knownDur) = hook.currentPositionProvider()
         if finalPos > 2 && isCurrentSession(hook.stamp) {
             recordLocalPlaybackProgress(item: hook.item, seconds: finalPos, knownDuration: knownDur, serverConfirmed: false)
-            if let pid = activeProfileId, let url = Self.homeSnapshotFileURL(for: pid) {
+            if let pid = activeProfileId, let url = homeSnapshotFileURL(for: pid) {
                 let snapshot = HomeSnapshotCache(
                     libraries: libraries,
                     resumeItems: resumeItems,
@@ -880,10 +896,7 @@ final class EmbyService: ObservableObject {
             path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
             stamp: stamp
         )
-        async let nextUpTask = fetchItemsWithResult(
-            path: "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
-            stamp: stamp
-        )
+        async let nextUpTask = fetchNextUpResult(stamp: stamp)
 
         let viewsOutcome = await viewsTask
         _ = await favoritesTask
@@ -891,10 +904,6 @@ final class EmbyService: ObservableObject {
         let nextUpOutcome = await nextUpTask
 
         guard isCurrentSession(stamp) else { return }
-
-        if let firstFailure = [viewsOutcome.failure, resumeOutcome.failure, nextUpOutcome.failure].compactMap({ $0 }).first(where: { !$0.isCancellation }) {
-            self.errorMessage = firstFailure.userMessage
-        }
 
         let hiddenIds = loadHiddenResumeIds()
         let filteredResume = resumeOutcome.items
@@ -968,6 +977,28 @@ final class EmbyService: ObservableObject {
 
         guard isCurrentSession(stamp) else { return }
 
+        // Surface auth/permission/rate-limit errors immediately; otherwise treat optional
+        // NextUp failures (e.g. HTTP 400 on custom Emby forks) as non-fatal when core shelves load.
+        let authOrLimitFailure = [viewsOutcome.failure, resumeOutcome.failure, nextUpOutcome.failure]
+            .compactMap { $0 }
+            .first { f in
+                switch f.kind {
+                case .unauthorized, .forbidden, .rateLimited: return true
+                default: return false
+                }
+            }
+        let hasCoreHomeContent = !sections.isEmpty || !resolvedMovies.isEmpty || !resolvedShows.isEmpty
+        if let authOrLimitFailure {
+            self.errorMessage = authOrLimitFailure.userMessage
+        } else if !viewsOutcome.didSucceed && !hasCoreHomeContent {
+            if let coreFailure = [viewsOutcome.failure, resumeOutcome.failure].compactMap({ $0 }).first(where: { !$0.isCancellation }) {
+                self.errorMessage = coreFailure.userMessage
+            }
+        } else if let viewsFailure = viewsOutcome.failure, !viewsFailure.isCancellation,
+                  viewsOutcome.items.isEmpty && !resumeOutcome.didSucceed {
+            self.errorMessage = viewsFailure.userMessage
+        }
+
         withAnimation(.easeOut(duration: 0.32)) {
             if viewsOutcome.didSucceed || !orderedViews.isEmpty {
                 self.libraries = orderedViews
@@ -989,7 +1020,10 @@ final class EmbyService: ObservableObject {
             }
         }
 
-        persistCurrentHomeSnapshot(for: stamp.profileId)
+        let anyHomeRequestSucceeded = viewsOutcome.didSucceed || resumeOutcome.didSucceed || nextUpOutcome.didSucceed || hasCoreHomeContent
+        if anyHomeRequestSucceeded {
+            persistCurrentHomeSnapshot(for: stamp.profileId)
+        }
 
         var homeVisibleIds: [String] = []
         var seenVisible = Set<String>()
@@ -1023,6 +1057,16 @@ final class EmbyService: ObservableObject {
 
     private func fetchViewsResult(stamp: SessionStamp?) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
         await fetchItemsWithResult(path: "/Users/\(userId)/Views", stamp: stamp)
+    }
+
+    func fetchNextUpResult(stamp: SessionStamp?) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
+        let primaryPath = "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=BasicSyncInfo,Overview,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,DateCreated"
+        let primary = await fetchItemsWithResult(path: primaryPath, stamp: stamp)
+        if primary.failure?.diagnosticCode == "HTTP-400" {
+            let fallbackPath = "/Shows/NextUp?UserId=\(userId)&Limit=16"
+            return await fetchItemsWithResult(path: fallbackPath, stamp: stamp)
+        }
+        return primary
     }
 
     // MARK: - Paginated Library Browsing (Distinguishes Failure vs Empty!)

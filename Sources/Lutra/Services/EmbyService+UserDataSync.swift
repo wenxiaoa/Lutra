@@ -324,10 +324,7 @@ extension EmbyService {
             path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
             stamp: stamp
         )
-        async let nextUpTask = fetchItemsWithResult(
-            path: "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
-            stamp: stamp
-        )
+        async let nextUpTask = fetchNextUpResult(stamp: stamp)
         let (resumeOutcome, nextUpOutcome) = await (resumeTask, nextUpTask)
         guard isCurrentSession(stamp) else { return }
 
