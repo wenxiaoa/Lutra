@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.3.1-white?style=flat-square" alt="v1.3.1" />
+    <img src="https://img.shields.io/badge/Version-v1.3.2-white?style=flat-square" alt="v1.3.2" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
@@ -74,16 +74,11 @@
 
 ## 安装说明 · Installation
 
-### 方式一：下载独立安装包（推荐）
-1. 前往 [**Releases**](../../releases) 下载最新版本的 **`Lutra-1.3.1-arm64.dmg`**（已内嵌完整 `libmpv` + `MoltenVK` 动态库闭包，**零 Homebrew 外部依赖**，开箱即用）。
-2. 双击打开 `.dmg`，将 **Lutra.app** 拖入右侧 **Applications（应用程序）** 文件夹。
-3. *首次打开提示*：由于独立开源应用采用本地 Ad-hoc 签名（未经过付费 Apple 公证），首次启动若遇到系统提示“无法验证开发者”，请在终端执行一次以下命令解除隔离属性即可正常打开：
-   ```zsh
-   xattr -cr /Applications/Lutra.app
-   ```
+### 从源码编译并安装（推荐）
 
-### 方式二：从源码编译打包
-环境要求：Apple Silicon Mac（`arm64`）、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
+当前正式版本为 [**v1.3.2（Build 16）**](../../releases/tag/v1.3.2)，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令构建并安装。
+
+环境要求：Apple Silicon Mac（`arm64`）、支持 macOS 26 SDK 的 Xcode 工具链、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
 
 > **最低系统版本说明**：Lutra 主程序与 `Info.plist` `LSMinimumSystemVersion` 保持声明为 `macOS 26.0`；但在 macOS 27.x 构建机上由 Homebrew 打包的动态库（`minos=27.0 / 27.2`）可能高于 `26.0`。`bundle.sh` 会在打包时自动审计并打印警告（可通过 `LUTRA_STRICT_MINOS=1` 强制拦截），若需严格在 macOS 26.0 实机运行，请在 macOS 26.0 环境或以 `26.0` 为目标重新编译依赖库。
 
@@ -92,12 +87,12 @@
 brew install mpv molten-vk meson ninja pkgconf
 
 # 2. 克隆仓库并运行回归测试 / 一键构建自包含 App 并直接安装到 /Applications/Lutra.app（默认不生成 DMG）
-git clone https://github.com/wenxiaoa/Lutra.git
+git clone --branch v1.3.2 https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 swift test
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 并直接安装到 `/Applications/Lutra.app`（如需跳过自动安装可设 `INSTALL_APP=0`，确需生成 `.dmg` 可显式传入 `BUILD_DMG=1`）。
+编译产物将自动生成在 `dist/Lutra.app` 并直接安装到 `/Applications/Lutra.app`（已有同名应用时将替换）。默认不生成 `.dmg`；如需仅构建而不安装，可运行 `INSTALL_APP=0 ./bundle.sh`；确需生成本地安装包，可运行 `INSTALL_APP=0 BUILD_DMG=1 ./bundle.sh`。
 
 ---
 
@@ -125,6 +120,8 @@ Lutra/
 ---
 
 ## 版本演进 · Changelog
+
+- **[v1.3.2](../../releases/tag/v1.3.2)**：版本号统一与播放体验精修——新增 `VERSION` 单一版本号源、脱敏诊断摘要、图片请求并发去重与隔离取消；支持画面铺满裁切（`A`）、音频同步微调、无 HUD 原画截屏（`⇧S`）、跨季自动连播及播完完成卡；优化窗口位置记忆、无障碍适配与可取消任务，发布时回归测试 `26/26` 通过。默认从源码构建并直接安装，不附带 DMG。
 
 - **[v1.3.1](../../releases/tag/v1.3.1)**：修复 `vo=gpu-next` 在上游默认 `macvk` 上下文中无视 `--wid` 独立弹出外部 `mpv` 窗口的问题——新增专为 macOS 视图内嵌定制的无窗口 `moltenvk`（`CAMetalLayer` `--wid` + `VK_EXT_metal_surface` + 线程安全 KVO 尺寸同步）渲染上下文与编译管线，补齐 `!HAVE_SWIFT` 桩函数并阻止 `player/main.c` 创建孤儿 `"mac"` 客户端导致的播放挂起与销毁死锁；同步完成安全/会话隔离加固（纯钥匙串存储、跨源重定向脱敏、纯 Swift 安全 ZIP 解包、按账号隔离本地记忆/搜索历史/外挂字幕、`PlayerSessionLifecycle` 单次停止语义、延迟创建 `libmpv`、错误与空态区分、无障碍标签及 `LutraTests` 回归测试集）。
 
