@@ -276,7 +276,7 @@ private final class MPVAsyncEngine {
         case chapters([MPVChapterItem])
         case subtitlePayload(plain: String, ass: String)
         case fileLoaded
-        case eofReached
+        case eofReached(Bool)
         case error(String)
     }
 
@@ -584,7 +584,7 @@ private final class MPVAsyncEngine {
                     let errStr = EmbyService.redactSensitiveTokens(in: String(cString: mpv_error_string(endInfo.error)))
                     emit(.error("视频流加载失败：\(errStr)（请检查代理连接或切换备用线路）"))
                 } else if endInfo.reason == MPV_END_FILE_REASON_EOF {
-                    emit(.eofReached)
+                    emit(.eofReached(true))
                 }
             }
 
@@ -615,8 +615,8 @@ private final class MPVAsyncEngine {
             }
 
         case "eof-reached":
-            if prop.format == MPV_FORMAT_FLAG, let ptr = prop.data?.assumingMemoryBound(to: CInt.self), ptr.pointee != 0 {
-                emit(.eofReached)
+            if prop.format == MPV_FORMAT_FLAG, let ptr = prop.data?.assumingMemoryBound(to: CInt.self) {
+                emit(.eofReached(ptr.pointee != 0))
             }
 
         case "time-pos":
@@ -1078,6 +1078,7 @@ final class MPVPlayerController: ObservableObject {
 
     func seekAbsolute(to seconds: Double) {
         let clamped = max(seconds, 0)
+        if didReachEOF { didReachEOF = false }
         latestSilentTimePos = clamped
         timeline.currentTime = clamped
         engine.command(["seek", String(format: "%.2f", clamped), "absolute"])
@@ -1085,6 +1086,7 @@ final class MPVPlayerController: ObservableObject {
 
     func seekRelative(by delta: Double) {
         let target = max(accuratePlaybackTime + delta, 0)
+        if didReachEOF { didReachEOF = false }
         latestSilentTimePos = target
         timeline.currentTime = target
         engine.command(["seek", String(format: "%.2f", delta), "relative"])
@@ -1178,8 +1180,32 @@ final class MPVPlayerController: ObservableObject {
         let safeTitle = cleaned.isEmpty ? "Frame" : String(cleaned.prefix(48))
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
-        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        fmt.dateFormat = "yyyyMMdd-HHmmss-SSS"
         return "Lutra_\(safeTitle)_\(fmt.string(from: date)).png"
+    }
+
+    static func uniqueScreenshotURL(
+        in directory: URL,
+        title: String,
+        date: Date = Date(),
+        fileManager: FileManager = .default
+    ) -> URL {
+        let baseFilename = sanitizedScreenshotFilename(title: title, date: date)
+        let initial = directory.appendingPathComponent(baseFilename)
+        if !fileManager.fileExists(atPath: initial.path) {
+            return initial
+        }
+        let stem = (baseFilename as NSString).deletingPathExtension
+        let ext = (baseFilename as NSString).pathExtension
+        var suffix = 2
+        while suffix < 10_000 {
+            let candidate = directory.appendingPathComponent("\(stem)_\(suffix).\(ext)")
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            suffix += 1
+        }
+        return directory.appendingPathComponent("\(stem)_\(UUID().uuidString.prefix(8)).\(ext)")
     }
 
     func captureVideoScreenshot(
@@ -1188,8 +1214,7 @@ final class MPVPlayerController: ObservableObject {
     ) {
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
-        let filename = Self.sanitizedScreenshotFilename(title: suggestedTitle)
-        let targetURL = desktop.appendingPathComponent(filename)
+        let targetURL = Self.uniqueScreenshotURL(in: desktop, title: suggestedTitle)
         engine.screenshotToFile(path: targetURL.path) { ok in
             Task { @MainActor in
                 if ok {
@@ -1421,8 +1446,8 @@ final class MPVPlayerController: ObservableObject {
             if self.isCropToFill {
                 self.engine.setProperty("panscan", "1.0")
             }
-        case .eofReached:
-            self.didReachEOF = true
+        case .eofReached(let reached):
+            if self.didReachEOF != reached { self.didReachEOF = reached }
         case .error(let msg):
             self.playerError = msg
             self.isBuffering = false

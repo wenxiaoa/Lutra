@@ -785,20 +785,26 @@ final class EmbyService: ObservableObject {
             ]
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
+            let loginStartedAt = CFAbsoluteTimeGetCurrent()
             do {
                 let (data, response) = try await session.data(for: request)
+                let loginDurMs = Int((CFAbsoluteTimeGetCurrent() - loginStartedAt) * 1000)
                 if let http = response as? HTTPURLResponse {
                     if http.statusCode == 404 && prefix == "/emby" {
+                        DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: 404, durationMs: loginDurMs, outcome: "prefix-miss")
                         continue
                     }
                     if !(200...299).contains(http.statusCode) {
+                        DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: http.statusCode, durationMs: loginDurMs, outcome: "HTTP-\(http.statusCode)", isError: true)
                         lastError = describeHTTPError(statusCode: http.statusCode)
                         break
                     }
                 }
+                let loginStatus = (response as? HTTPURLResponse)?.statusCode
 
                 let auth = try JSONDecoder().decode(EmbyAuthResponse.self, from: data)
                 guard !auth.AccessToken.isEmpty, !auth.User.Id.isEmpty else {
+                    DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: loginStatus, durationMs: loginDurMs, outcome: "auth-invalid", isError: true)
                     lastError = "服务端返回的登录凭据无效，请稍后重试"
                     break
                 }
@@ -806,9 +812,12 @@ final class EmbyService: ObservableObject {
                 let profileId = "\(normalizedBase)|\(auth.User.Id)"
                 let keychainResult = KeychainStore.saveTokenResult(auth.AccessToken, for: profileId)
                 guard keychainResult.isSuccess else {
+                    DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: loginStatus, durationMs: loginDurMs, outcome: "keychain-error", isError: true)
                     lastError = "无法将登录凭据安全写入系统钥匙串：\(keychainResult.errorDescription ?? "")"
                     break
                 }
+
+                DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: loginStatus, durationMs: loginDurMs, outcome: "ok")
 
                 var resolvedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if resolvedName.isEmpty {
@@ -854,8 +863,10 @@ final class EmbyService: ObservableObject {
                 await fetchHomeContent(force: true)
                 return true
             } catch {
+                let loginDurMs = Int((CFAbsoluteTimeGetCurrent() - loginStartedAt) * 1000)
                 let failure = NetworkSessionFactory.classifyError(error, serverURL: parsedServerURL)
                 if failure.isCancellation { return false }
+                DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", durationMs: loginDurMs, outcome: failure.diagnosticCode ?? "network-error", isError: true)
                 lastError = failure.userMessage
                 break
             }

@@ -794,6 +794,15 @@ final class LutraRegressionTests: XCTestCase {
         XCTAssertFalse(sanitizedRoute.contains("abc123def456"))
         XCTAssertFalse(sanitizedRoute.contains("99887766"))
 
+        XCTAssertEqual(
+            DiagnosticsLogger.sanitizeRouteTemplate("/Users/u1/PlayedItems/abc12"),
+            "/Users/{id}/PlayedItems/{id}"
+        )
+        XCTAssertEqual(
+            DiagnosticsLogger.sanitizeRouteTemplate("/Users/u1/FavoriteItems/xyz9"),
+            "/Users/{id}/FavoriteItems/{id}"
+        )
+
         let sanitizedOutcome = DiagnosticsLogger.sanitizeOutcome(
             "failed https://secret.example/video.mkv?api_key=MYKEY123 token=ABC999"
         )
@@ -845,11 +854,12 @@ final class LutraRegressionTests: XCTestCase {
             return (res, pngData)
         }
 
-        // 1. Concurrent deduplication: 2 callers trigger exactly 1 request and both decode non-nil NSImage
+        // 1. Concurrent deduplication: confirm t2 joins the in-flight entry before releasing response
         let dedupURL = URL(string: "https://img.example/dedup.png")!
         let t1 = Task { await pipeline.loadImage(from: dedupURL, maxPixelSize: 200) }
-        let t2 = Task { await pipeline.loadImage(from: dedupURL, maxPixelSize: 200) }
         XCTAssertEqual(requestEntered.wait(timeout: .now() + 2.0), .success)
+        let t2 = Task { await pipeline.loadImage(from: dedupURL, maxPixelSize: 200) }
+        try? await Task.sleep(nanoseconds: 30_000_000)
         releaseResponse.signal()
         let img1 = await t1.value
         let img2 = await t2.value
@@ -942,5 +952,16 @@ final class LutraRegressionTests: XCTestCase {
         XCTAssertFalse(fname.contains("/"))
         XCTAssertFalse(fname.contains(":"))
         XCTAssertFalse(fname.contains("\\"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lutra-tests-shots-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let firstURL = MPVPlayerController.uniqueScreenshotURL(in: tempDir, title: "Demo", date: fixedDate)
+        XCTAssertTrue(FileManager.default.createFile(atPath: firstURL.path, contents: Data([1])))
+        let secondURL = MPVPlayerController.uniqueScreenshotURL(in: tempDir, title: "Demo", date: fixedDate)
+        XCTAssertNotEqual(firstURL.lastPathComponent, secondURL.lastPathComponent)
+        XCTAssertTrue(secondURL.lastPathComponent.hasSuffix("_2.png"))
     }
 }

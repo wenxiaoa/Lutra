@@ -94,6 +94,13 @@ final class NowPlayingManager {
         publishLatestInfo()
     }
 
+    func updateNextTrackHandler(_ onNextTrack: (() -> Void)?, ownerToken: UUID? = nil) {
+        guard handlers != nil else { return }
+        if let ownerToken, ownerToken != activeOwnerToken { return }
+        handlers?.onNextTrack = onNextTrack
+        MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = (onNextTrack != nil)
+    }
+
     func deactivate(ownerToken: UUID? = nil) {
         if let ownerToken, ownerToken != activeOwnerToken { return }
         artworkTask?.cancel()

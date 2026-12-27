@@ -801,6 +801,7 @@ struct CinemaPlayerView: View {
         }
         .task {
             sessionBox.hasShutdown = false
+            MiniPlayerWindowCoordinator.isPlayerViewActive = true
             MiniPlayerWindowCoordinator.isTransitioningEpisode = false
             ImagePipeline.shared.trimMemoryCache()
             let keyWin = NSApplication.shared.keyWindow ?? NSApplication.shared.mainWindow
@@ -859,6 +860,7 @@ struct CinemaPlayerView: View {
             sleepBlocker.release()
             NSCursor.setHiddenUntilMouseMoves(false)
             if !MiniPlayerWindowCoordinator.isTransitioningEpisode {
+                MiniPlayerWindowCoordinator.isPlayerViewActive = false
                 if isMiniPlayerBinding, let win = clock.playerWindow ?? NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
                     isMiniPlayerBinding = false
                     MiniPlayerWindowCoordinator.exitMiniPlayer(window: win, animate: false, restoreTrafficLightsVisible: true)
@@ -1413,6 +1415,7 @@ struct CinemaPlayerView: View {
                 },
                 onSkipBackward: { delta in
                     if isAV, let p = capturedAV {
+                        self.avDidReachEOF = false
                         p.seek(to: CMTime(seconds: max(p.currentTime().seconds - delta, 0), preferredTimescale: 600))
                     } else {
                         mpvRef?.seekRelative(by: -delta)
@@ -1420,6 +1423,7 @@ struct CinemaPlayerView: View {
                 },
                 onSeekTo: { targetSec in
                     if isAV, let p = capturedAV {
+                        self.avDidReachEOF = false
                         p.seek(to: CMTime(seconds: max(targetSec, 0), preferredTimescale: 600))
                     } else {
                         mpvRef?.seekAbsolute(to: targetSec)
@@ -1621,6 +1625,10 @@ struct CinemaPlayerView: View {
 
         self.crossSeasonNextQueue = nextEpisodes
         self.crossSeasonNextEpisode = firstEp
+        NowPlayingManager.shared.updateNextTrackHandler(
+            { switchToEpisode(firstEp) },
+            ownerToken: sessionBox.nowPlayingOwnerToken
+        )
     }
 
     private func handlePlaybackTick(seconds: Double, paused: Bool) {
@@ -1715,6 +1723,7 @@ struct CinemaPlayerView: View {
     }
 
     private func closeAndSyncProgress() {
+        MiniPlayerWindowCoordinator.isPlayerViewActive = false
         emby.activeSessionHook = nil
         NSCursor.setHiddenUntilMouseMoves(false)
         if isMiniPlayerBinding, let win = clock.playerWindow ?? NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first {
@@ -2093,7 +2102,7 @@ struct CinemaPlayerView: View {
             }
             clock.wasInsideWindow = cursor.insideWindow
 
-            if !isCurrentlyPlaying {
+            if !isCurrentlyPlaying || isPlaybackCompleted {
                 clock.lastActiveTime = now
                 if !manuallyHiddenWhilePaused && !showHUD {
                     wakeFullHUD()
@@ -2299,7 +2308,9 @@ struct CinemaPlayerView: View {
 
             case 49: // Space
                 wakeFullHUD()
-                if useAVPlayerMode {
+                if isPlaybackCompleted {
+                    Task { await prepareAndStartPlayback(preserveCurrentPosition: false, forceStartFromBeginning: true) }
+                } else if useAVPlayerMode {
                     if avIsPlaying { avPlayer?.pause() } else { avPlayer?.play() }
                 } else {
                     mpvController?.togglePlayPause()
@@ -2309,6 +2320,7 @@ struct CinemaPlayerView: View {
             case 123: // Left Arrow (-10s)
                 wakeFullHUD()
                 if useAVPlayerMode, let p = avPlayer {
+                    avDidReachEOF = false
                     let t = max(p.currentTime().seconds - 10, 0)
                     p.seek(to: CMTime(seconds: t, preferredTimescale: 600))
                 } else {

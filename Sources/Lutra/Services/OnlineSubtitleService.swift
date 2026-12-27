@@ -134,6 +134,7 @@ final class OnlineSubtitleService: ObservableObject {
         emby: EmbyService
     ) async -> [OnlineSubtitleCandidate] {
         let stamp = emby.currentSessionStamp
+        let searchStartedAt = CFAbsoluteTimeGetCurrent()
         let trimmedCustom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let defaultQ = Self.defaultQuery(for: item)
         let isDefaultSearch = trimmedCustom.isEmpty || trimmedCustom.caseInsensitiveCompare(defaultQ) == .orderedSame
@@ -222,6 +223,14 @@ final class OnlineSubtitleService: ObservableObject {
                 merged.append(c)
             }
         }
+
+        let searchDurMs = Int((CFAbsoluteTimeGetCurrent() - searchStartedAt) * 1000)
+        DiagnosticsLogger.shared.record(
+            category: "subtitle",
+            route: "/subtitles/search",
+            durationMs: searchDurMs,
+            outcome: "candidates:\(merged.count)"
+        )
 
         return merged.sorted { lhs, rhs in
             if lhs.relevanceScore != rhs.relevanceScore {

@@ -382,12 +382,25 @@ extension EmbyService {
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
         let succeeded: Bool
+        var playedStatus: Int?
+        let playedStartedAt = CFAbsoluteTimeGetCurrent()
         if let (_, res) = try? await session.data(for: req),
-           let http = res as? HTTPURLResponse,
-           (200...299).contains(http.statusCode) {
-            succeeded = true
+           let http = res as? HTTPURLResponse {
+            playedStatus = http.statusCode
+            succeeded = (200...299).contains(http.statusCode)
         } else {
             succeeded = false
+        }
+        if !succeeded {
+            let durMs = Int((CFAbsoluteTimeGetCurrent() - playedStartedAt) * 1000)
+            DiagnosticsLogger.shared.record(
+                category: "network",
+                route: "/Users/{id}/PlayedItems/{id}",
+                statusCode: playedStatus,
+                durationMs: durMs,
+                outcome: playedStatus.map { "HTTP-\($0)" } ?? "network-error",
+                isError: true
+            )
         }
 
         // Ignore late response if account switched!
@@ -566,12 +579,25 @@ extension EmbyService {
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
         let succeeded: Bool
+        var favStatus: Int?
+        let favStartedAt = CFAbsoluteTimeGetCurrent()
         if let (_, res) = try? await session.data(for: req),
-           let http = res as? HTTPURLResponse,
-           (200...299).contains(http.statusCode) {
-            succeeded = true
+           let http = res as? HTTPURLResponse {
+            favStatus = http.statusCode
+            succeeded = (200...299).contains(http.statusCode)
         } else {
             succeeded = false
+        }
+        if !succeeded {
+            let durMs = Int((CFAbsoluteTimeGetCurrent() - favStartedAt) * 1000)
+            DiagnosticsLogger.shared.record(
+                category: "network",
+                route: "/Users/{id}/FavoriteItems/{id}",
+                statusCode: favStatus,
+                durationMs: durMs,
+                outcome: favStatus.map { "HTTP-\($0)" } ?? "network-error",
+                isError: true
+            )
         }
 
         guard isCurrentSession(stamp) else { return false }

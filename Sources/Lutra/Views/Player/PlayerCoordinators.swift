@@ -127,6 +127,7 @@ enum MiniPlayerWindowCoordinator {
     static var savedNormalFrame: NSRect?
     static var isTransitioningEpisode: Bool = false
     static var isMiniPlayerActive: Bool = false
+    static var isPlayerViewActive: Bool = false
 
     static func enterMiniPlayer(window win: NSWindow) {
         isMiniPlayerActive = true
@@ -169,8 +170,10 @@ enum MiniPlayerWindowCoordinator {
         }
         win.contentMinSize = NSSize(width: 1060, height: 680)
         if !win.styleMask.contains(.fullScreen) {
-            win.setFrameAutosaveName(LutraAppDelegate.mainWindowAutosaveName)
+            // Save the restored normal frame FIRST before re-attaching autosave, otherwise AppKit
+            // immediately snaps the window back to the previous cached frame on setFrameAutosaveName.
             win.saveFrame(usingName: LutraAppDelegate.mainWindowAutosaveName)
+            win.setFrameAutosaveName(LutraAppDelegate.mainWindowAutosaveName)
         }
 
         for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
@@ -302,7 +305,6 @@ final class PlayerSessionBox {
     var subtitleToastTask: Task<Void, Never>?
     var volumeToastTask: Task<Void, Never>?
     var miniPlayerTransitionTask: Task<Void, Never>?
-    var crossSeasonTask: Task<Void, Never>?
     var episodeHydrationTask: Task<Void, Never>?
     var activePlayMethod: EmbyPlayMethod = .directPlay
     var hasShutdown: Bool = false
@@ -318,8 +320,6 @@ final class PlayerSessionBox {
         volumeToastTask = nil
         miniPlayerTransitionTask?.cancel()
         miniPlayerTransitionTask = nil
-        crossSeasonTask?.cancel()
-        crossSeasonTask = nil
         episodeHydrationTask?.cancel()
         episodeHydrationTask = nil
     }
