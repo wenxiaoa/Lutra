@@ -64,9 +64,11 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
            window.frameAutosaveName != mainWindowAutosaveName {
             window.setFrameAutosaveName(mainWindowAutosaveName)
         }
-        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            window.standardWindowButton(type)?.alphaValue = 1.0
-            window.standardWindowButton(type)?.isHidden = false
+        if !MiniPlayerWindowCoordinator.isMiniPlayerActive && !MiniPlayerWindowCoordinator.isPlayerViewActive {
+            for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                window.standardWindowButton(type)?.alphaValue = 1.0
+                window.standardWindowButton(type)?.isHidden = false
+            }
         }
     }
 }

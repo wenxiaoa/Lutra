@@ -37,7 +37,7 @@ final class DiagnosticsLogger: @unchecked Sendable {
 
     private static let idParentSegments: Set<String> = [
         "users", "items", "shows", "videos", "audio", "subtitles", "seasons",
-        "genres", "persons", "remotesearch", "chapter"
+        "genres", "persons", "remotesearch", "chapter", "playeditems", "favoriteitems"
     ]
 
     private init() {}
