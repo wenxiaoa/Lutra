@@ -5,8 +5,8 @@ import Foundation
 enum ClientIdentity {
     static let clientName = "CineTV"
     static let deviceName = "Mac"
-    static let fallbackVersion = "1.3.1"
-    static let fallbackBuild = "15"
+    static let fallbackVersion = "1.3.2"
+    static let fallbackBuild = "16"
 
     static var appVersion: String {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,

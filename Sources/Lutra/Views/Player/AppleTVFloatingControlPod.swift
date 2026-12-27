@@ -29,6 +29,7 @@ struct AppleTVFloatingControlPod: View {
     let onSelectMediaSource: (String) -> Void
     let onOpenOnlineSubtitleSearch: () -> Void
     let onPickLocalSubtitle: () -> Void
+    let onCaptureScreenshot: () -> Void
     let onShowSubtitleToast: (String) -> Void
 
     private var uiScale: CGFloat {
@@ -428,6 +429,56 @@ struct AppleTVFloatingControlPod: View {
                                         }
                                     }
 
+                                    builder.addSubmenu(title: "音频同步", symbolName: "waveform") { sub in
+                                        sub.addHeader("当前偏移 \(String(format: "%+.2fs", controller.audioDelay))")
+                                        sub.addItem(title: "提前 0.25 秒 (-0.25s)") {
+                                            onUserInteract()
+                                            controller.adjustAudioDelay(by: -0.25)
+                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
+                                        }
+                                        sub.addItem(title: "提前 0.05 秒 (-0.05s)") {
+                                            onUserInteract()
+                                            controller.adjustAudioDelay(by: -0.05)
+                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
+                                        }
+                                        sub.addItem(
+                                            title: "重置为 0.00s",
+                                            checked: abs(controller.audioDelay) < 0.01
+                                        ) {
+                                            onUserInteract()
+                                            controller.adjustAudioDelay(by: 0)
+                                            onShowSubtitleToast("音频同步：+0.00s")
+                                        }
+                                        sub.addItem(title: "延后 0.05 秒 (+0.05s)") {
+                                            onUserInteract()
+                                            controller.adjustAudioDelay(by: 0.05)
+                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
+                                        }
+                                        sub.addItem(title: "延后 0.25 秒 (+0.25s)") {
+                                            onUserInteract()
+                                            controller.adjustAudioDelay(by: 0.25)
+                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
+                                        }
+                                    }
+
+                                    builder.addItem(
+                                        title: "画面铺满裁切 (A)",
+                                        checked: controller.isCropToFill,
+                                        symbolName: "arrow.up.left.and.arrow.down.right"
+                                    ) {
+                                        onUserInteract()
+                                        controller.toggleCropToFill()
+                                        onShowSubtitleToast(controller.isCropToFill ? "画面：铺满裁切" : "画面：原始比例")
+                                    }
+
+                                    builder.addItem(
+                                        title: "保存原画截屏 (⇧S)",
+                                        symbolName: "camera"
+                                    ) {
+                                        onUserInteract()
+                                        onCaptureScreenshot()
+                                    }
+
                                     builder.addSeparator()
                                     builder.addItem(
                                         title: showPlaybackStats ? "隐藏右上角播放信息" : "显示右上角播放信息",
@@ -532,6 +583,11 @@ struct PodTimelineScrubberRow: View {
         timeline.duration > 0 ? timeline.duration : fallbackDuration
     }
 
+    static func remainingTimeLabel(currentTime: Double, duration: Double) -> String {
+        guard duration.isFinite, duration > 0.5 else { return "--:--" }
+        return "-\(CinemaPlayerView.formatTime(max(duration - currentTime, 0)))"
+    }
+
     var body: some View {
         HStack(spacing: 11) {
             Text(CinemaPlayerView.formatTime(shownPos))
@@ -560,7 +616,7 @@ struct PodTimelineScrubberRow: View {
             )
             .frame(maxWidth: .infinity)
 
-            Text("-\(CinemaPlayerView.formatTime(max(shownDur - shownPos, 0)))")
+            Text(Self.remainingTimeLabel(currentTime: shownPos, duration: shownDur))
                 .font(.system(size: round(11 * uiScale), weight: .medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.58))
                 .fixedSize(horizontal: true, vertical: false)
@@ -646,33 +702,39 @@ struct AppleTVTimelineScrubber: View {
     @ViewState private var isHovered = false
     @ViewState private var hoverX: CGFloat = 0
 
+    private var hasKnownDuration: Bool {
+        duration.isFinite && duration > 0.5
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
             let safeDur = max(duration, 1)
-            let progressRatio = min(max(currentTime / safeDur, 0), 1)
-            let bufferedRatio = min(max(bufferedTime / safeDur, 0), 1)
+            let progressRatio = hasKnownDuration ? min(max(currentTime / safeDur, 0), 1) : 0
+            let bufferedRatio = hasKnownDuration ? min(max(bufferedTime / safeDur, 0), 1) : 0
             let hoverRatio = min(max(hoverX / width, 0), 1)
             let hoverTime = hoverRatio * safeDur
-            let barHeight: CGFloat = (isHovered || isDragging) ? 6.0 : 4.0
+            let barHeight: CGFloat = (hasKnownDuration && (isHovered || isDragging)) ? 6.0 : 4.0
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.22))
                     .frame(height: barHeight)
 
-                if bufferedRatio > progressRatio {
+                if hasKnownDuration && bufferedRatio > progressRatio {
                     Capsule()
                         .fill(Color.white.opacity(0.38))
                         .frame(width: width * bufferedRatio, height: barHeight)
                 }
 
-                Capsule()
-                    .fill(Color.white.opacity(0.95))
-                    .frame(width: max(width * progressRatio, barHeight), height: barHeight)
+                if hasKnownDuration {
+                    Capsule()
+                        .fill(Color.white.opacity(0.95))
+                        .frame(width: max(width * progressRatio, barHeight), height: barHeight)
+                }
 
                 // Chapter tick markers along the timeline bar
-                if safeDur > 60 && width > 180 {
+                if hasKnownDuration && safeDur > 60 && width > 180 {
                     ForEach(trickplay.chapterMarkers) { ch in
                         let r = ch.startSeconds / safeDur
                         if r > 0.015 && r < 0.985 {
@@ -685,7 +747,7 @@ struct AppleTVTimelineScrubber: View {
                     }
                 }
 
-                if isHovered || isDragging {
+                if hasKnownDuration && (isHovered || isDragging) {
                     Circle()
                         .fill(Color.white)
                         .frame(width: 12, height: 12)
@@ -695,7 +757,7 @@ struct AppleTVTimelineScrubber: View {
             }
             .frame(height: 16)
             .overlay(alignment: .topLeading) {
-                if isHovered || isDragging {
+                if hasKnownDuration && (isHovered || isDragging) {
                     let targetSec = isDragging ? currentTime : hoverTime
                     let rawX = isDragging ? (width * progressRatio) : hoverX
                     let activeCh = trickplay.activeChapter(at: targetSec)
@@ -805,11 +867,13 @@ struct AppleTVTimelineScrubber: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
+                        guard hasKnownDuration else { return }
                         let ratio = min(max(val.location.x / width, 0), 1)
                         if !isDragging { isDragging = true }
                         onDragChanged(ratio * safeDur)
                     }
                     .onEnded { val in
+                        guard hasKnownDuration else { return }
                         let ratio = min(max(val.location.x / width, 0), 1)
                         isDragging = false
                         onSeekCommitted(ratio * safeDur)
@@ -819,8 +883,9 @@ struct AppleTVTimelineScrubber: View {
         .frame(height: 16)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
-        .accessibilityValue("\(CinemaPlayerView.formatTime(currentTime))，总时长 \(CinemaPlayerView.formatTime(duration))")
+        .accessibilityValue(hasKnownDuration ? "\(CinemaPlayerView.formatTime(currentTime))，总时长 \(CinemaPlayerView.formatTime(duration))" : "时长未知")
         .accessibilityAdjustableAction { dir in
+            guard hasKnownDuration else { return }
             let step = max(min(duration * 0.02, 30), 5)
             let next = (dir == .increment) ? min(currentTime + step, duration) : max(currentTime - step, 0)
             onSeekCommitted(next)

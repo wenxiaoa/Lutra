@@ -14,82 +14,105 @@ struct LiquidGlassCluster<Content: View>: View {
     }
 }
 
-extension View {
+private struct LiquidGlassSurfaceModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let interactive: Bool
+    let tint: Color?
+    let clear: Bool
+    let borderColors: [Color]
+    let lineWidth: CGFloat
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     @ViewBuilder
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background {
+                    shape
+                        .fill(Color(red: 0.11, green: 0.11, blue: 0.14).opacity(0.96))
+                        .overlay {
+                            if let tint {
+                                shape.fill(tint.opacity(0.24))
+                            }
+                        }
+                }
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.28), lineWidth: 0.9)
+                )
+        } else if #available(macOS 26.0, *) {
+            let base = clear ? Glass.clear : Glass.regular
+            let tinted = tint != nil ? base.tint(tint) : base
+            let configured = interactive ? tinted.interactive(true) : tinted
+            content.glassEffect(configured, in: shape)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: borderColors,
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: lineWidth
+                    )
+                )
+        }
+    }
+}
+
+extension View {
     func liquidGlassCapsule(
         interactive: Bool = false,
         tint: Color? = nil,
         clear: Bool = false
     ) -> some View {
-        if #available(macOS 26.0, *) {
-            let base = clear ? Glass.clear : Glass.regular
-            let tinted = tint != nil ? base.tint(tint) : base
-            let configured = interactive ? tinted.interactive(true) : tinted
-            self.glassEffect(configured, in: Capsule())
-        } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.32), .white.opacity(0.10)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.8
-                        )
-                )
-        }
+        modifier(
+            LiquidGlassSurfaceModifier(
+                shape: Capsule(),
+                interactive: interactive,
+                tint: tint,
+                clear: clear,
+                borderColors: [.white.opacity(0.32), .white.opacity(0.10)],
+                lineWidth: 0.8
+            )
+        )
     }
 
-    @ViewBuilder
     func liquidGlassRounded(
         cornerRadius: CGFloat = 16,
         interactive: Bool = false,
         tint: Color? = nil,
         clear: Bool = false
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if #available(macOS 26.0, *) {
-            let base = clear ? Glass.clear : Glass.regular
-            let tinted = tint != nil ? base.tint(tint) : base
-            let configured = interactive ? tinted.interactive(true) : tinted
-            self.glassEffect(configured, in: shape)
-        } else {
-            self
-                .background(.ultraThinMaterial, in: shape)
-                .overlay(
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [.white.opacity(0.28), .white.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.8
-                    )
-                )
-        }
+        modifier(
+            LiquidGlassSurfaceModifier(
+                shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                interactive: interactive,
+                tint: tint,
+                clear: clear,
+                borderColors: [.white.opacity(0.28), .white.opacity(0.08)],
+                lineWidth: 0.8
+            )
+        )
     }
 
-    @ViewBuilder
     func liquidGlassCircle(
         interactive: Bool = true,
         tint: Color? = nil,
         clear: Bool = false
     ) -> some View {
-        if #available(macOS 26.0, *) {
-            let base = clear ? Glass.clear : Glass.regular
-            let tinted = tint != nil ? base.tint(tint) : base
-            let configured = interactive ? tinted.interactive(true) : tinted
-            self.glassEffect(configured, in: Circle())
-        } else {
-            self
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(
-                    Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8)
-                )
-        }
+        modifier(
+            LiquidGlassSurfaceModifier(
+                shape: Circle(),
+                interactive: interactive,
+                tint: tint,
+                clear: clear,
+                borderColors: [.white.opacity(0.28), .white.opacity(0.28)],
+                lineWidth: 0.8
+            )
+        )
     }
 }
 
@@ -103,6 +126,7 @@ struct LiquidGlassProgressPlayButton: View {
     var progress: Double = 0 // 0.0 ... 1.0
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var isHovered: Bool = false
 
     private var hasProgressFill: Bool {
@@ -171,8 +195,8 @@ struct LiquidGlassProgressPlayButton: View {
             }
         }
         .buttonStyle(.plain)
-        .scaleEffect(isHovered ? 1.025 : 1.0)
-        .animation(.spring(response: 0.24, dampingFraction: 0.8), value: isHovered)
+        .scaleEffect((isHovered && !reduceMotion) ? 1.025 : 1.0)
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: isHovered)
         .onHover { isHovered = $0 }
     }
 
@@ -214,6 +238,7 @@ struct TopLiquidGlassNavBar: View {
     let selectedTab: TopNavTab
     let onSelectTab: (TopNavTab) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var pillNamespace
     @ViewState private var hoveredTab: TopNavTab? = nil
 
@@ -242,10 +267,16 @@ struct TopLiquidGlassNavBar: View {
                         .padding(.vertical, 8)
                         .background {
                             if isSelected {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.95))
-                                    .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
-                                    .matchedGeometryEffect(id: "activeTopNavPill", in: pillNamespace)
+                                if reduceMotion {
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.95))
+                                        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+                                } else {
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.95))
+                                        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+                                        .matchedGeometryEffect(id: "activeTopNavPill", in: pillNamespace)
+                                }
                             } else if isHovered {
                                 Capsule()
                                     .fill(Color.white.opacity(0.10))

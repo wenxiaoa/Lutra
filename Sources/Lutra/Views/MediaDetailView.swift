@@ -32,6 +32,7 @@ struct MediaDetailView: View {
     @ViewState private var selectedSubtitleIndex: Int? = nil // -1 = Off, nil = Default
     @ViewState private var selectedSavedSubtitleId: String? = nil
     @ViewState private var showOnlineSubtitleSheet: Bool = false
+    @ViewState private var subtitleSheetDismissTask: Task<Void, Never>? = nil
 
     init(
         item: EmbyItem,
@@ -198,6 +199,8 @@ struct MediaDetailView: View {
         .onDisappear {
             seasonActionTask?.cancel()
             seasonActionTask = nil
+            subtitleSheetDismissTask?.cancel()
+            subtitleSheetDismissTask = nil
         }
         .onChange(of: emby.activeProfileId) { _, _ in
             seasonActionTask?.cancel()
@@ -254,7 +257,10 @@ struct MediaDetailView: View {
                         onSubtitleDownloaded: { saved, _, _ in
                             selectedSubtitleIndex = nil
                             selectedSavedSubtitleId = saved.id
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                            subtitleSheetDismissTask?.cancel()
+                            subtitleSheetDismissTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 280_000_000)
+                                guard !Task.isCancelled else { return }
                                 withAnimation(.easeOut(duration: 0.2)) {
                                     showOnlineSubtitleSheet = false
                                 }

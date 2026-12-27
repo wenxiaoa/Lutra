@@ -38,6 +38,8 @@ extension EmbyService {
         let q = comps.percentEncodedQuery ?? ""
 
         var pbResponse: EmbyPlaybackInfoResponse?
+        var pbStatusCode: Int?
+        let pbStartedAt = CFAbsoluteTimeGetCurrent()
         if let pbURL = endpointURL("/Items/\(item.Id)/PlaybackInfo?\(q)") {
             var req = URLRequest(url: pbURL)
             req.httpMethod = "POST"
@@ -47,10 +49,14 @@ extension EmbyService {
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
             if let (data, res) = try? await session.data(for: req),
-               let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                pbResponse = try? JSONDecoder().decode(EmbyPlaybackInfoResponse.self, from: data)
+               let http = res as? HTTPURLResponse {
+                pbStatusCode = http.statusCode
+                if (200...299).contains(http.statusCode) {
+                    pbResponse = try? JSONDecoder().decode(EmbyPlaybackInfoResponse.self, from: data)
+                }
             }
         }
+        let pbDurationMs = Int((CFAbsoluteTimeGetCurrent() - pbStartedAt) * 1000)
 
         guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
 
@@ -68,6 +74,13 @@ extension EmbyService {
            let fullURL = buildAuthenticatedStreamURL(from: dsPath) {
             let isHLS = fullURL.path.lowercased().contains(".m3u8")
             let method = Self.derivePlayMethod(source: chosenSource, isHLS: isHLS, usedTranscodingURL: false)
+            DiagnosticsLogger.shared.record(
+                category: "playback",
+                route: "/Items/{id}/PlaybackInfo",
+                statusCode: pbStatusCode,
+                durationMs: pbDurationMs,
+                outcome: "resolved:\(method.rawValue)"
+            )
             return ResolvedPlaybackStream(
                 url: fullURL,
                 headers: redirectSafeStreamHeaders,
@@ -87,6 +100,13 @@ extension EmbyService {
             let ext = chosenSource?.Container.map { ".\($0)" } ?? ""
             let rawPath = "/Videos/\(item.Id)/stream\(ext)?static=true&MediaSourceId=\(msId)&DeviceId=\(deviceId)&api_key=\(accessToken)"
             if let fullURL = endpointURL(rawPath) {
+                DiagnosticsLogger.shared.record(
+                    category: "playback",
+                    route: "/Items/{id}/PlaybackInfo",
+                    statusCode: pbStatusCode,
+                    durationMs: pbDurationMs,
+                    outcome: "resolved:\(EmbyPlayMethod.directPlay.rawValue):static"
+                )
                 return ResolvedPlaybackStream(
                     url: fullURL,
                     headers: redirectSafeStreamHeaders,
@@ -105,6 +125,13 @@ extension EmbyService {
         if let transPath = chosenSource?.TranscodingUrl, !transPath.isEmpty,
            let fullURL = buildAuthenticatedStreamURL(from: transPath) {
             let method = Self.derivePlayMethod(source: chosenSource, isHLS: true, usedTranscodingURL: true)
+            DiagnosticsLogger.shared.record(
+                category: "playback",
+                route: "/Items/{id}/PlaybackInfo",
+                statusCode: pbStatusCode,
+                durationMs: pbDurationMs,
+                outcome: "resolved:\(method.rawValue):hls"
+            )
             return ResolvedPlaybackStream(
                 url: fullURL,
                 headers: redirectSafeStreamHeaders,
@@ -119,7 +146,24 @@ extension EmbyService {
         }
 
         let fallbackPath = "/Videos/\(item.Id)/stream?static=true&api_key=\(accessToken)"
-        guard let fallbackURL = endpointURL(fallbackPath) else { return nil }
+        guard let fallbackURL = endpointURL(fallbackPath) else {
+            DiagnosticsLogger.shared.record(
+                category: "playback",
+                route: "/Items/{id}/PlaybackInfo",
+                statusCode: pbStatusCode,
+                durationMs: pbDurationMs,
+                outcome: "resolve-failed",
+                isError: true
+            )
+            return nil
+        }
+        DiagnosticsLogger.shared.record(
+            category: "playback",
+            route: "/Items/{id}/PlaybackInfo",
+            statusCode: pbStatusCode,
+            durationMs: pbDurationMs,
+            outcome: "resolved:\(EmbyPlayMethod.directPlay.rawValue):fallback"
+        )
         return ResolvedPlaybackStream(
             url: fallbackURL,
             headers: redirectSafeStreamHeaders,
