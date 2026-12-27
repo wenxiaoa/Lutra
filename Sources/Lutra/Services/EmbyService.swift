@@ -1394,36 +1394,55 @@ final class EmbyService: ObservableObject {
             return ([], 0, false, NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "STALE-SESSION"))
         }
         guard let url = endpointURL(path) else {
+            DiagnosticsLogger.shared.record(category: "network", route: path, outcome: "bad-url", isError: true)
             return ([], 0, false, NetworkFailure(kind: .other(nil, "Invalid URL"), userMessage: "请求地址无效", diagnosticCode: "BAD-URL"))
         }
         var req = URLRequest(url: url)
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
+        let startedAt = CFAbsoluteTimeGetCurrent()
         do {
             let (data, res) = try await session.data(for: req)
+            let durMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
             guard !Task.isCancelled, isCurrentSession(effectiveStamp) else {
                 return ([], 0, false, NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "CANCELLED"))
             }
             if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 let failure = NetworkSessionFactory.classifyHTTPStatus(http.statusCode)
+                DiagnosticsLogger.shared.record(
+                    category: "network",
+                    route: path,
+                    statusCode: http.statusCode,
+                    durationMs: durMs,
+                    outcome: failure.diagnosticCode ?? "HTTP-\(http.statusCode)",
+                    isError: true
+                )
                 if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 429 {
                     self.errorMessage = failure.userMessage
                 }
                 return ([], 0, false, failure)
             }
+            let statusCode = (res as? HTTPURLResponse)?.statusCode
             if let wrapped = try? JSONDecoder().decode(EmbyItemsResponse.self, from: data) {
+                DiagnosticsLogger.shared.record(category: "network", route: path, statusCode: statusCode, durationMs: durMs, outcome: "ok")
                 harvestPositiveUserData(from: wrapped.Items, stamp: effectiveStamp)
                 let overlaid = wrapped.Items.map { overlayLiveUserData(on: $0) }
                 return (overlaid, wrapped.TotalRecordCount ?? overlaid.count, true, nil)
             }
             if let array = try? JSONDecoder().decode([EmbyItem].self, from: data) {
+                DiagnosticsLogger.shared.record(category: "network", route: path, statusCode: statusCode, durationMs: durMs, outcome: "ok")
                 harvestPositiveUserData(from: array, stamp: effectiveStamp)
                 let overlaid = array.map { overlayLiveUserData(on: $0) }
                 return (overlaid, overlaid.count, true, nil)
             }
+            DiagnosticsLogger.shared.record(category: "network", route: path, statusCode: statusCode, durationMs: durMs, outcome: "decode-error", isError: true)
             return ([], 0, false, NetworkFailure(kind: .decoding("Invalid JSON"), userMessage: "服务器响应格式异常，请稍后重试", diagnosticCode: "DECODE"))
         } catch {
+            let durMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
             let failure = NetworkSessionFactory.classifyError(error, serverURL: activeServerOriginURL)
+            if failure.kind != .cancelled {
+                DiagnosticsLogger.shared.record(category: "network", route: path, durationMs: durMs, outcome: failure.diagnosticCode ?? "network-error", isError: true)
+            }
             return ([], 0, false, failure)
         }
     }

@@ -1,225 +1,8 @@
 import SwiftUI
 import AppKit
 import AVFoundation
-import Combine
 import CoreMedia
 import UniformTypeIdentifiers
-import IOKit.pwr_mgt
-
-/// Acquires macOS IOKit `PreventUserIdleDisplaySleep` + `ProcessInfo` activity while video is actively playing,
-/// and releases immediately on pause, EOF, error, or player exit so display never auto-locks mid-movie.
-private final class DisplaySleepBlocker {
-    private var assertionID: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
-    private var activityToken: NSObjectProtocol?
-    private var isHolding: Bool = false
-
-    func update(preventSleep: Bool) {
-        guard preventSleep != isHolding else { return }
-        if preventSleep {
-            var id: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
-            let status = IOPMAssertionCreateWithName(
-                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "Lutra Active Video Playback" as CFString,
-                &id
-            )
-            if status == kIOReturnSuccess {
-                assertionID = id
-            }
-            activityToken = ProcessInfo.processInfo.beginActivity(
-                options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
-                reason: "Lutra Active Video Playback"
-            )
-            isHolding = true
-        } else {
-            release()
-        }
-    }
-
-    func release() {
-        if assertionID != IOPMAssertionID(kIOPMNullAssertionID) {
-            IOPMAssertionRelease(assertionID)
-            assertionID = IOPMAssertionID(kIOPMNullAssertionID)
-        }
-        if let token = activityToken {
-            ProcessInfo.processInfo.endActivity(token)
-            activityToken = nil
-        }
-        isHolding = false
-    }
-
-    deinit {
-        release()
-    }
-}
-
-@MainActor
-private enum MiniPlayerWindowCoordinator {
-    static var savedNormalFrame: NSRect?
-    static var isTransitioningEpisode: Bool = false
-
-    static func enterMiniPlayer(window win: NSWindow) {
-        if savedNormalFrame == nil {
-            savedNormalFrame = win.frame
-        }
-        win.contentMinSize = NSSize(width: 360, height: 202)
-        win.level = .floating
-        win.collectionBehavior.insert(.canJoinAllSpaces)
-        win.aspectRatio = NSSize(width: 16, height: 9)
-
-        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            win.standardWindowButton(type)?.alphaValue = 0.0
-            win.standardWindowButton(type)?.isHidden = true
-        }
-
-        let visible = (win.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let pipW: CGFloat = 480
-        let pipH: CGFloat = 270
-        let targetFrame = NSRect(
-            x: visible.maxX - pipW - 24,
-            y: visible.minY + 28,
-            width: pipW,
-            height: pipH
-        )
-        win.setFrame(targetFrame, display: true, animate: true)
-    }
-
-    static func exitMiniPlayer(window win: NSWindow, animate: Bool, restoreTrafficLightsVisible: Bool) {
-        win.level = .normal
-        win.collectionBehavior.remove(.canJoinAllSpaces)
-        win.resizeIncrements = NSSize(width: 1, height: 1)
-
-        if let saved = savedNormalFrame {
-            win.setFrame(saved, display: true, animate: animate)
-            savedNormalFrame = nil
-        }
-        win.contentMinSize = NSSize(width: 1060, height: 680)
-
-        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
-            if let btn = win.standardWindowButton(type) {
-                btn.isHidden = false
-                btn.alphaValue = restoreTrafficLightsVisible ? 1.0 : 0.0
-            }
-        }
-    }
-}
-
-private final class InteractionClock {
-    var hudShownAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-    var lastActiveTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-    var lastWindowExitTime: CFAbsoluteTime = 0
-    var lastProgressReport: CFAbsoluteTime = 0
-    var lastVolumeToastTime: CFAbsoluteTime = 0
-    var lastSubtitleToastTime: CFAbsoluteTime = 0
-
-    weak var canvasNSView: PlayerCanvasInteractionOverlay.CanvasGestureNSView?
-    weak var playerWindow: NSWindow?
-    var bottomPodFrame: CGRect = .zero
-    var topLeftFrame: CGRect = .zero
-    var topRightFrame: CGRect = .zero
-    var drawerFrame: CGRect = .zero
-    var contextActionFrame: CGRect = .zero
-
-    var isMenuOpen: Bool = false
-    var isDraggingScrubber: Bool = false
-    var isDraggingVolume: Bool = false
-    var wasInsideWindow: Bool = true
-    var wasOnHUDComponent: Bool = false
-    var lastSampledCursorPt: CGPoint?
-    var lastMonitorWindowPt: NSPoint?
-
-    var preHoldSpeed: Double = 1.0
-    var isRightArrowDown: Bool = false
-    var didEnterHoldFastForward: Bool = false
-    var preMuteVolume: Double = 100
-
-    var isDraggingControl: Bool {
-        isDraggingScrubber || isDraggingVolume
-    }
-
-    /// Ground-truth AppKit physical cursor check in `"PlayerRootSpace"` top-down coordinates.
-    func evaluateCursorState(
-        hasStatsCard: Bool,
-        hasDrawer: Bool,
-        hasContextAction: Bool
-    ) -> (insideWindow: Bool, onHUDComponent: Bool, movedSignificantly: Bool) {
-        guard let nsView = canvasNSView ?? playerWindow?.contentView ?? NSApplication.shared.keyWindow?.contentView,
-              let win = nsView.window,
-              nsView.bounds.width > 10,
-              nsView.bounds.height > 10 else {
-            return (false, false, false)
-        }
-
-        let winPt = win.mouseLocationOutsideOfEventStream
-        let localPt = nsView.convert(winPt, from: nil)
-        let rawInBounds = nsView.bounds.contains(localPt)
-        let topWindowNum = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
-        let isFrontAtCursor = win.isKeyWindow || (topWindowNum == win.windowNumber)
-        let insideWindow = rawInBounds && isFrontAtCursor
-
-        let topDownPt = CGPoint(
-            x: localPt.x,
-            y: nsView.isFlipped ? localPt.y : (nsView.bounds.height - localPt.y)
-        )
-
-        var moved = false
-        if insideWindow {
-            if let prev = lastSampledCursorPt {
-                moved = hypot(topDownPt.x - prev.x, topDownPt.y - prev.y) >= 2.5
-            }
-            lastSampledCursorPt = topDownPt
-        } else {
-            lastSampledCursorPt = nil
-        }
-
-        guard insideWindow else {
-            return (false, false, false)
-        }
-
-        let onPod = bottomPodFrame.width > 10 && bottomPodFrame.insetBy(dx: -14, dy: -22).contains(topDownPt)
-        let onTopLeft = topLeftFrame.width > 10 && topLeftFrame.insetBy(dx: -10, dy: -10).contains(topDownPt)
-        let onTopRight = hasStatsCard && topRightFrame.width > 10 && topRightFrame.insetBy(dx: -10, dy: -10).contains(topDownPt)
-        let onDrawer = hasDrawer && drawerFrame.width > 10 && drawerFrame.insetBy(dx: -12, dy: -12).contains(topDownPt)
-        let onContext = hasContextAction && contextActionFrame.width > 10 && contextActionFrame.insetBy(dx: -10, dy: -10).contains(topDownPt)
-
-        return (true, onPod || onTopLeft || onTopRight || onDrawer || onContext, moved)
-    }
-}
-
-@MainActor
-private final class PlayerEngineHolder: ObservableObject {
-    private(set) var mpv: MPVPlayerController?
-    private var mpvCancellable: AnyCancellable?
-    let fallbackTimeline = MPVTimelineState()
-    let fallbackSubtitleState = MPVSubtitleState()
-
-    @discardableResult
-    func ensureMPV() -> MPVPlayerController {
-        if let existing = mpv { return existing }
-        let ctrl = MPVPlayerController()
-        self.mpv = ctrl
-        self.mpvCancellable = ctrl.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
-        return ctrl
-    }
-
-    func shutdownMPV() {
-        mpvCancellable?.cancel()
-        mpvCancellable = nil
-        mpv?.shutdown()
-        mpv = nil
-    }
-}
-
-private final class PlayerSessionBox {
-    var lifecycle = PlayerSessionLifecycle()
-    var nowPlayingOwnerToken: UUID?
-    var preResolveTask: Task<Void, Never>?
-    var reconnectTask: Task<Void, Never>?
-    var activePlayMethod: EmbyPlayMethod = .directPlay
-    var hasShutdown: Bool = false
-}
 
 // MARK: - Apple HIG Native Liquid Glass Cinema Player
 
@@ -230,6 +13,7 @@ struct CinemaPlayerView: View {
     let onClose: () -> Void
     let onSwitchEpisode: (PlaybackLaunchRequest) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var engineHolder = PlayerEngineHolder()
     @StateObject private var trickplay = TrickplayController()
     @ObservedObject private var seriesMemory = SeriesPlaybackMemoryStore.shared
@@ -278,6 +62,11 @@ struct CinemaPlayerView: View {
     @ViewState private var showUpNextPill: Bool = false
     @ViewState private var dismissedUpNextPrompt: Bool = false
     @ViewState private var resolvedEpisodeQueue: [EmbyItem] = []
+    @ViewState private var crossSeasonNextEpisode: EmbyItem? = nil
+    @ViewState private var crossSeasonNextQueue: [EmbyItem] = []
+    @ViewState private var didResolveCrossSeason: Bool = false
+    @ViewState private var avDidReachEOF: Bool = false
+    @ViewState private var previousDurationForSourceSwitch: Double? = nil
 
     @ViewState private var showEpisodeDrawer: Bool = false
     @ViewState private var showSubtitleSearchDrawer: Bool = false
@@ -300,7 +89,12 @@ struct CinemaPlayerView: View {
     private let sleepBlocker = DisplaySleepBlocker()
 
     private var shouldPreventDisplaySleep: Bool {
-        isCurrentlyPlaying && !mpvDidReachEOF && streamError == nil && mpvPlayerError == nil
+        isCurrentlyPlaying && !mpvDidReachEOF && !avDidReachEOF && streamError == nil && mpvPlayerError == nil
+    }
+
+    private var isPlaybackCompleted: Bool {
+        let reachedEOF = useAVPlayerMode ? avDidReachEOF : mpvDidReachEOF
+        return reachedEOF && nextEpisodeInQueue == nil && streamError == nil && mpvPlayerError == nil && !isResolvingStream
     }
 
     private var item: EmbyItem { fullDetailItem ?? request.item }
@@ -355,12 +149,14 @@ struct CinemaPlayerView: View {
 
     private var nextEpisodeInQueue: EmbyItem? {
         let queue = effectiveEpisodeQueue
-        guard !queue.isEmpty,
-              let idx = queue.firstIndex(where: { $0.Id == request.item.Id }),
-              idx + 1 < queue.count else {
-            return nil
+        if !queue.isEmpty,
+           let idx = queue.firstIndex(where: { $0.Id == request.item.Id }) {
+            if idx + 1 < queue.count {
+                return queue[idx + 1]
+            }
+            return crossSeasonNextEpisode
         }
-        return queue[idx + 1]
+        return crossSeasonNextEpisode
     }
 
     private var appleTVEpisodeSubtitle: String {
@@ -488,9 +284,11 @@ struct CinemaPlayerView: View {
             let idleSubtitleBottom: CGFloat = (isCompactMini ? 14 : (isWindowFullscreen ? 28 : 24)) +
                 (isCompactMini ? 0 : CGFloat(mpvSubtitleExtraLiftPt))
             let liftedSubtitleBottom: CGFloat = max(measuredPodTotalHeight + (isCompactMini ? 10 : 16), idleSubtitleBottom)
-            let bottomSyncAnimation: Animation = effectiveBottomPodVisible
-                ? .spring(response: 0.34, dampingFraction: 0.88)
-                : .easeInOut(duration: 0.50)
+            let bottomSyncAnimation: Animation? = reduceMotion
+                ? nil
+                : (effectiveBottomPodVisible
+                    ? .spring(response: 0.34, dampingFraction: 0.88)
+                    : .easeInOut(duration: 0.50))
 
             ZStack {
                 // 1. Edge-to-Edge Black Backing & Video Surface
@@ -668,8 +466,58 @@ struct CinemaPlayerView: View {
                     .liquidGlassRounded(cornerRadius: 24)
                 }
 
+                // 5B. Playback Completion Overlay (when movie or final episode finishes with no next item)
+                if isPlaybackCompleted {
+                    VStack(spacing: 16) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.white.opacity(0.92))
+
+                        VStack(spacing: 5) {
+                            Text(item.isEpisode ? "本季已全部看完" : "播放完成")
+                                .font(.system(size: 19, weight: .bold))
+                                .foregroundStyle(.white)
+                            Text(item.isEpisode ? appleTVEpisodeSubtitle : item.Name)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.68))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                        }
+
+                        HStack(spacing: 12) {
+                            Button {
+                                Task { await prepareAndStartPlayback(preserveCurrentPosition: false, forceStartFromBeginning: true) }
+                            } label: {
+                                Text("重新播放")
+                                    .font(.system(size: 13.5, weight: .bold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 9)
+                                    .background(Color.white, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                closeAndSyncProgress()
+                            } label: {
+                                Text("返回详情")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 9)
+                                    .liquidGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(32)
+                    .frame(maxWidth: min(vw - 80, 440))
+                    .liquidGlassRounded(cornerRadius: 24)
+                    .shadow(color: .black.opacity(0.5), radius: 22, y: 10)
+                }
+
                 // 6. Contextual Bottom-Right Single Action Anchor (Skip Intro OR Next Episode / Next Movie)
-                if streamError == nil && mpvPlayerError == nil {
+                if streamError == nil && mpvPlayerError == nil && !isPlaybackCompleted {
                     VStack {
                         Spacer()
                         HStack {
@@ -831,11 +679,13 @@ struct CinemaPlayerView: View {
                             onUserInteract: { wakeFullHUD() },
                             onToggleMiniPlayer: { toggleMiniPlayerMode() },
                             onSelectMediaSource: { newSourceId in
+                                previousDurationForSourceSwitch = activeDuration
                                 selectedMediaSourceId = newSourceId
                                 Task { await prepareAndStartPlayback(preserveCurrentPosition: true) }
                             },
                             onOpenOnlineSubtitleSearch: { openOnlineSubtitleDrawer() },
                             onPickLocalSubtitle: { pickLocalSubtitleFile() },
+                            onCaptureScreenshot: { captureCurrentFrameScreenshot() },
                             onShowSubtitleToast: { msg in triggerSubtitleLoadedToast(msg) }
                         )
                         .onGeometryChange(for: CGFloat.self) { proxy in
@@ -987,7 +837,11 @@ struct CinemaPlayerView: View {
             sleepBlocker.update(preventSleep: shouldPreventDisplaySleep)
 
             installKeyboardShortcuts()
-            Task { await hydrateEpisodeQueueIfNeeded() }
+            sessionBox.episodeHydrationTask?.cancel()
+            sessionBox.episodeHydrationTask = Task {
+                await hydrateEpisodeQueueIfNeeded()
+                await resolveCrossSeasonNextIfNeeded()
+            }
             await prepareAndStartPlayback()
             await autoHideLoop()
         }
@@ -996,6 +850,9 @@ struct CinemaPlayerView: View {
             guard reached, !useAVPlayerMode else { return }
             if let nextEp = nextEpisodeInQueue {
                 switchToEpisode(nextEp)
+            } else {
+                wakeFullHUD()
+                NSCursor.setHiddenUntilMouseMoves(false)
             }
         }
         .onDisappear {
@@ -1244,7 +1101,10 @@ struct CinemaPlayerView: View {
 
     // MARK: - Stream Startup, Track Mapping & Cross-Episode Preference Inheritance
 
-    private func prepareAndStartPlayback(preserveCurrentPosition: Bool = false) async {
+    private func prepareAndStartPlayback(
+        preserveCurrentPosition: Bool = false,
+        forceStartFromBeginning: Bool = false
+    ) async {
         let stamp = request.sessionStamp ?? emby.currentSessionStamp
         guard let stamp, emby.isCurrentSession(stamp) else {
             streamError = "当前登录会话已失效，请返回重试"
@@ -1254,6 +1114,7 @@ struct CinemaPlayerView: View {
 
         isResolvingStream = true
         streamError = nil
+        avDidReachEOF = false
         dismissedUpNextPrompt = false
         dismissedIntroSkip = false
         activeIntroEndSeconds = nil
@@ -1277,7 +1138,11 @@ struct CinemaPlayerView: View {
         }
 
         let currentPos = activeCurrentTime
-        let resumeTarget: Double = {
+        let priorDuration = previousDurationForSourceSwitch ?? activeDuration
+        let baseResumeTarget: Double = {
+            if forceStartFromBeginning {
+                return 0
+            }
             if preserveCurrentPosition && currentPos > 3 {
                 return currentPos
             }
@@ -1314,10 +1179,28 @@ struct CinemaPlayerView: View {
         guard !Task.isCancelled, !sessionBox.hasShutdown, emby.isCurrentSession(stamp) else { return }
 
         guard let resolved = resolvedOpt else {
+            previousDurationForSourceSwitch = nil
             streamError = "无法解析视频流地址，请检查网络或切换备用线路"
             isResolvingStream = false
             return
         }
+
+        let resumeTarget: Double
+        if preserveCurrentPosition && !forceStartFromBeginning {
+            let newSourceDuration = resolved.mediaSource?.RunTimeTicks.map { Double($0) / 10_000_000.0 } ?? 0
+            let decision = MediaVersionSwitchPolicy.resolvePosition(
+                currentSeconds: baseResumeTarget,
+                oldDuration: priorDuration,
+                newDuration: newSourceDuration
+            )
+            resumeTarget = decision.targetSeconds
+            if let note = decision.noticeMessage {
+                triggerSubtitleLoadedToast(note)
+            }
+        } else {
+            resumeTarget = baseResumeTarget
+        }
+        previousDurationForSourceSwitch = nil
 
         self.preResolvedNextCache = nil
         self.inFlightPreResolveNextId = nil
@@ -1653,6 +1536,12 @@ struct CinemaPlayerView: View {
                       emby.isCurrentSession(stamp) else { return }
                 if let nextEp = nextEpisodeInQueue {
                     switchToEpisode(nextEp)
+                } else {
+                    self.avDidReachEOF = true
+                    self.avIsPlaying = false
+                    self.sleepBlocker.update(preventSleep: false)
+                    self.wakeFullHUD()
+                    NSCursor.setHiddenUntilMouseMoves(false)
                 }
             }
         }
@@ -1691,6 +1580,47 @@ struct CinemaPlayerView: View {
                 self.resolvedEpisodeQueue = filtered
             }
         }
+    }
+
+    private func resolveCrossSeasonNextIfNeeded() async {
+        guard !didResolveCrossSeason, request.item.isEpisode else { return }
+        let queue = effectiveEpisodeQueue
+        if !queue.isEmpty,
+           let idx = queue.firstIndex(where: { $0.Id == request.item.Id }),
+           idx + 1 < queue.count {
+            return
+        }
+        let stamp = request.sessionStamp ?? emby.currentSessionStamp
+        guard let stamp, emby.isCurrentSession(stamp) else { return }
+
+        var targetItem = fullDetailItem ?? request.item
+        if targetItem.SeriesId == nil || targetItem.ParentIndexNumber == nil {
+            if let det = await emby.fetchItemDetail(itemId: targetItem.Id, stamp: stamp),
+               !Task.isCancelled, emby.isCurrentSession(stamp) {
+                self.fullDetailItem = det
+                targetItem = det
+            }
+        }
+        guard !Task.isCancelled, !sessionBox.hasShutdown, emby.isCurrentSession(stamp),
+              let seriesId = targetItem.SeriesId, !seriesId.isEmpty,
+              let currentSeasonNum = targetItem.ParentIndexNumber, currentSeasonNum >= 1 else {
+            didResolveCrossSeason = true
+            return
+        }
+
+        let seasons = await emby.fetchSeasons(seriesId: seriesId, stamp: stamp)
+        guard !Task.isCancelled, !sessionBox.hasShutdown, emby.isCurrentSession(stamp) else { return }
+        didResolveCrossSeason = true
+
+        guard let nextSeason = CrossSeasonResolver.nextRegularSeason(after: currentSeasonNum, in: seasons) else {
+            return
+        }
+        let nextEpisodes = await emby.fetchEpisodes(seriesId: seriesId, seasonId: nextSeason.Id, stamp: stamp)
+        guard !Task.isCancelled, !sessionBox.hasShutdown, emby.isCurrentSession(stamp),
+              let firstEp = nextEpisodes.first else { return }
+
+        self.crossSeasonNextQueue = nextEpisodes
+        self.crossSeasonNextEpisode = firstEp
     }
 
     private func handlePlaybackTick(seconds: Double, paused: Bool) {
@@ -1865,9 +1795,13 @@ struct CinemaPlayerView: View {
             }
         }
 
+        let nextQueue = (nextEp.Id == crossSeasonNextEpisode?.Id && !crossSeasonNextQueue.isEmpty)
+            ? crossSeasonNextQueue
+            : effectiveEpisodeQueue
+
         onSwitchEpisode(PlaybackLaunchRequest(
             item: nextEp,
-            episodeQueue: effectiveEpisodeQueue,
+            episodeQueue: nextQueue,
             inheritedSpeed: currentSpeed,
             inheritedAudioLang: currentAudioLang,
             inheritedSubLang: currentSubLang,
@@ -1942,10 +1876,7 @@ struct CinemaPlayerView: View {
 
     private func teardownEngines() {
         sessionBox.hasShutdown = true
-        sessionBox.preResolveTask?.cancel()
-        sessionBox.preResolveTask = nil
-        sessionBox.reconnectTask?.cancel()
-        sessionBox.reconnectTask = nil
+        sessionBox.cancelAllTasks()
         emby.activeSessionHook = nil
         NowPlayingManager.shared.deactivate(ownerToken: sessionBox.nowPlayingOwnerToken)
         sessionBox.nowPlayingOwnerToken = nil
@@ -1987,11 +1918,29 @@ struct CinemaPlayerView: View {
         withAnimation(.easeOut(duration: 0.18)) {
             subtitleToastText = message
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+        sessionBox.subtitleToastTask?.cancel()
+        sessionBox.subtitleToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled else { return }
             if CFAbsoluteTimeGetCurrent() - clock.lastSubtitleToastTime >= 2.3 {
                 withAnimation(.easeOut(duration: 0.24)) {
                     subtitleToastText = nil
                 }
+            }
+        }
+    }
+
+    private func captureCurrentFrameScreenshot() {
+        guard !useAVPlayerMode, let mpv = mpvController else {
+            triggerSubtitleLoadedToast("原画截屏需使用默认渲染引擎（libmpv）")
+            return
+        }
+        mpv.captureVideoScreenshot(suggestedTitle: item.Name) { result in
+            switch result {
+            case .success(let url):
+                triggerSubtitleLoadedToast("已保存原画截屏：\(url.lastPathComponent)")
+            case .failure(let err):
+                triggerSubtitleLoadedToast(err.localizedDescription)
             }
         }
     }
@@ -2042,7 +1991,10 @@ struct CinemaPlayerView: View {
         } else {
             if win.styleMask.contains(.fullScreen) {
                 win.toggleFullScreen(nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.68) {
+                sessionBox.miniPlayerTransitionTask?.cancel()
+                sessionBox.miniPlayerTransitionTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 680_000_000)
+                    guard !Task.isCancelled, !sessionBox.hasShutdown else { return }
                     isMiniPlayerBinding = true
                     MiniPlayerWindowCoordinator.enterMiniPlayer(window: win)
                 }
@@ -2093,7 +2045,10 @@ struct CinemaPlayerView: View {
                 showVolumeToast = true
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
+        sessionBox.volumeToastTask?.cancel()
+        sessionBox.volumeToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_050_000_000)
+            guard !Task.isCancelled else { return }
             if CFAbsoluteTimeGetCurrent() - clock.lastVolumeToastTime >= 0.98 {
                 withAnimation(.easeOut(duration: 0.22)) {
                     showVolumeToast = false
@@ -2247,13 +2202,24 @@ struct CinemaPlayerView: View {
             let cleanMods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
             switch event.keyCode {
-            case 1: // S (Toggle Online Subtitle Search Drawer)
+            case 0: // A (Toggle Crop-to-Fill / Aspect Ratio)
+                if !useAVPlayerMode, let mpv = mpvController, cleanMods.isEmpty {
+                    mpv.toggleCropToFill()
+                    triggerSubtitleLoadedToast(mpv.isCropToFill ? "画面：铺满裁切" : "画面：原始比例")
+                    return nil
+                }
+                return event
+
+            case 1: // S (Toggle Online Subtitle Search Drawer) / Shift+S (HUD-Free Frame Screenshot)
                 if cleanMods.isEmpty {
                     if showSubtitleSearchDrawer {
                         withAnimation(.easeOut(duration: 0.2)) { showSubtitleSearchDrawer = false }
                     } else {
                         openOnlineSubtitleDrawer()
                     }
+                    return nil
+                } else if cleanMods == .shift {
+                    captureCurrentFrameScreenshot()
                     return nil
                 }
                 return event
@@ -2486,62 +2452,5 @@ struct CinemaPlayerView: View {
             return String(format: "%.1f MB/s", bytesPerSec / 1_048_576)
         }
         return String(format: "%.0f KB/s", bytesPerSec / 1024)
-    }
-}
-
-// MARK: - AppKit Canvas Click, Double-Click & Window-Drag Overlay
-
-private struct PlayerCanvasInteractionOverlay: NSViewRepresentable {
-    let onAttachView: (CanvasGestureNSView) -> Void
-    let onSingleClick: () -> Void
-    let onDoubleClick: () -> Void
-
-    func makeNSView(context: Context) -> CanvasGestureNSView {
-        let v = CanvasGestureNSView()
-        v.onSingleClick = onSingleClick
-        v.onDoubleClick = onDoubleClick
-        DispatchQueue.main.async {
-            onAttachView(v)
-        }
-        return v
-    }
-
-    func updateNSView(_ nsView: CanvasGestureNSView, context: Context) {
-        nsView.onSingleClick = onSingleClick
-        nsView.onDoubleClick = onDoubleClick
-        onAttachView(nsView)
-    }
-
-    final class CanvasGestureNSView: NSView {
-        var onSingleClick: (() -> Void)?
-        var onDoubleClick: (() -> Void)?
-
-        private var downEvent: NSEvent?
-        private var didDragWindow: Bool = false
-
-        override func mouseDown(with event: NSEvent) {
-            downEvent = event
-            didDragWindow = false
-        }
-
-        override func mouseDragged(with event: NSEvent) {
-            guard let win = window, !win.styleMask.contains(.fullScreen), let initial = downEvent else { return }
-            let dx = abs(event.locationInWindow.x - initial.locationInWindow.x)
-            let dy = abs(event.locationInWindow.y - initial.locationInWindow.y)
-            if dx > 3 || dy > 3 {
-                didDragWindow = true
-                win.performDrag(with: initial)
-            }
-        }
-
-        override func mouseUp(with event: NSEvent) {
-            defer { downEvent = nil }
-            guard !didDragWindow else { return }
-            if event.clickCount == 2 {
-                onDoubleClick?()
-            } else if event.clickCount == 1 {
-                onSingleClick?()
-            }
-        }
     }
 }

@@ -22,8 +22,10 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { note in
-            if let win = note.object as? NSWindow {
-                Self.configureImmersiveWindow(win)
+            MainActor.assumeIsolated {
+                if let win = note.object as? NSWindow {
+                    Self.configureImmersiveWindow(win)
+                }
             }
         }
         windowObservers.append(exitObs)
@@ -44,6 +46,9 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
+    static let mainWindowAutosaveName = NSWindow.FrameAutosaveName("LutraMainWindow")
+
+    @MainActor
     static func configureImmersiveWindow(_ window: NSWindow) {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -54,6 +59,11 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
         window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.06, alpha: 1.0)
         window.isMovableByWindowBackground = false
         window.collectionBehavior.insert(.fullScreenPrimary)
+        if !window.styleMask.contains(.fullScreen),
+           !MiniPlayerWindowCoordinator.isMiniPlayerActive,
+           window.frameAutosaveName != mainWindowAutosaveName {
+            window.setFrameAutosaveName(mainWindowAutosaveName)
+        }
         for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(type)?.alphaValue = 1.0
             window.standardWindowButton(type)?.isHidden = false

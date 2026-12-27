@@ -253,8 +253,10 @@ private struct InfiniteHeroShowcasePager: View {
     private let repeatCycles = 25
     private var midCycle: Int { repeatCycles / 2 }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var activeSlotId: Int?
     @ViewState private var isHovered: Bool = false
+    @ViewState private var recenterTask: Task<Void, Never>? = nil
 
     private var slots: [HeroCarouselSlot] {
         guard items.count > 1 else {
@@ -312,8 +314,12 @@ private struct InfiniteHeroShowcasePager: View {
                     HStack(spacing: 10) {
                         Button {
                             let base = activeSlotId ?? (midCycle * items.count)
-                            withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                            if reduceMotion {
                                 activeSlotId = base - 1
+                            } else {
+                                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                    activeSlotId = base - 1
+                                }
                             }
                         } label: {
                             Image(systemName: "chevron.left")
@@ -331,12 +337,16 @@ private struct InfiniteHeroShowcasePager: View {
                                 Capsule()
                                     .fill(isCurrent ? Color.white : Color.white.opacity(0.36))
                                     .frame(width: isCurrent ? 20 : 6, height: 6)
-                                    .animation(.spring(response: 0.3, dampingFraction: 0.82), value: currentRealIndex)
+                                    .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: currentRealIndex)
                                     .onTapGesture {
                                         let base = activeSlotId ?? (midCycle * items.count)
                                         let delta = idx - currentRealIndex
-                                        withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                        if reduceMotion {
                                             activeSlotId = base + delta
+                                        } else {
+                                            withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                                activeSlotId = base + delta
+                                            }
                                         }
                                     }
                             }
@@ -347,8 +357,12 @@ private struct InfiniteHeroShowcasePager: View {
 
                         Button {
                             let base = activeSlotId ?? (midCycle * items.count)
-                            withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                            if reduceMotion {
                                 activeSlotId = base + 1
+                            } else {
+                                withAnimation(.spring(response: 0.45, dampingFraction: 0.86)) {
+                                    activeSlotId = base + 1
+                                }
                             }
                         } label: {
                             Image(systemName: "chevron.right")
@@ -379,7 +393,10 @@ private struct InfiniteHeroShowcasePager: View {
             let maxSafe = (repeatCycles - 4) * items.count
             if slot < minSafe || slot >= maxSafe {
                 let target = midCycle * items.count + (((slot % items.count) + items.count) % items.count)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                recenterTask?.cancel()
+                recenterTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard !Task.isCancelled else { return }
                     var tx = Transaction()
                     tx.disablesAnimations = true
                     withTransaction(tx) {
@@ -388,11 +405,15 @@ private struct InfiniteHeroShowcasePager: View {
                 }
             }
         }
-        .task(id: items.count) {
-            guard items.count > 1 else { return }
+        .onDisappear {
+            recenterTask?.cancel()
+            recenterTask = nil
+        }
+        .task(id: "\(items.count)-\(reduceMotion)") {
+            guard items.count > 1, !reduceMotion else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 8_500_000_000)
-                guard !isHovered, items.count > 1 else { continue }
+                guard !isHovered, items.count > 1, !reduceMotion else { continue }
                 let base = activeSlotId ?? (midCycle * items.count)
                 withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
                     activeSlotId = base + 1

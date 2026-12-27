@@ -369,6 +369,7 @@ private final class MPVAsyncEngine {
         if status < 0 {
             mpv_terminate_destroy(handle)
             self.mpv = nil
+            DiagnosticsLogger.shared.record(category: "playback", route: "/player/mpv/init", outcome: "init-error:\(status)", isError: true)
             emit(.error("初始化播放引擎失败（\(status)）"))
             return
         }
@@ -455,6 +456,33 @@ private final class MPVAsyncEngine {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isShuttingDown else { return }
             self.commandAsync(handle, args)
+        }
+    }
+
+    func screenshotToFile(path: String, completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isShuttingDown else {
+                completion(false)
+                return
+            }
+            var cStrings: [UnsafePointer<CChar>?] = ["screenshot-to-file", path, "video"].map { UnsafePointer(strdup($0)) }
+            cStrings.append(nil)
+            defer {
+                for ptr in cStrings where ptr != nil {
+                    free(UnsafeMutablePointer(mutating: ptr))
+                }
+            }
+            let status: Int32 = cStrings.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return -1 }
+                return mpv_command(handle, base)
+            }
+            let exists = FileManager.default.fileExists(atPath: path)
+            if status < 0 || !exists {
+                DiagnosticsLogger.shared.record(category: "playback", route: "/player/mpv/screenshot", outcome: "status:\(status)", isError: true)
+            } else {
+                DiagnosticsLogger.shared.record(category: "playback", route: "/player/mpv/screenshot", outcome: "ok")
+            }
+            completion(status >= 0 && exists)
         }
     }
 
@@ -552,6 +580,7 @@ private final class MPVAsyncEngine {
             if let endPtr = ev.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                 let endInfo = endPtr.pointee
                 if endInfo.reason == MPV_END_FILE_REASON_ERROR {
+                    DiagnosticsLogger.shared.record(category: "playback", route: "/player/mpv/stream", outcome: "end-file-error:\(endInfo.error)", isError: true)
                     let errStr = EmbyService.redactSensitiveTokens(in: String(cString: mpv_error_string(endInfo.error)))
                     emit(.error("视频流加载失败：\(errStr)（请检查代理连接或切换备用线路）"))
                 } else if endInfo.reason == MPV_END_FILE_REASON_EOF {
@@ -854,6 +883,7 @@ final class MPVPlayerController: ObservableObject {
     @Published var playbackSpeed: Double = 1.0
     @Published var subtitleScale: Double = 1.0
     @Published var subtitleDelay: Double = 0.0
+    @Published var audioDelay: Double = 0.0
     @Published var assRenderMode: ASSRenderMode = .nativeEffects
     @Published var bufferProfile: PlaybackBufferProfile = .standard
     /// Optional extra upward offset (in points) when controls are hidden (0 = crisp Apple TV bottom 24pt default)
@@ -882,6 +912,7 @@ final class MPVPlayerController: ObservableObject {
     private var latestRawSubPlain: String = ""
     private var latestRawSubAss: String = ""
     private var isShutDown = false
+    private var scheduledRefreshTasks: [UUID: Task<Void, Never>] = [:]
 
     /// Always returns the real-time playback position even while HUD telemetry updates are suspended (`showHUD == false`).
     var accuratePlaybackTime: Double {
@@ -993,6 +1024,12 @@ final class MPVPlayerController: ObservableObject {
             if abs(self.subtitleDelay) >= 0.01 {
                 self.engine.setProperty("sub-delay", String(format: "%.2f", self.subtitleDelay))
             }
+            if abs(self.audioDelay) >= 0.01 {
+                self.engine.setProperty("audio-delay", String(format: "%.2f", self.audioDelay))
+            }
+            if self.isCropToFill {
+                self.engine.setProperty("panscan", "1.0")
+            }
         }
 
         if readyHandle != nil {
@@ -1058,9 +1095,7 @@ final class MPVPlayerController: ObservableObject {
             isPlaying = false
         }
         engine.command([forward ? "frame-step" : "frame-back-step"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-            self?.attachedBridge?.markForceRedraw()
-        }
+        scheduleDelayedRefresh(delays: [0.04], refreshSubtitles: false, forceRedraw: true)
     }
 
     /// Cycles through `关闭 -> Track 1 -> Track 2 -> ... -> 关闭` and returns the active track label for HUD feedback.
@@ -1105,9 +1140,7 @@ final class MPVPlayerController: ObservableObject {
         UserDefaults.standard.set(scale, forKey: "emby_sub_scale")
         engine.setProperty("sub-scale", String(format: "%.2f", scale))
         if !isPlaying {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                self?.attachedBridge?.markForceRedraw()
-            }
+            scheduleDelayedRefresh(delays: [0.03], refreshSubtitles: false, forceRedraw: true)
         }
     }
 
@@ -1122,9 +1155,54 @@ final class MPVPlayerController: ObservableObject {
         subtitleDelay = next
         engine.setProperty("sub-delay", String(format: "%.2f", next))
         engine.refreshSubtitleSnapshot()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-            self?.engine.refreshSubtitleSnapshot()
-            self?.attachedBridge?.markForceRedraw()
+        scheduleDelayedRefresh(delays: [0.04], refreshSubtitles: true, forceRedraw: true)
+    }
+
+    func setAudioDelay(_ exactSeconds: Double) {
+        let clamped = min(max(round(exactSeconds * 100.0) / 100.0, -5.0), 5.0)
+        audioDelay = clamped
+        engine.setProperty("audio-delay", String(format: "%.2f", clamped))
+    }
+
+    func adjustAudioDelay(by delta: Double) {
+        let next = (delta == 0) ? 0.0 : min(max(round((audioDelay + delta) * 100.0) / 100.0, -5.0), 5.0)
+        audioDelay = next
+        engine.setProperty("audio-delay", String(format: "%.2f", next))
+    }
+
+    static func sanitizedScreenshotFilename(title: String, date: Date = Date()) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.controlCharacters).union(.newlines)
+        let cleaned = title.components(separatedBy: invalid).joined(separator: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: "_")
+        let safeTitle = cleaned.isEmpty ? "Frame" : String(cleaned.prefix(48))
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd-HHmmss"
+        return "Lutra_\(safeTitle)_\(fmt.string(from: date)).png"
+    }
+
+    func captureVideoScreenshot(
+        suggestedTitle: String,
+        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+    ) {
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+        let filename = Self.sanitizedScreenshotFilename(title: suggestedTitle)
+        let targetURL = desktop.appendingPathComponent(filename)
+        engine.screenshotToFile(path: targetURL.path) { ok in
+            Task { @MainActor in
+                if ok {
+                    completion(.success(targetURL))
+                } else {
+                    let err = NSError(
+                        domain: "com.local.lutra.mac.screenshot",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "截屏失败，请确认视频画面已开始渲染"]
+                    )
+                    completion(.failure(err))
+                }
+            }
         }
     }
 
@@ -1134,17 +1212,13 @@ final class MPVPlayerController: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: ASSRenderMode.storageKey)
         syncSubtitleRenderPipeline()
         engine.refreshSubtitleSnapshot()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.attachedBridge?.markForceRedraw()
-        }
+        scheduleDelayedRefresh(delays: [0.03], refreshSubtitles: false, forceRedraw: true)
     }
 
     func toggleCropToFill() {
         isCropToFill.toggle()
         engine.setProperty("panscan", isCropToFill ? "1.0" : "0.0")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            self?.attachedBridge?.markForceRedraw()
-        }
+        scheduleDelayedRefresh(delays: [0.03], refreshSubtitles: false, forceRedraw: true)
     }
 
     func selectAudioTrack(id: Int) {
@@ -1168,10 +1242,7 @@ final class MPVPlayerController: ObservableObject {
             syncSubtitleRenderPipeline()
             engine.refreshSubtitleSnapshot()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-            self?.engine.refreshSubtitleSnapshot()
-            self?.attachedBridge?.markForceRedraw()
-        }
+        scheduleDelayedRefresh(delays: [0.04], refreshSubtitles: true, forceRedraw: true)
     }
 
     func addExternalSubtitle(fileOrURL: String, title: String? = nil, lang: String? = nil) {
@@ -1193,12 +1264,26 @@ final class MPVPlayerController: ObservableObject {
         }
 
         // Force paused-frame refresh once libmpv finishes indexing the newly added subtitle file
-        for delay in [0.06, 0.18] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, !self.isShutDown else { return }
-                self.engine.refreshSubtitleSnapshot()
-                self.attachedBridge?.markForceRedraw()
+        scheduleDelayedRefresh(delays: [0.06, 0.18], refreshSubtitles: true, forceRedraw: true)
+    }
+
+    private func scheduleDelayedRefresh(delays: [Double], refreshSubtitles: Bool, forceRedraw: Bool) {
+        for delay in delays {
+            let token = UUID()
+            let nanos = UInt64(max(delay, 0) * 1_000_000_000)
+            let task = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: nanos)
+                guard let self else { return }
+                defer { self.scheduledRefreshTasks.removeValue(forKey: token) }
+                guard !Task.isCancelled, !self.isShutDown else { return }
+                if refreshSubtitles {
+                    self.engine.refreshSubtitleSnapshot()
+                }
+                if forceRedraw {
+                    self.attachedBridge?.markForceRedraw()
+                }
             }
+            scheduledRefreshTasks[token] = task
         }
     }
 
@@ -1247,6 +1332,10 @@ final class MPVPlayerController: ObservableObject {
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
+        for task in scheduledRefreshTasks.values {
+            task.cancel()
+        }
+        scheduledRefreshTasks.removeAll()
         pendingLoadAction = nil
         attachedBridge?.destroyRenderContext()
         readyHandle = nil
@@ -1325,6 +1414,12 @@ final class MPVPlayerController: ObservableObject {
             }
             if abs(self.subtitleDelay) >= 0.01 {
                 self.engine.setProperty("sub-delay", String(format: "%.2f", self.subtitleDelay))
+            }
+            if abs(self.audioDelay) >= 0.01 {
+                self.engine.setProperty("audio-delay", String(format: "%.2f", self.audioDelay))
+            }
+            if self.isCropToFill {
+                self.engine.setProperty("panscan", "1.0")
             }
         case .eofReached:
             self.didReachEOF = true

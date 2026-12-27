@@ -758,4 +758,189 @@ final class LutraRegressionTests: XCTestCase {
         XCTAssertNotNil(service.errorMessage)
         XCTAssertTrue(service.errorMessage?.contains("401") == true)
     }
+
+    // MARK: - v1.3.2 Polish Regression Tests
+
+    func testVersionFileMatchesClientIdentityFallbacks() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFileURL
+            .deletingLastPathComponent() // LutraTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+        let versionFile = repoRoot.appendingPathComponent("VERSION")
+        let contents = try String(contentsOf: versionFile, encoding: .utf8)
+        var values: [String: String] = [:]
+        for line in contents.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                values[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                    String(parts[1]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        XCTAssertEqual(values["LUTRA_VERSION"], ClientIdentity.fallbackVersion)
+        XCTAssertEqual(values["LUTRA_BUILD"], ClientIdentity.fallbackBuild)
+    }
+
+    func testDiagnosticsLoggerSanitizesRoutesAndRedactsSecretsAndCapsBuffer() {
+        let logger = DiagnosticsLogger.shared
+        logger.resetForTesting()
+        defer { logger.resetForTesting() }
+
+        let sanitizedRoute = DiagnosticsLogger.sanitizeRouteTemplate(
+            "https://example.invalid/emby/Users/abc123def456/Items/99887766/PlaybackInfo?api_key=TOPSECRET&UserId=UID"
+        )
+        XCTAssertEqual(sanitizedRoute, "/emby/Users/{id}/Items/{id}/PlaybackInfo")
+        XCTAssertFalse(sanitizedRoute.contains("TOPSECRET"))
+        XCTAssertFalse(sanitizedRoute.contains("abc123def456"))
+        XCTAssertFalse(sanitizedRoute.contains("99887766"))
+
+        let sanitizedOutcome = DiagnosticsLogger.sanitizeOutcome(
+            "failed https://secret.example/video.mkv?api_key=MYKEY123 token=ABC999"
+        )
+        XCTAssertFalse(sanitizedOutcome.contains("secret.example"))
+        XCTAssertFalse(sanitizedOutcome.contains("MYKEY123"))
+        XCTAssertFalse(sanitizedOutcome.contains("ABC999"))
+        XCTAssertTrue(sanitizedOutcome.contains("[url]"))
+        XCTAssertTrue(sanitizedOutcome.contains("[redacted]"))
+
+        for i in 0..<(DiagnosticsLogger.maxEvents + 15) {
+            logger.record(
+                category: "network",
+                route: "/Users/user\(i)abcdef/Items/\(100000 + i)/Resume?api_key=SECRETKEY",
+                statusCode: 200,
+                durationMs: i,
+                outcome: "ok"
+            )
+        }
+        let events = logger.recentEvents()
+        XCTAssertEqual(events.count, DiagnosticsLogger.maxEvents)
+        XCTAssertEqual(events.first?.durationMs, 15)
+        XCTAssertEqual(events.last?.durationMs, DiagnosticsLogger.maxEvents + 14)
+
+        let summary = logger.exportSanitizedSummary(engineName: "mpv", bufferProfile: "standard")
+        XCTAssertFalse(summary.contains("SECRETKEY"))
+        XCTAssertFalse(summary.contains("user0abcdef"))
+        XCTAssertTrue(summary.contains("/Users/{id}/Items/{id}/Resume"))
+    }
+
+    func testImagePipelineAtomicDedupAndWaiterIsolatedCancellation() async throws {
+        MockURLProtocol.reset()
+        defer { MockURLProtocol.reset() }
+
+        let pngData = try XCTUnwrap(Data(
+            base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        ))
+        let pipeline = ImagePipeline(session: SyntheticFixtures.makeMockSession())
+        let lock = NSLock()
+        var requestCount = 0
+        var requestEntered = DispatchSemaphore(value: 0)
+        var releaseResponse = DispatchSemaphore(value: 0)
+
+        MockURLProtocol.handler = { req in
+            lock.withLock { requestCount += 1 }
+            requestEntered.signal()
+            _ = releaseResponse.wait(timeout: .now() + 3.0)
+            let url = req.url!
+            let res = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/png"])!
+            return (res, pngData)
+        }
+
+        // 1. Concurrent deduplication: 2 callers trigger exactly 1 request and both decode non-nil NSImage
+        let dedupURL = URL(string: "https://img.example/dedup.png")!
+        let t1 = Task { await pipeline.loadImage(from: dedupURL, maxPixelSize: 200) }
+        let t2 = Task { await pipeline.loadImage(from: dedupURL, maxPixelSize: 200) }
+        XCTAssertEqual(requestEntered.wait(timeout: .now() + 2.0), .success)
+        releaseResponse.signal()
+        let img1 = await t1.value
+        let img2 = await t2.value
+        XCTAssertNotNil(img1)
+        XCTAssertNotNil(img2)
+        XCTAssertEqual(lock.withLock { requestCount }, 1)
+
+        // 2. Waiter-isolated cancellation: cancelling waiter A returns nil promptly while waiter B succeeds
+        requestEntered = DispatchSemaphore(value: 0)
+        releaseResponse = DispatchSemaphore(value: 0)
+        let isoURL = URL(string: "https://img.example/isolated.png")!
+        let waiterA = Task { await pipeline.loadImage(from: isoURL, maxPixelSize: 200) }
+        XCTAssertEqual(requestEntered.wait(timeout: .now() + 2.0), .success)
+        let waiterB = Task { await pipeline.loadImage(from: isoURL, maxPixelSize: 200) }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        waiterA.cancel()
+        let resA = await waiterA.value
+        XCTAssertNil(resA)
+        releaseResponse.signal()
+        let resB = await waiterB.value
+        XCTAssertNotNil(resB)
+        XCTAssertEqual(lock.withLock { requestCount }, 2)
+
+        // 3. Single waiter cancellation aborts in-flight entry cleanly and subsequent retry succeeds
+        requestEntered = DispatchSemaphore(value: 0)
+        releaseResponse = DispatchSemaphore(value: 0)
+        let retryURL = URL(string: "https://img.example/retry.png")!
+        let solo = Task { await pipeline.loadImage(from: retryURL, maxPixelSize: 200) }
+        XCTAssertEqual(requestEntered.wait(timeout: .now() + 2.0), .success)
+        solo.cancel()
+        let soloRes = await solo.value
+        XCTAssertNil(soloRes)
+        releaseResponse.signal()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        requestEntered = DispatchSemaphore(value: 0)
+        releaseResponse = DispatchSemaphore(value: 0)
+        releaseResponse.signal()
+        let retryRes = await pipeline.loadImage(from: retryURL, maxPixelSize: 200)
+        XCTAssertEqual(requestEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertNotNil(retryRes)
+        XCTAssertEqual(lock.withLock { requestCount }, 4)
+    }
+
+    func testMediaVersionSwitchPolicyHandlesNormalAndMismatchedDurations() {
+        let normal = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 1800, oldDuration: 7200, newDuration: 7205)
+        XCTAssertEqual(normal.targetSeconds, 1800)
+        XCTAssertFalse(normal.wasAdjustedForDurationMismatch)
+        XCTAssertNil(normal.noticeMessage)
+
+        let directorsCut = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 1800, oldDuration: 7200, newDuration: 8400)
+        XCTAssertEqual(directorsCut.targetSeconds, 1800)
+        XCTAssertTrue(directorsCut.wasAdjustedForDurationMismatch)
+        XCTAssertNotNil(directorsCut.noticeMessage)
+
+        let clampedShort = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 7198, oldDuration: 7200, newDuration: 6800)
+        XCTAssertEqual(clampedShort.targetSeconds, 6790)
+        XCTAssertTrue(clampedShort.wasAdjustedForDurationMismatch)
+        XCTAssertNotNil(clampedShort.noticeMessage)
+
+        let unknownDur = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 600, oldDuration: 7200, newDuration: 0)
+        XCTAssertEqual(unknownDur.targetSeconds, 600)
+        XCTAssertFalse(unknownDur.wasAdjustedForDurationMismatch)
+        XCTAssertNil(unknownDur.noticeMessage)
+    }
+
+    func testCrossSeasonResolverSkipsSpecialsAndPicksNextRegularSeason() throws {
+        let specials = try SyntheticFixtures.decodeItem(#"{"Id":"s0","Name":"Specials","Type":"Season","IndexNumber":0}"#)
+        let s1 = try SyntheticFixtures.decodeItem(#"{"Id":"s1","Name":"Season 1","Type":"Season","IndexNumber":1}"#)
+        let s3 = try SyntheticFixtures.decodeItem(#"{"Id":"s3","Name":"Season 3","Type":"Season","IndexNumber":3}"#)
+        let s2 = try SyntheticFixtures.decodeItem(#"{"Id":"s2","Name":"Season 2","Type":"Season","IndexNumber":2}"#)
+
+        let list = [s3, specials, s1, s2]
+        XCTAssertEqual(CrossSeasonResolver.nextRegularSeason(after: 1, in: list)?.Id, "s2")
+        XCTAssertEqual(CrossSeasonResolver.nextRegularSeason(after: 2, in: list)?.Id, "s3")
+        XCTAssertNil(CrossSeasonResolver.nextRegularSeason(after: 3, in: list))
+        XCTAssertEqual(CrossSeasonResolver.nextRegularSeason(after: 0, in: list)?.Id, "s1")
+    }
+
+    @MainActor
+    func testUnknownDurationRemainingTimeLabelAndScreenshotFilename() {
+        XCTAssertEqual(PodTimelineScrubberRow.remainingTimeLabel(currentTime: 42, duration: 0), "--:--")
+        XCTAssertEqual(PodTimelineScrubberRow.remainingTimeLabel(currentTime: 42, duration: .nan), "--:--")
+        XCTAssertEqual(PodTimelineScrubberRow.remainingTimeLabel(currentTime: 42, duration: 100), "-00:58")
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let fname = MPVPlayerController.sanitizedScreenshotFilename(title: "Foo/Bar:Baz\\Test*?", date: fixedDate)
+        XCTAssertTrue(fname.hasPrefix("Lutra_Foo_Bar_Baz_Test_"))
+        XCTAssertTrue(fname.hasSuffix(".png"))
+        XCTAssertFalse(fname.contains("/"))
+        XCTAssertFalse(fname.contains(":"))
+        XCTAssertFalse(fname.contains("\\"))
+    }
 }

@@ -8,8 +8,31 @@ export HOMEBREW_PREFIX
 export PATH="${HOMEBREW_PREFIX}/bin:/usr/local/bin:$PATH"
 
 APP_NAME="Lutra"
-VERSION="${LUTRA_VERSION:-1.3.1}"
-BUILD_NUM="${LUTRA_BUILD:-15}"
+VERSION_FILE="VERSION"
+if [[ ! -f "${VERSION_FILE}" ]]; then
+    echo "❌ Missing ${VERSION_FILE} single source of truth." >&2
+    exit 1
+fi
+FILE_VERSION="$(grep -E '^LUTRA_VERSION=' "${VERSION_FILE}" | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]')"
+FILE_BUILD="$(grep -E '^LUTRA_BUILD=' "${VERSION_FILE}" | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]')"
+if [[ -z "${FILE_VERSION}" || -z "${FILE_BUILD}" ]]; then
+    echo "❌ ${VERSION_FILE} must define LUTRA_VERSION and LUTRA_BUILD." >&2
+    exit 1
+fi
+VERSION_OVERRIDDEN=0
+if [[ -n "${LUTRA_VERSION:-}" || -n "${LUTRA_BUILD:-}" ]]; then
+    VERSION_OVERRIDDEN=1
+fi
+VERSION="${LUTRA_VERSION:-${FILE_VERSION}}"
+BUILD_NUM="${LUTRA_BUILD:-${FILE_BUILD}}"
+if [[ "${VERSION_OVERRIDDEN}" == "0" ]]; then
+    SWIFT_VER="$(grep -E 'fallbackVersion[[:space:]]*=' Sources/Lutra/Services/ClientIdentity.swift | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+    SWIFT_BUILD="$(grep -E 'fallbackBuild[[:space:]]*=' Sources/Lutra/Services/ClientIdentity.swift | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+    if [[ "${SWIFT_VER}" != "${FILE_VERSION}" || "${SWIFT_BUILD}" != "${FILE_BUILD}" ]]; then
+        echo "❌ Version mismatch: VERSION has ${FILE_VERSION} (${FILE_BUILD}), ClientIdentity.swift has ${SWIFT_VER} (${SWIFT_BUILD})." >&2
+        exit 1
+    fi
+fi
 INSTALL_APP="${INSTALL_APP:-1}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 BUILD_DMG="${BUILD_DMG:-0}"

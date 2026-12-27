@@ -8,30 +8,55 @@ import SwiftUI
 final class ImagePipeline {
     static let shared = ImagePipeline()
 
+    private final class WaiterSlot {
+        var continuation: CheckedContinuation<NSImage?, Never>?
+        var cancelled = false
+        var entry: InFlightEntry?
+    }
+
+    private final class InFlightEntry {
+        let id = UUID()
+        let generation: UInt64
+        var waiters: [UUID: WaiterSlot] = [:]
+        var isCompleted = false
+        var task: Task<Void, Never>?
+
+        init(generation: UInt64) {
+            self.generation = generation
+        }
+    }
+
     private let memoryCache = NSCache<NSString, NSImage>()
     private let diskCache: URLCache
     private let session: URLSession
-    private var inFlightTasks: [String: Task<NSImage?, Never>] = [:]
+    private var inFlightEntries: [String: InFlightEntry] = [:]
     private var cacheGeneration: UInt64 = 0
     private let lock = NSLock()
 
-    private init() {
-        memoryCache.countLimit = 600
-        memoryCache.totalCostLimit = 320 * 1024 * 1024 // 320 MB pre-decoded bitmap cache
-
+    private convenience init() {
         let cache = URLCache(
             memoryCapacity: 48 * 1024 * 1024,
             diskCapacity: 640 * 1024 * 1024,
             diskPath: "LutraArtworkCache"
         )
-        self.diskCache = cache
-        self.session = NetworkSessionFactory.makeDefaultSession(
+        let defaultSession = NetworkSessionFactory.makeDefaultSession(
             timeout: 20,
             maxConnectionsPerHost: 6,
             userAgent: ClientIdentity.userAgent,
             urlCache: cache,
             cachePolicy: .returnCacheDataElseLoad
         )
+        self.init(session: defaultSession, diskCache: cache)
+    }
+
+    internal init(
+        session: URLSession,
+        diskCache: URLCache = URLCache(memoryCapacity: 0, diskCapacity: 0, diskPath: nil)
+    ) {
+        self.memoryCache.countLimit = 600
+        self.memoryCache.totalCostLimit = 320 * 1024 * 1024 // 320 MB pre-decoded bitmap cache
+        self.diskCache = diskCache
+        self.session = session
     }
 
     private func cacheKey(url: URL, maxPixelSize: Int, headers: [String: String]) -> String {
@@ -58,18 +83,41 @@ final class ImagePipeline {
         }
     }
 
-    /// Clears RAM cache & cancels pending tasks when switching/logging out accounts.
-    func resetMemoryForAccountSwitch() {
-        let tasksToCancel: [Task<NSImage?, Never>] = lock.withLock {
+    private func cancelAllInFlight() {
+        let (tasksToCancel, continuationsToResume): ([Task<Void, Never>], [CheckedContinuation<NSImage?, Never>]) = lock.withLock {
             cacheGeneration &+= 1
             memoryCache.removeAllObjects()
-            let pending = Array(inFlightTasks.values)
-            inFlightTasks.removeAll()
-            return pending
+            var tasks: [Task<Void, Never>] = []
+            var conts: [CheckedContinuation<NSImage?, Never>] = []
+            for entry in inFlightEntries.values {
+                guard !entry.isCompleted else { continue }
+                entry.isCompleted = true
+                if let task = entry.task {
+                    tasks.append(task)
+                }
+                for slot in entry.waiters.values {
+                    if let cont = slot.continuation {
+                        conts.append(cont)
+                        slot.continuation = nil
+                    }
+                    slot.entry = nil
+                }
+                entry.waiters.removeAll()
+            }
+            inFlightEntries.removeAll()
+            return (tasks, conts)
+        }
+        for cont in continuationsToResume {
+            cont.resume(returning: nil)
         }
         for t in tasksToCancel {
             t.cancel()
         }
+    }
+
+    /// Clears RAM cache & cancels pending tasks when switching/logging out accounts.
+    func resetMemoryForAccountSwitch() {
+        cancelAllInFlight()
     }
 
     func diskCacheUsageBytes() -> Int {
@@ -77,16 +125,7 @@ final class ImagePipeline {
     }
 
     func clearDiskAndMemoryCaches() {
-        let tasksToCancel: [Task<NSImage?, Never>] = lock.withLock {
-            cacheGeneration &+= 1
-            memoryCache.removeAllObjects()
-            let pending = Array(inFlightTasks.values)
-            inFlightTasks.removeAll()
-            return pending
-        }
-        for t in tasksToCancel {
-            t.cancel()
-        }
+        cancelAllInFlight()
         diskCache.removeAllCachedResponses()
     }
 
@@ -95,53 +134,120 @@ final class ImagePipeline {
         if let hit = memoryCache.object(forKey: key as NSString) {
             return hit
         }
-
-        let (existingTask, capturedGen): (Task<NSImage?, Never>?, UInt64) = lock.withLock {
-            (inFlightTasks[key], cacheGeneration)
-        }
-        if let existingTask {
-            return await existingTask.value
+        if Task.isCancelled {
+            return nil
         }
 
-        let task = Task.detached(priority: .utility) { [weak self] () -> NSImage? in
-            guard let self else { return nil }
-            var request = URLRequest(url: url)
-            request.cachePolicy = .returnCacheDataElseLoad
-            for (k, v) in headers {
-                request.setValue(v, forHTTPHeaderField: k)
+        let waiterId = UUID()
+        let slot = WaiterSlot()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<NSImage?, Never>) in
+                let immediateResult: NSImage?? = lock.withLock {
+                    if slot.cancelled || Task.isCancelled {
+                        slot.cancelled = true
+                        return Optional<NSImage?>.some(nil)
+                    }
+                    if let hit = memoryCache.object(forKey: key as NSString) {
+                        return Optional<NSImage?>.some(hit)
+                    }
+
+                    let entry: InFlightEntry
+                    if let existing = inFlightEntries[key], !existing.isCompleted {
+                        entry = existing
+                    } else {
+                        let created = InFlightEntry(generation: cacheGeneration)
+                        inFlightEntries[key] = created
+                        entry = created
+                    }
+
+                    slot.continuation = continuation
+                    slot.entry = entry
+                    entry.waiters[waiterId] = slot
+
+                    if entry.task == nil {
+                        entry.task = Task.detached(priority: .utility) { [weak self, weak entry] in
+                            guard let self, let entry else { return }
+                            let decoded = await self.fetchAndDecodeImage(
+                                url: url,
+                                maxPixelSize: maxPixelSize,
+                                headers: headers
+                            )
+                            let continuations: [CheckedContinuation<NSImage?, Never>] = self.lock.withLock {
+                                guard !entry.isCompleted else { return [] }
+                                entry.isCompleted = true
+                                if let decoded, self.cacheGeneration == entry.generation {
+                                    let cost = Int(decoded.size.width * decoded.size.height * 4)
+                                    self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(cost, 1))
+                                }
+                                if self.inFlightEntries[key]?.id == entry.id {
+                                    self.inFlightEntries.removeValue(forKey: key)
+                                }
+                                var pending: [CheckedContinuation<NSImage?, Never>] = []
+                                pending.reserveCapacity(entry.waiters.count)
+                                for waiter in entry.waiters.values {
+                                    if let cont = waiter.continuation {
+                                        pending.append(cont)
+                                        waiter.continuation = nil
+                                    }
+                                    waiter.entry = nil
+                                }
+                                entry.waiters.removeAll()
+                                return pending
+                            }
+                            for cont in continuations {
+                                cont.resume(returning: decoded)
+                            }
+                        }
+                    }
+
+                    return nil
+                }
+
+                if let immediate = immediateResult {
+                    continuation.resume(returning: immediate)
+                }
             }
-            do {
-                let (data, response) = try await self.session.data(for: request)
-                if Task.isCancelled { return nil }
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    return nil
-                }
-                guard let decoded = Self.decodeBitmapOffMainThread(data: data, maxPixelSize: maxPixelSize) else {
-                    return nil
-                }
-                let cost = Int(decoded.size.width * decoded.size.height * 4)
-                self.lock.withLock {
-                    if self.cacheGeneration == capturedGen {
-                        self.memoryCache.setObject(decoded, forKey: key as NSString, cost: max(cost, data.count))
+        } onCancel: {
+            let (contToResume, taskToCancel): (CheckedContinuation<NSImage?, Never>?, Task<Void, Never>?) = lock.withLock {
+                slot.cancelled = true
+                let cont = slot.continuation
+                slot.continuation = nil
+                var cancelTask: Task<Void, Never>? = nil
+                if let entry = slot.entry {
+                    entry.waiters.removeValue(forKey: waiterId)
+                    slot.entry = nil
+                    if entry.waiters.isEmpty && !entry.isCompleted {
+                        entry.isCompleted = true
+                        if inFlightEntries[key]?.id == entry.id {
+                            inFlightEntries.removeValue(forKey: key)
+                        }
+                        cancelTask = entry.task
                     }
                 }
-                return decoded
-            } catch {
+                return (cont, cancelTask)
+            }
+            contToResume?.resume(returning: nil)
+            taskToCancel?.cancel()
+        }
+    }
+
+    private func fetchAndDecodeImage(url: URL, maxPixelSize: Int, headers: [String: String]) async -> NSImage? {
+        var request = URLRequest(url: url)
+        request.cachePolicy = .returnCacheDataElseLoad
+        for (k, v) in headers {
+            request.setValue(v, forHTTPHeaderField: k)
+        }
+        do {
+            let (data, response) = try await session.data(for: request)
+            if Task.isCancelled { return nil }
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 return nil
             }
+            return Self.decodeBitmapOffMainThread(data: data, maxPixelSize: maxPixelSize)
+        } catch {
+            return nil
         }
-
-        lock.withLock {
-            inFlightTasks[key] = task
-        }
-
-        let result = await task.value
-
-        _ = lock.withLock {
-            inFlightTasks.removeValue(forKey: key)
-        }
-
-        return result
     }
 
     private static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> NSImage? {

@@ -14,11 +14,16 @@ struct SettingsView: View {
     @ViewState private var subtitleCacheBytes: Int = 0
     @ViewState private var didClearImageToast: Bool = false
     @ViewState private var didClearSubsToast: Bool = false
+    @ViewState private var didCopyDiagnosticsToast: Bool = false
     @ViewState private var confirmDeleteSubtitles: Bool = false
     @ViewState private var confirmDeleteProfile: SavedServerProfile? = nil
     @ViewState private var assrtTokenInput: String = ""
     @ViewState private var assrtStatusText: String? = nil
     @ViewState private var assrtStatusIsError: Bool = false
+    @ViewState private var assrtToastTask: Task<Void, Never>? = nil
+    @ViewState private var clearImageToastTask: Task<Void, Never>? = nil
+    @ViewState private var clearSubsToastTask: Task<Void, Never>? = nil
+    @ViewState private var copyDiagToastTask: Task<Void, Never>? = nil
     @ViewState private var isCheckingUpdate: Bool = false
     @ViewState private var updateStatusText: String? = nil
     @ViewState private var latestReleaseURL: URL? = nil
@@ -575,7 +580,10 @@ struct SettingsView: View {
                                     }
                                 }
                                 if res.isSuccess {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                    assrtToastTask?.cancel()
+                                    assrtToastTask = Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                        guard !Task.isCancelled else { return }
                                         withAnimation(.easeOut(duration: 0.2)) {
                                             if !assrtStatusIsError { assrtStatusText = nil }
                                         }
@@ -625,7 +633,10 @@ struct SettingsView: View {
                                     ImagePipeline.shared.clearDiskAndMemoryCaches()
                                     imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
                                     withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = true }
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                    clearImageToastTask?.cancel()
+                                    clearImageToastTask = Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                        guard !Task.isCancelled else { return }
                                         withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = false }
                                     }
                                 } label: {
@@ -672,6 +683,47 @@ struct SettingsView: View {
                                 .buttonStyle(.plain)
                                 .disabled(subtitleCacheBytes == 0)
                             }
+                        }
+
+                        Divider().opacity(0.14)
+
+                        HStack(alignment: .center) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("诊断与排障")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.88))
+                                Text("仅包含脱敏路由模板、状态码与耗时，不含账号、地址或片名")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.white.opacity(0.48))
+                            }
+                            Spacer()
+                            Button {
+                                let summary = DiagnosticsLogger.shared.exportSanitizedSummary(
+                                    engineName: emby.enginePreference.rawValue,
+                                    bufferProfile: bufferProfile.rawValue
+                                )
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(summary, forType: .string)
+                                withAnimation(.easeOut(duration: 0.2)) { didCopyDiagnosticsToast = true }
+                                copyDiagToastTask?.cancel()
+                                copyDiagToastTask = Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    withAnimation(.easeOut(duration: 0.2)) { didCopyDiagnosticsToast = false }
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: didCopyDiagnosticsToast ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    Text(didCopyDiagnosticsToast ? "已复制" : "复制脱敏诊断摘要")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .liquidGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(22)
@@ -758,6 +810,12 @@ struct SettingsView: View {
             subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes()
             assrtTokenInput = OnlineSubtitleService.shared.assrtToken
         }
+        .onDisappear {
+            assrtToastTask?.cancel()
+            clearImageToastTask?.cancel()
+            clearSubsToastTask?.cancel()
+            copyDiagToastTask?.cancel()
+        }
         .confirmationDialog(
             "确定要删除全部已下载的外挂字幕吗？",
             isPresented: $confirmDeleteSubtitles,
@@ -767,7 +825,10 @@ struct SettingsView: View {
                 OnlineSubtitleService.shared.clearAllDownloadedSubtitles()
                 subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes()
                 withAnimation(.easeOut(duration: 0.2)) { didClearSubsToast = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                clearSubsToastTask?.cancel()
+                clearSubsToastTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    guard !Task.isCancelled else { return }
                     withAnimation(.easeOut(duration: 0.2)) { didClearSubsToast = false }
                 }
             }
