@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+@testable import Lutra
 
 final class DownloadTests: XCTestCase {
     private var tempRoot: URL!
@@ -56,7 +57,7 @@ final class DownloadTests: XCTestCase {
 
     private func installFakeGH(mode: String, sourceIPA: URL? = nil) throws {
         let ghPath = fakeBin.appendingPathComponent("gh")
-        let ipaCopyLine = sourceIPA.map { "cp \"\($0.path)\" \"$DIR/LutraTV-1.3.1-tvOS.ipa\"" } ?? ""
+        let ipaCopyLine = sourceIPA.map { "cp \"\($0.path)\" \"$DIR/LutraTV-\(ClientIdentity.fallbackVersion)-tvOS.ipa\"" } ?? ""
         let script = """
         #!/usr/bin/env bash
         set -euo pipefail
@@ -86,7 +87,7 @@ final class DownloadTests: XCTestCase {
               exit 1
               ;;
             corrupt)
-              printf 'NOT_A_VALID_ZIP_ARCHIVE' > "$DIR/LutraTV-1.3.1-tvOS.ipa"
+              printf 'NOT_A_VALID_ZIP_ARCHIVE' > "$DIR/LutraTV-\(ClientIdentity.fallbackVersion)-tvOS.ipa"
               exit 0
               ;;
             copy)
@@ -127,7 +128,7 @@ final class DownloadTests: XCTestCase {
 
     func testFailedCorruptWrongMetadataPreserveSiblingFilesAndOldIPA() throws {
         let sibling = outDir.appendingPathComponent("keep-me.txt")
-        let existingIPA = outDir.appendingPathComponent("LutraTV-1.3.1-tvOS.ipa")
+        let existingIPA = outDir.appendingPathComponent("LutraTV-\(ClientIdentity.fallbackVersion)-tvOS.ipa")
         try "sibling-data".write(to: sibling, atomically: true, encoding: .utf8)
         try "old-ipa-bytes".write(to: existingIPA, atomically: true, encoding: .utf8)
 
@@ -147,7 +148,7 @@ final class DownloadTests: XCTestCase {
 
         // 3. Wrong bundle ID
         let wrongBundleIPA = tempRoot.appendingPathComponent("wrong_bundle.ipa")
-        try buildTestIPA(at: wrongBundleIPA, bundleId: "com.evil.other", shortVersion: "1.3.1")
+        try buildTestIPA(at: wrongBundleIPA, bundleId: "com.evil.other", shortVersion: ClientIdentity.fallbackVersion)
         try installFakeGH(mode: "copy", sourceIPA: wrongBundleIPA)
         let wrongBundleRes = try runFetchScript()
         XCTAssertNotEqual(wrongBundleRes.status, 0)
@@ -163,7 +164,7 @@ final class DownloadTests: XCTestCase {
 
         // 5. Valid IPA atomically replaces only the target file and keeps sibling untouched
         let validIPA = tempRoot.appendingPathComponent("valid.ipa")
-        try buildTestIPA(at: validIPA, bundleId: "com.local.lutra.tv", shortVersion: "1.3.1")
+        try buildTestIPA(at: validIPA, bundleId: "com.local.lutra.tv", shortVersion: ClientIdentity.fallbackVersion)
         try installFakeGH(mode: "copy", sourceIPA: validIPA)
         let okRes = try runFetchScript()
         XCTAssertEqual(okRes.status, 0, "Valid IPA download failed: \(okRes.output)")

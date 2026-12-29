@@ -4,7 +4,7 @@
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
     <img src="https://img.shields.io/badge/Version-v1.3.2-white?style=flat-square" alt="v1.3.2" />
-    <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20(Apple%20Silicon)-white?style=flat-square&logo=apple" alt="macOS 26+" />
+    <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20%7C%20tvOS%2026%2B-white?style=flat-square&logo=apple" alt="macOS 26+ | tvOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
     <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="License" />
@@ -121,7 +121,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
-- **[v1.3.2](../../releases/tag/v1.3.2)**：版本号统一与播放体验精修——新增 `VERSION` 单一版本号源、脱敏诊断摘要、图片请求并发去重与隔离取消；支持画面铺满裁切（`A`）、音频同步微调、无 HUD 原画截屏（`⇧S`）、跨季自动连播及播完完成卡；优化窗口位置记忆、无障碍适配与可取消任务，发布时回归测试 `26/26` 通过。默认从源码构建并直接安装，不附带 DMG。
+- **[v1.3.2](../../releases/tag/v1.3.2)**：统一 **macOS 26+ / tvOS 26+** 双端主线与版本号单一源（`VERSION = 1.3.2 / Build 16`）——完成 Stage 0–4 审计修复（跨账号/跨季操作隔离、进度防覆盖、收藏/空季/续看回滚、播放事件返回状态与脱敏诊断、tvOS 切集/换引擎竞态与预解析缓存隔离、纯 Swift 安全 ZIP 解压），保留 MoltenVK 内嵌 `libmpv` 探针、`audioDelay`、防重名截图、播完完成卡与无障碍适配；统一回归测试 `78/78` 通过。默认从源码直接安装，不附带 DMG。
 
 - **[v1.3.1](../../releases/tag/v1.3.1)**：修复 `vo=gpu-next` 在上游默认 `macvk` 上下文中无视 `--wid` 独立弹出外部 `mpv` 窗口的问题——新增专为 macOS 视图内嵌定制的无窗口 `moltenvk`（`CAMetalLayer` `--wid` + `VK_EXT_metal_surface` + 线程安全 KVO 尺寸同步）渲染上下文与编译管线，补齐 `!HAVE_SWIFT` 桩函数并阻止 `player/main.c` 创建孤儿 `"mac"` 客户端导致的播放挂起与销毁死锁；同步完成安全/会话隔离加固（纯钥匙串存储、跨源重定向脱敏、纯 Swift 安全 ZIP 解包、按账号隔离本地记忆/搜索历史/外挂字幕、`PlayerSessionLifecycle` 单次停止语义、延迟创建 `libmpv`、错误与空态区分、无障碍标签及 `LutraTests` 回归测试集）。
 

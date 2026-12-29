@@ -19,7 +19,7 @@ struct SettingsView: View {
     @ViewState private var latestReleaseURL: URL? = nil
     @ViewState private var bufferProfile: PlaybackBufferProfile = .current
 
-    private static let currentAppVersion = "1.3.1"
+    private static var currentAppVersion: String { ClientIdentity.appVersion }
 
     var body: some View {
         ZStack {

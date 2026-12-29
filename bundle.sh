@@ -41,7 +41,7 @@ if [[ "${VERSION_OVERRIDDEN}" == "0" ]]; then
         fi
     fi
 fi
-INSTALL_APP="${INSTALL_APP:-0}"
+INSTALL_APP="${INSTALL_APP:-1}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 BUILD_DMG="${BUILD_DMG:-0}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
@@ -194,5 +194,5 @@ if [[ "${BUILD_DMG}" == "1" ]]; then
     echo "✅ Packaged DMG successfully: $(pwd)/${DMG_PATH}"
 elif [[ "${INSTALL_APP}" != "1" ]]; then
     echo "✅ Candidate App ready (not installed): $(pwd)/${BUNDLE_DIR}"
-    echo "ℹ️  To install safely with backup: INSTALL_APP=1 ./bundle.sh"
+    echo "ℹ️  To install directly (default): ./bundle.sh"
 fi
