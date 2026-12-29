@@ -530,4 +530,20 @@ final class UnifiedRegressionTests: XCTestCase {
         XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: 1.22), .normal)
         XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: 1.45), .large)
     }
+
+    func testBundledTVOSSubtitleFontAndProjectYml() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let fontURL = repoRoot.appendingPathComponent("tvOS/Resources/SubFonts/NotoSansSC-Medium.otf")
+        let attrs = try FileManager.default.attributesOfItem(atPath: fontURL.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(size, 1_000_000, "Bundled tvOS Noto Sans SC Medium font must be present and > 1 MB")
+
+        let yml = try String(contentsOf: repoRoot.appendingPathComponent("tvOS/project.yml"), encoding: .utf8)
+        XCTAssertTrue(yml.contains("path: Resources/SubFonts"))
+        XCTAssertTrue(yml.contains("type: folder"))
+    }
 }

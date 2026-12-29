@@ -39,6 +39,7 @@
 		72FB0557741CA5D4346CD857 /* PlayerSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9328606D437EBC454CB03C0 /* PlayerSharedModels.swift */; };
 		75322C2BBE7D95D6D6C631F1 /* ImageIO.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F3E9F67C0D012A8B395BC9B8 /* ImageIO.framework */; };
 		813B42FCDE4DF8EAEB119A37 /* DiagnosticsLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 007258A9DC8315979E3ECB4C /* DiagnosticsLogger.swift */; };
+		87A66DD753151873FD4DB40E /* SubFonts in Resources */ = {isa = PBXBuildFile; fileRef = 95630BFC636EB9E312AF14EC /* SubFonts */; };
 		89FA62B99697D625813D3649 /* TVMPVPlayerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 543F6A5186F4F54F9B4D3231 /* TVMPVPlayerEngine.swift */; };
 		8F068327CAA550D441B4007B /* NetworkSessionFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AA64A1DBBA1F00A13741E13 /* NetworkSessionFactory.swift */; };
 		91A965E26752873A0C9EBC04 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A240509B6651D95F128357A1 /* QuartzCore.framework */; };
@@ -84,6 +85,7 @@
 		8BE9EA5BC4D033957A1468FB /* PlayerSessionLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSessionLifecycle.swift; sourceTree = "<group>"; };
 		8EFA0C7AD1E84E6A80F6B8E1 /* AVKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVKit.framework; path = System/Library/Frameworks/AVKit.framework; sourceTree = SDKROOT; };
 		8F5DB42E2A84D3721B3A9F1F /* TVWatchNowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVWatchNowView.swift; sourceTree = "<group>"; };
+		95630BFC636EB9E312AF14EC /* SubFonts */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SubFonts; path = Resources/SubFonts; sourceTree = SOURCE_ROOT; };
 		96E15EB5ED440826152F2FDB /* EmbyModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbyModels.swift; sourceTree = "<group>"; };
 		9A4D1F64166606BB86844F6E /* TVLiquidGlass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVLiquidGlass.swift; sourceTree = "<group>"; };
 		A240509B6651D95F128357A1 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
@@ -233,6 +235,7 @@
 		FD56A73A2FBDA5D774D9EC31 = {
 			isa = PBXGroup;
 			children = (
+				95630BFC636EB9E312AF14EC /* SubFonts */,
 				8868F7A58A31A55B224873E3 /* Lutra */,
 				D94D6557A8DA34711E06D946 /* Models */,
 				DC84114623B92DA7AF77999E /* Player */,
@@ -311,6 +314,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				1A48D62FF9550FB7470C6890 /* Assets.xcassets in Resources */,
+				87A66DD753151873FD4DB40E /* SubFonts in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -368,7 +372,7 @@
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
 				CODE_SIGN_ENTITLEMENTS = LutraTV.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -512,7 +516,7 @@
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
 				CODE_SIGN_ENTITLEMENTS = LutraTV.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

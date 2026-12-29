@@ -209,6 +209,9 @@ private final class TVMPVCore: @unchecked Sendable {
         let startSeconds: Double
         let bufferProfile: PlaybackBufferProfile
         let renderBackend: TVMPVRenderBackend
+        let subtitleScale: Double
+        let subFontsDir: String?
+        let subFontFamily: String
         let externalSubtitles: [ExternalServerSubtitle]
     }
 
@@ -273,8 +276,17 @@ private final class TVMPVCore: @unchecked Sendable {
             mpv_set_option_string(handle, "network-timeout", "25")
             mpv_set_option_string(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
 
-            // Subtitle extraction aligned with macOS Lutra:
-            // Keep sub-visibility=no by default so SwiftUI renders crisp native PingFang SC (zero HVF tofu boxes!)
+            // Subtitle rendering with bundled non-HVF CJK font (Noto Sans SC Medium):
+            // Avoids tvOS HVF PingFang.ttc tofu boxes in libass/FreeType while preserving full ASS styling!
+            mpv_set_option_string(handle, "embeddedfonts", "yes")
+            if let fontsDir = config.subFontsDir, !fontsDir.isEmpty {
+                mpv_set_option_string(handle, "sub-font-provider", "none")
+                mpv_set_option_string(handle, "sub-fonts-dir", fontsDir)
+                mpv_set_option_string(handle, "sub-font", config.subFontFamily)
+            }
+            mpv_set_option_string(handle, "sub-ass-override", "scale")
+            mpv_set_option_string(handle, "sub-scale", String(format: "%.2f", config.subtitleScale))
+            mpv_set_option_string(handle, "sub-pos", "100")
             mpv_set_option_string(handle, "sub-auto", "fuzzy")
             mpv_set_option_string(handle, "sub-codepage", "auto")
             mpv_set_option_string(handle, "sub-visibility", "no")
@@ -912,6 +924,16 @@ final class TVMPVPlayerController: ObservableObject {
         executeLoad(req, on: hostView)
     }
 
+    static let bundledSubtitleFontFamily = "Noto Sans SC Medium"
+
+    static func bundledSubtitleFontsDirectory() -> String? {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("SubFonts", isDirectory: true),
+              FileManager.default.fileExists(atPath: dir.path) else {
+            return nil
+        }
+        return dir.path
+    }
+
     private func executeLoad(_ req: PendingLoadRequest, on hostView: TVMPVMetalHostView) {
         let layerPtr = Unmanaged.passUnretained(hostView.metalLayer).toOpaque()
         let widValue = Int64(bitPattern: UInt64(UInt(bitPattern: layerPtr)))
@@ -924,6 +946,9 @@ final class TVMPVPlayerController: ObservableObject {
             startSeconds: req.startSeconds,
             bufferProfile: bufferProfile,
             renderBackend: renderBackend,
+            subtitleScale: subtitleScale,
+            subFontsDir: Self.bundledSubtitleFontsDirectory(),
+            subFontFamily: Self.bundledSubtitleFontFamily,
             externalSubtitles: req.externalSubtitles
         )
         core.startAndLoad(config)
@@ -937,6 +962,7 @@ final class TVMPVPlayerController: ObservableObject {
             isBuffering = false
             isPlaying = true
             isSoftwareDecode = latestHwdec.isEmpty || latestHwdec == "no"
+            core.setDoubleProperty("sub-scale", subtitleScale)
             syncSubtitleRenderPipeline()
             if abs(playbackSpeed - 1.0) > 0.01 {
                 core.setDoubleProperty("speed", playbackSpeed)
@@ -1027,7 +1053,9 @@ final class TVMPVPlayerController: ObservableObject {
         let shouldUseNative: Bool = {
             guard let activeTrack else { return false }
             if activeTrack.isGraphicalBitmap { return true }
-            if activeTrack.isASSTrack && assRenderMode == .nativeEffects { return true }
+            if activeTrack.isASSTrack && assRenderMode == .nativeEffects && Self.bundledSubtitleFontsDirectory() != nil {
+                return true
+            }
             return false
         }()
 

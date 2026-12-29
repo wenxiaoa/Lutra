@@ -9,7 +9,7 @@ enum ASSRenderMode: String, CaseIterable, Identifiable {
 
     #if os(tvOS)
     static let storageKey = "lutra_tv_ass_mode_v2"
-    static let defaultMode: ASSRenderMode = .minimalRestyle
+    static let defaultMode: ASSRenderMode = .nativeEffects
     #else
     static let storageKey = "lutra_ass_render_mode"
     static let defaultMode: ASSRenderMode = .nativeEffects

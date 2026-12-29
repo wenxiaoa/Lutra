@@ -92,7 +92,7 @@ struct TVMinimalistPlayerHUDView: View {
                     )
                 }
                 .padding(.horizontal, 80)
-                .padding(.top, 52)
+                .padding(.top, 64)
                 .padding(.bottom, 20)
                 .background(
                     LinearGradient(colors: [.black.opacity(0.52), .clear], startPoint: .top, endPoint: .bottom)
