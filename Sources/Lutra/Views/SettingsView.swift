@@ -8,30 +8,18 @@ struct SettingsView: View {
     let isWindowFullscreen: Bool
     let onAddNewServer: () -> Void
 
-    @ViewState private var newBackupLine: String = ""
     @ViewState private var isRefreshing: Bool = false
     @ViewState private var imageCacheBytes: Int = 0
     @ViewState private var subtitleCacheBytes: Int = 0
     @ViewState private var didClearImageToast: Bool = false
-    @ViewState private var didClearSubsToast: Bool = false
-    @ViewState private var didCopyDiagnosticsToast: Bool = false
-    @ViewState private var confirmDeleteSubtitles: Bool = false
-    @ViewState private var confirmDeleteProfile: SavedServerProfile? = nil
-    @ViewState private var assrtTokenInput: String = ""
-    @ViewState private var assrtStatusText: String? = nil
-    @ViewState private var assrtStatusIsError: Bool = false
-    @ViewState private var assrtToastTask: Task<Void, Never>? = nil
-    @ViewState private var clearImageToastTask: Task<Void, Never>? = nil
-    @ViewState private var clearSubsToastTask: Task<Void, Never>? = nil
-    @ViewState private var copyDiagToastTask: Task<Void, Never>? = nil
+    @ViewState private var didClearSubtitleToast: Bool = false
+    @ViewState private var pendingDeleteProfile: SavedServerProfile? = nil
     @ViewState private var isCheckingUpdate: Bool = false
     @ViewState private var updateStatusText: String? = nil
     @ViewState private var latestReleaseURL: URL? = nil
-    @ViewState private var bufferProfile: PlaybackBufferProfile = PlaybackBufferProfile(
-        rawValue: UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? ""
-    ) ?? .peakEvening
+    @ViewState private var bufferProfile: PlaybackBufferProfile = .current
 
-    private static var currentAppVersion: String { ClientIdentity.appVersion }
+    private static let currentAppVersion = "1.3.1"
 
     var body: some View {
         ZStack {
@@ -53,6 +41,25 @@ struct SettingsView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 24) {
+                    if let warn = emby.credentialWarning ?? OnlineSubtitleService.shared.credentialWarning, !warn.isEmpty {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.orange)
+                            Text(warn)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.orange.opacity(0.95))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(16)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.8)
+                        )
+                    }
+
                     // 1. Current Server & Account Card (No redundant "设置" heading — directly starts cleanly below top nav!)
                     if let prof = emby.activeProfile {
                         VStack(alignment: .leading, spacing: 16) {
@@ -140,98 +147,7 @@ struct SettingsView: View {
                         .padding(22)
                         .liquidGlassRounded(cornerRadius: 20)
 
-                        // 2. Server Lines / Backup Routes Card
-                        VStack(alignment: .leading, spacing: 14) {
-                            Text("服务器线路切换")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.95))
 
-                            VStack(spacing: 8) {
-                                ForEach(prof.allLines, id: \.self) { line in
-                                    let isActive = (line == emby.serverURL)
-                                    let isBackup = prof.backupURLs.contains(line)
-
-                                    HStack(spacing: 12) {
-                                        Button {
-                                            guard !isActive else { return }
-                                            Task { await emby.switchLine(to: line) }
-                                        } label: {
-                                            HStack(spacing: 10) {
-                                                Image(systemName: isActive ? "checkmark.circle.fill" : "circle")
-                                                    .font(.system(size: 15, weight: .semibold))
-                                                    .foregroundStyle(isActive ? .white : .white.opacity(0.4))
-
-                                                Text(line)
-                                                    .font(.system(size: 13.5, weight: isActive ? .semibold : .regular, design: .monospaced))
-                                                    .foregroundStyle(.white.opacity(isActive ? 0.96 : 0.72))
-                                                    .lineLimit(1)
-
-                                                if line == prof.primaryURL {
-                                                    Text("主线路")
-                                                        .font(.system(size: 10.5, weight: .semibold))
-                                                        .foregroundStyle(.white.opacity(0.6))
-                                                        .padding(.horizontal, 7)
-                                                        .padding(.vertical, 2)
-                                                        .background(Color.white.opacity(0.08), in: Capsule())
-                                                }
-
-                                                Spacer()
-                                            }
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-
-                                        if isBackup {
-                                            Button {
-                                                emby.removeBackupLine(line)
-                                            } label: {
-                                                Image(systemName: "trash")
-                                                    .font(.system(size: 12.5))
-                                                    .foregroundStyle(.white.opacity(0.48))
-                                            }
-                                            .buttonStyle(.plain)
-                                            .help("移除此备用线路")
-                                        }
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(isActive ? Color.white.opacity(0.09) : Color.white.opacity(0.035))
-                                    )
-                                }
-                            }
-
-                            HStack(spacing: 10) {
-                                TextField("输入备用线路地址（如 https://host:port）", text: $newBackupLine)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 9)
-                                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8)
-                                    )
-
-                                Button {
-                                    emby.addBackupLine(newBackupLine)
-                                    newBackupLine = ""
-                                } label: {
-                                    Text("添加线路")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(.black)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 9)
-                                        .background(Color.white.opacity(0.92), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(newBackupLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            }
-                        }
-                        .padding(22)
-                        .liquidGlassRounded(cornerRadius: 20)
                     }
 
                     // 3. Playback Engine Card
@@ -288,7 +204,7 @@ struct SettingsView: View {
                                 let isChosen = (bufferProfile == profile)
                                 Button {
                                     bufferProfile = profile
-                                    UserDefaults.standard.set(profile.rawValue, forKey: PlaybackBufferProfile.storageKey)
+                                    PlaybackBufferProfile.current = profile
                                 } label: {
                                     HStack(alignment: .top, spacing: 12) {
                                         Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
@@ -301,7 +217,7 @@ struct SettingsView: View {
                                                 Text(profile.shortLabel)
                                                     .font(.system(size: 13.5, weight: isChosen ? .semibold : .medium))
                                                     .foregroundStyle(.white.opacity(isChosen ? 0.96 : 0.78))
-                                                if profile == .peakEvening {
+                                                if profile == .balanced {
                                                     Text("默认推荐")
                                                         .font(.system(size: 10, weight: .bold))
                                                         .foregroundStyle(.black)
@@ -508,8 +424,9 @@ struct SettingsView: View {
 
                                 if !isCurrent {
                                     Button {
-                                        emby.applyProfile(prof)
-                                        Task { await emby.fetchHomeContent(force: true) }
+                                        if emby.applyProfile(prof) {
+                                            Task { await emby.fetchHomeContent(force: true) }
+                                        }
                                     } label: {
                                         Text("切换")
                                             .font(.system(size: 12, weight: .semibold))
@@ -521,13 +438,12 @@ struct SettingsView: View {
                                     .buttonStyle(.plain)
 
                                     Button {
-                                        confirmDeleteProfile = prof
+                                        pendingDeleteProfile = prof
                                     } label: {
                                         Image(systemName: "trash")
                                             .foregroundStyle(.white.opacity(0.45))
                                     }
                                     .buttonStyle(.plain)
-                                    .accessibilityLabel("删除服务器档案 \(prof.name)")
                                 }
                             }
                             .padding(.horizontal, 14)
@@ -541,107 +457,45 @@ struct SettingsView: View {
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
-                    // 5A. Online Subtitle Search & Optional Assrt API Token Card
-                    VStack(alignment: .leading, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("在线字幕搜索源")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.95))
-                            Text("默认已内置免配置的云端智能片源字幕库、OpenSubtitles 与服务端远程字幕；可额外填入伪射手网（assrt.net）API Token 扩展冷门字幕源（加密存储于 macOS 钥匙串）")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.52))
-                        }
 
-                        HStack(spacing: 10) {
-                            SecureField("可选：输入 assrt.net API Token...", text: $assrtTokenInput)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.white.opacity(0.06))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6)
-                                        )
-                                )
-
-                            Button {
-                                let res = OnlineSubtitleService.shared.updateAssrtToken(assrtTokenInput)
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    if res.isSuccess {
-                                        assrtStatusIsError = false
-                                        assrtStatusText = "已保存"
-                                    } else {
-                                        assrtStatusIsError = true
-                                        assrtStatusText = res.errorDescription ?? "钥匙串保存失败"
-                                    }
-                                }
-                                if res.isSuccess {
-                                    assrtToastTask?.cancel()
-                                    assrtToastTask = Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                        guard !Task.isCancelled else { return }
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            if !assrtStatusIsError { assrtStatusText = nil }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Text((assrtStatusText == "已保存") ? "已保存" : "保存密钥")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .liquidGlassCapsule(interactive: true)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if let msg = assrtStatusText, assrtStatusIsError {
-                            Text(msg)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.red.opacity(0.95))
-                        }
-                    }
-                    .padding(22)
-                    .liquidGlassRounded(cornerRadius: 20)
-
-                    // 5B. Separated Artwork Cache & Downloaded Subtitles Management Card
+                    // 5B. Artwork Cache & Per-Account Downloaded Subtitles Management Card
                     VStack(alignment: .leading, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("存储与本地文件")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.95))
-                            Text("图片缓存可随时安全重建；已下载字幕会按账号隔离保存，删除前需要二次确认")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.52))
-                        }
+                        Text("存储与缓存")
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.95))
 
                         HStack(alignment: .center) {
-                            Text("海报与背景图磁盘缓存")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.88))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("海报图片缓存（全部账号共享，可自动重建）")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                Text("用于加速冷启动与片库滑动加载，清理后不影响观看进度")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.52))
+                            }
+
                             Spacer()
+
                             HStack(spacing: 12) {
                                 Text(didClearImageToast ? "已清空" : Self.formatBytes(imageCacheBytes))
                                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.white.opacity(0.82))
+
                                 Button {
-                                    ImagePipeline.shared.clearDiskAndMemoryCaches()
+                                    ImagePipeline.shared.clearAllCaches()
                                     imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
-                                    withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = true }
-                                    clearImageToastTask?.cancel()
-                                    clearImageToastTask = Task { @MainActor in
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        didClearImageToast = true
+                                    }
+                                    Task { @MainActor in
                                         try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                        guard !Task.isCancelled else { return }
-                                        withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = false }
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            didClearImageToast = false
+                                        }
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: "photo.on.rectangle")
+                                        Image(systemName: "trash")
                                             .font(.system(size: 11.5, weight: .semibold))
                                         Text("清空图片缓存")
                                             .font(.system(size: 12.5, weight: .semibold))
@@ -655,81 +509,57 @@ struct SettingsView: View {
                             }
                         }
 
-                        Divider().opacity(0.14)
+                        Divider().opacity(0.15)
 
                         HStack(alignment: .center) {
-                            Text("已下载的外挂字幕")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.88))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("已下载外挂字幕（仅当前账号）")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                Text("仅移除当前账号通过在线搜索保存的本地字幕文件")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.52))
+                            }
+
                             Spacer()
+
                             HStack(spacing: 12) {
-                                Text(didClearSubsToast ? "已删除" : Self.formatBytes(subtitleCacheBytes))
+                                Text(didClearSubtitleToast ? "已清空" : Self.formatBytes(subtitleCacheBytes))
                                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.white.opacity(0.82))
+
                                 Button {
-                                    confirmDeleteSubtitles = true
+                                    OnlineSubtitleService.shared.clearDownloadedSubtitles(forProfileID: emby.activeProfileId)
+                                    subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes(forProfileID: emby.activeProfileId)
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        didClearSubtitleToast = true
+                                    }
+                                    Task { @MainActor in
+                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            didClearSubtitleToast = false
+                                        }
+                                    }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Image(systemName: "trash")
+                                        Image(systemName: "captions.bubble")
                                             .font(.system(size: 11.5, weight: .semibold))
-                                        Text("删除已下载字幕")
+                                        Text("清空当前账号字幕")
                                             .font(.system(size: 12.5, weight: .semibold))
                                     }
-                                    .foregroundStyle(.red.opacity(0.95))
+                                    .foregroundStyle(.white)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 7)
-                                    .liquidGlassCapsule(interactive: true, tint: .red.opacity(0.14))
+                                    .liquidGlassCapsule(interactive: true)
                                 }
                                 .buttonStyle(.plain)
-                                .disabled(subtitleCacheBytes == 0)
                             }
-                        }
-
-                        Divider().opacity(0.14)
-
-                        HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("诊断与排障")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.88))
-                                Text("仅包含脱敏路由模板、状态码与耗时，不含账号、地址或片名")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.white.opacity(0.48))
-                            }
-                            Spacer()
-                            Button {
-                                let summary = DiagnosticsLogger.shared.exportSanitizedSummary(
-                                    engineName: emby.enginePreference.rawValue,
-                                    bufferProfile: bufferProfile.rawValue
-                                )
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(summary, forType: .string)
-                                withAnimation(.easeOut(duration: 0.2)) { didCopyDiagnosticsToast = true }
-                                copyDiagToastTask?.cancel()
-                                copyDiagToastTask = Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                    guard !Task.isCancelled else { return }
-                                    withAnimation(.easeOut(duration: 0.2)) { didCopyDiagnosticsToast = false }
-                                }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: didCopyDiagnosticsToast ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                    Text(didCopyDiagnosticsToast ? "已复制" : "复制脱敏诊断摘要")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .liquidGlassCapsule(interactive: true)
-                            }
-                            .buttonStyle(.plain)
                         }
                     }
                     .padding(22)
                     .liquidGlassRounded(cornerRadius: 20)
 
-                    // 6. Lutra Brand Footer & One-Click GitHub Update Checker
+                    // 6. Lutra 1.2 Brand Footer & One-Click GitHub Update Checker
                     HStack(spacing: 12) {
                         Image(nsImage: NSApplication.shared.applicationIconImage)
                             .resizable()
@@ -771,6 +601,28 @@ struct SettingsView: View {
                             }
 
                             Button {
+                                let summary = DiagnosticsLogger.shared.exportSanitizedSummary(
+                                    engineName: emby.enginePreference.rawValue,
+                                    bufferProfile: PlaybackBufferProfile.current.rawValue
+                                )
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(summary, forType: .string)
+                                updateStatusText = "已复制脱敏诊断"
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("复制诊断")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundStyle(.white.opacity(0.88))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6.5)
+                                .liquidGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
                                 Task { await checkForGitHubUpdate() }
                             } label: {
                                 HStack(spacing: 5) {
@@ -807,54 +659,25 @@ struct SettingsView: View {
         }
         .onAppear {
             imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
-            subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes()
-            assrtTokenInput = OnlineSubtitleService.shared.assrtToken
+            subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes(forProfileID: emby.activeProfileId)
         }
-        .onDisappear {
-            assrtToastTask?.cancel()
-            clearImageToastTask?.cancel()
-            clearSubsToastTask?.cancel()
-            copyDiagToastTask?.cancel()
-        }
-        .confirmationDialog(
-            "确定要删除全部已下载的外挂字幕吗？",
-            isPresented: $confirmDeleteSubtitles,
-            titleVisibility: .visible
-        ) {
-            Button("删除所有已下载字幕", role: .destructive) {
-                OnlineSubtitleService.shared.clearAllDownloadedSubtitles()
-                subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes()
-                withAnimation(.easeOut(duration: 0.2)) { didClearSubsToast = true }
-                clearSubsToastTask?.cancel()
-                clearSubsToastTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 1_800_000_000)
-                    guard !Task.isCancelled else { return }
-                    withAnimation(.easeOut(duration: 0.2)) { didClearSubsToast = false }
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("该操作会删除本地所有账号保存的在线字幕文件，且无法撤销。")
-        }
-        .confirmationDialog(
-            "确定要删除服务器档案“\(confirmDeleteProfile?.name ?? "")”吗？",
+        .alert(
+            "删除服务器配置？",
             isPresented: Binding(
-                get: { confirmDeleteProfile != nil },
-                set: { if !$0 { confirmDeleteProfile = nil } }
+                get: { pendingDeleteProfile != nil },
+                set: { if !$0 { pendingDeleteProfile = nil } }
             ),
-            titleVisibility: .visible
-        ) {
-            Button("删除档案与本地凭据", role: .destructive) {
-                if let prof = confirmDeleteProfile {
-                    emby.deleteServerProfile(prof)
-                }
-                confirmDeleteProfile = nil
-            }
+            presenting: pendingDeleteProfile
+        ) { prof in
             Button("取消", role: .cancel) {
-                confirmDeleteProfile = nil
+                pendingDeleteProfile = nil
             }
-        } message: {
-            Text("将同时移除钥匙串中的登录凭据以及该账号的播放记忆、搜索历史和已下载外挂字幕。")
+            Button("删除", role: .destructive) {
+                emby.deleteServerProfile(prof)
+                pendingDeleteProfile = nil
+            }
+        } message: { prof in
+            Text("将移除「\(prof.name)」的本地登录配置、已下载字幕及剧集偏好，不会删除 Emby 服务器上的任何媒体文件。")
         }
     }
 
@@ -882,18 +705,11 @@ struct SettingsView: View {
         isCheckingUpdate = true
         defer { isCheckingUpdate = false }
 
-        let updateSession = NetworkSessionFactory.makeEphemeralSession(
-            timeout: 8,
-            resourceTimeout: 10,
-            userAgent: ClientIdentity.userAgent
-        )
-        defer { updateSession.invalidateAndCancel() }
-
         var req = URLRequest(url: apiURL)
         req.timeoutInterval = 8
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
 
-        guard let (data, res) = try? await updateSession.data(for: req),
+        guard let (data, res) = try? await URLSession.shared.data(for: req),
               let http = res as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let release = try? JSONDecoder().decode(GitHubLatestReleaseDTO.self, from: data),
@@ -906,7 +722,11 @@ struct SettingsView: View {
         if Self.isVersion(cleanRemote, newerThan: Self.currentAppVersion) {
             let dmgURLString = release.assets?.first(where: { ($0.name ?? "").lowercased().hasSuffix(".dmg") })?.browser_download_url
                 ?? release.html_url
-            if let str = dmgURLString, let url = URL(string: str) {
+            if let str = dmgURLString,
+               let url = URL(string: str),
+               url.scheme?.lowercased() == "https",
+               let host = url.host?.lowercased(),
+               (host == "github.com" || host == "objects.githubusercontent.com") {
                 latestReleaseURL = url
                 updateStatusText = "下载新版 v\(cleanRemote)"
             }
@@ -917,8 +737,10 @@ struct SettingsView: View {
     }
 
     private static func isVersion(_ remote: String, newerThan local: String) -> Bool {
-        let rParts = remote.split(separator: ".").map { Int($0) ?? 0 }
-        let lParts = local.split(separator: ".").map { Int($0) ?? 0 }
+        let rCore = remote.split(separator: "-").first.map(String.init) ?? remote
+        let lCore = local.split(separator: "-").first.map(String.init) ?? local
+        let rParts = rCore.split(separator: ".").map { Int($0) ?? 0 }
+        let lParts = lCore.split(separator: ".").map { Int($0) ?? 0 }
         let count = max(rParts.count, lParts.count)
         for i in 0..<count {
             let rv = i < rParts.count ? rParts[i] : 0

@@ -1,75 +1,6 @@
 import AppKit
-import Combine
 import IOKit.pwr_mgt
 import SwiftUI
-
-// MARK: - Playback Policy Helpers (Pure & Unit-Testable)
-
-struct MediaVersionSwitchResolution: Equatable, Sendable {
-    let targetSeconds: Double
-    let wasAdjustedForDurationMismatch: Bool
-    let noticeMessage: String?
-}
-
-enum MediaVersionSwitchPolicy {
-    static func resolvePosition(
-        currentSeconds: Double,
-        oldDuration: Double,
-        newDuration: Double
-    ) -> MediaVersionSwitchResolution {
-        guard currentSeconds.isFinite, currentSeconds > 3 else {
-            return MediaVersionSwitchResolution(targetSeconds: 0, wasAdjustedForDurationMismatch: false, noticeMessage: nil)
-        }
-        guard newDuration.isFinite, newDuration > 1 else {
-            return MediaVersionSwitchResolution(targetSeconds: currentSeconds, wasAdjustedForDurationMismatch: false, noticeMessage: nil)
-        }
-
-        let hasSignificantMismatch = oldDuration.isFinite
-            && oldDuration > 60
-            && newDuration > 60
-            && abs(newDuration - oldDuration) > max(30.0, oldDuration * 0.05)
-
-        if hasSignificantMismatch {
-            if currentSeconds >= newDuration - 5 {
-                let clamped = newDuration > 15 ? max(newDuration - 10, 0) : 0
-                return MediaVersionSwitchResolution(
-                    targetSeconds: clamped,
-                    wasAdjustedForDurationMismatch: true,
-                    noticeMessage: "新版本时长较短，已自动调整播放进度"
-                )
-            }
-            return MediaVersionSwitchResolution(
-                targetSeconds: currentSeconds,
-                wasAdjustedForDurationMismatch: true,
-                noticeMessage: "所选版本与原片源时长差异较大，进度可能存在偏移"
-            )
-        }
-
-        if currentSeconds >= newDuration - 5 {
-            return MediaVersionSwitchResolution(
-                targetSeconds: max(newDuration - 5, 0),
-                wasAdjustedForDurationMismatch: true,
-                noticeMessage: nil
-            )
-        }
-
-        return MediaVersionSwitchResolution(
-            targetSeconds: currentSeconds,
-            wasAdjustedForDurationMismatch: false,
-            noticeMessage: nil
-        )
-    }
-}
-
-enum CrossSeasonResolver {
-    static func nextRegularSeason(after currentSeasonNumber: Int, in seasons: [EmbyItem]) -> EmbyItem? {
-        let floorSeason = max(currentSeasonNumber, 0)
-        return seasons
-            .filter { ($0.IndexNumber ?? 0) > floorSeason }
-            .sorted { ($0.IndexNumber ?? 0) < ($1.IndexNumber ?? 0) }
-            .first
-    }
-}
 
 // MARK: - Display Sleep Blocker
 
@@ -266,62 +197,6 @@ final class InteractionClock {
         let onContext = hasContextAction && contextActionFrame.width > 10 && contextActionFrame.insetBy(dx: -10, dy: -10).contains(topDownPt)
 
         return (true, onPod || onTopLeft || onTopRight || onDrawer || onContext, moved)
-    }
-}
-
-// MARK: - Player Engine Holder & Session Box
-
-@MainActor
-final class PlayerEngineHolder: ObservableObject {
-    private(set) var mpv: MPVPlayerController?
-    private var mpvCancellable: AnyCancellable?
-    let fallbackTimeline = MPVTimelineState()
-    let fallbackSubtitleState = MPVSubtitleState()
-
-    @discardableResult
-    func ensureMPV() -> MPVPlayerController {
-        if let existing = mpv { return existing }
-        let ctrl = MPVPlayerController()
-        self.mpv = ctrl
-        self.mpvCancellable = ctrl.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
-        return ctrl
-    }
-
-    func shutdownMPV() {
-        mpvCancellable?.cancel()
-        mpvCancellable = nil
-        mpv?.shutdown()
-        mpv = nil
-    }
-}
-
-final class PlayerSessionBox {
-    var lifecycle = PlayerSessionLifecycle()
-    var nowPlayingOwnerToken: UUID?
-    var preResolveTask: Task<Void, Never>?
-    var reconnectTask: Task<Void, Never>?
-    var subtitleToastTask: Task<Void, Never>?
-    var volumeToastTask: Task<Void, Never>?
-    var miniPlayerTransitionTask: Task<Void, Never>?
-    var episodeHydrationTask: Task<Void, Never>?
-    var activePlayMethod: EmbyPlayMethod = .directPlay
-    var hasShutdown: Bool = false
-
-    func cancelAllTasks() {
-        preResolveTask?.cancel()
-        preResolveTask = nil
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        subtitleToastTask?.cancel()
-        subtitleToastTask = nil
-        volumeToastTask?.cancel()
-        volumeToastTask = nil
-        miniPlayerTransitionTask?.cancel()
-        miniPlayerTransitionTask = nil
-        episodeHydrationTask?.cancel()
-        episodeHydrationTask = nil
     }
 }
 

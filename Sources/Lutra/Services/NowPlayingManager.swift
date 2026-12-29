@@ -1,5 +1,9 @@
-import AppKit
 import Foundation
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
 import MediaPlayer
 
 // MARK: - macOS System Media Center Integration (AirPods, Physical Media Keys & Control Center Now Playing)
@@ -19,24 +23,22 @@ final class NowPlayingManager {
     }
 
     private var handlers: Handlers?
-    private var activeOwnerToken: UUID?
-    private var artworkTask: Task<Void, Never>?
     private var hasRegisteredTargets = false
-
     private var currentTitle: String = ""
     private var currentSubtitle: String = ""
     private var currentArtwork: MPMediaItemArtwork?
     private var currentArtworkURL: URL?
+    private var lastDuration: Double = 0
+    private var lastElapsed: Double = 0
+    private var lastRate: Double = 1.0
+    private var lastIsPlaying: Bool = false
 
-    // Always track the latest playback snapshot so async artwork completion never publishes stale time/rate.
-    private var latestDuration: Double = 0
-    private var latestElapsed: Double = 0
-    private var latestRate: Double = 1.0
-    private var latestIsPlaying: Bool = false
+    var isActive: Bool {
+        handlers != nil
+    }
 
     private init() {}
 
-    @discardableResult
     func activate(
         title: String,
         subtitle: String?,
@@ -46,76 +48,66 @@ final class NowPlayingManager {
         rate: Double,
         isPlaying: Bool,
         handlers: Handlers
-    ) -> UUID {
-        let token = UUID()
-        self.activeOwnerToken = token
+    ) {
         self.handlers = handlers
         self.currentTitle = title
         self.currentSubtitle = subtitle ?? ""
-        self.latestDuration = duration.isFinite ? max(duration, 0) : 0
-        self.latestElapsed = elapsed.isFinite ? max(elapsed, 0) : 0
-        self.latestRate = rate.isFinite ? max(rate, 0.1) : 1.0
-        self.latestIsPlaying = isPlaying
-
+        self.lastDuration = duration
+        self.lastElapsed = elapsed
+        self.lastRate = rate
+        self.lastIsPlaying = isPlaying
         registerCommandTargetsIfNeeded(hasNextTrack: handlers.onNextTrack != nil)
 
         if currentArtworkURL != artworkURL {
-            artworkTask?.cancel()
             currentArtwork = nil
             currentArtworkURL = artworkURL
             if let artworkURL {
-                artworkTask = Task { [weak self] in
-                    let nsImage = await ImagePipeline.shared.loadImage(from: artworkURL, maxPixelSize: 600)
-                    guard let self,
-                          !Task.isCancelled,
-                          self.activeOwnerToken == token,
-                          self.currentArtworkURL == artworkURL,
-                          let nsImage else {
-                        return
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let image = await ImagePipeline.shared.loadImage(from: artworkURL, maxPixelSize: 600),
+                       self.currentArtworkURL == artworkURL,
+                       self.handlers != nil {
+                        let size = image.size
+                        self.currentArtwork = MPMediaItemArtwork(boundsSize: size) { _ in image }
+                        self.publishInfo(
+                            duration: self.lastDuration,
+                            elapsed: self.lastElapsed,
+                            rate: self.lastRate,
+                            isPlaying: self.lastIsPlaying
+                        )
                     }
-                    let size = nsImage.size
-                    self.currentArtwork = MPMediaItemArtwork(boundsSize: size) { _ in nsImage }
-                    self.publishLatestInfo()
                 }
             }
         }
 
-        publishLatestInfo()
-        return token
+        publishInfo(duration: duration, elapsed: elapsed, rate: rate, isPlaying: isPlaying)
     }
 
-    func updateProgress(duration: Double, elapsed: Double, rate: Double, isPlaying: Bool, ownerToken: UUID? = nil) {
+    func updateProgress(duration: Double, elapsed: Double, rate: Double, isPlaying: Bool) {
         guard handlers != nil else { return }
-        if let ownerToken, ownerToken != activeOwnerToken { return }
-        if duration.isFinite && duration >= 0 { latestDuration = duration }
-        if elapsed.isFinite && elapsed >= 0 { latestElapsed = elapsed }
-        if rate.isFinite && rate > 0 { latestRate = rate }
-        latestIsPlaying = isPlaying
-        publishLatestInfo()
+        lastDuration = duration
+        lastElapsed = elapsed
+        lastRate = rate
+        lastIsPlaying = isPlaying
+        publishInfo(duration: duration, elapsed: elapsed, rate: rate, isPlaying: isPlaying)
     }
 
-    func updateNextTrackHandler(_ onNextTrack: (() -> Void)?, ownerToken: UUID? = nil) {
+    func updateNextTrackHandler(_ onNextTrack: (() -> Void)?) {
         guard handlers != nil else { return }
-        if let ownerToken, ownerToken != activeOwnerToken { return }
         handlers?.onNextTrack = onNextTrack
         MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = (onNextTrack != nil)
     }
 
-    func deactivate(ownerToken: UUID? = nil) {
-        if let ownerToken, ownerToken != activeOwnerToken { return }
-        artworkTask?.cancel()
-        artworkTask = nil
-        activeOwnerToken = nil
+    func deactivate() {
         handlers = nil
         currentTitle = ""
         currentSubtitle = ""
         currentArtwork = nil
         currentArtworkURL = nil
-        latestDuration = 0
-        latestElapsed = 0
-        latestRate = 1.0
-        latestIsPlaying = false
-
+        lastDuration = 0
+        lastElapsed = 0
+        lastRate = 1.0
+        lastIsPlaying = false
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = nil
         center.playbackState = .stopped
@@ -130,26 +122,26 @@ final class NowPlayingManager {
         cmd.nextTrackCommand.isEnabled = false
     }
 
-    private func publishLatestInfo() {
+    private func publishInfo(duration: Double, elapsed: Double, rate: Double, isPlaying: Bool) {
         let center = MPNowPlayingInfoCenter.default()
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: currentTitle,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(latestElapsed, 0),
-            MPNowPlayingInfoPropertyPlaybackRate: latestIsPlaying ? max(latestRate, 0.1) : 0.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(elapsed, 0),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? max(rate, 0.1) : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
         ]
         if !currentSubtitle.isEmpty {
             info[MPMediaItemPropertyArtist] = currentSubtitle
         }
-        if latestDuration > 0 {
-            info[MPMediaItemPropertyPlaybackDuration] = latestDuration
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
         }
         if let art = currentArtwork {
             info[MPMediaItemPropertyArtwork] = art
         }
         center.nowPlayingInfo = info
-        center.playbackState = latestIsPlaying ? .playing : .paused
+        center.playbackState = isPlaying ? .playing : .paused
     }
 
     private func registerCommandTargetsIfNeeded(hasNextTrack: Bool) {
@@ -199,7 +191,6 @@ final class NowPlayingManager {
                 return .commandFailed
             }
             let pos = posEvent.positionTime
-            guard pos.isFinite && pos >= 0 else { return .commandFailed }
             Task { @MainActor in self?.handlers?.onSeekTo(pos) }
             return .success
         }

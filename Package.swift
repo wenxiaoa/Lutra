@@ -3,6 +3,24 @@ import Foundation
 import PackageDescription
 
 let homebrewPrefix = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"] ?? "/opt/homebrew"
+let homebrewLibDir = "\(homebrewPrefix)/lib"
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let embeddedMPVLibDir = "\(packageDir)/.build/embedded-mpv/lib"
+let hasEmbeddedMPV = FileManager.default.fileExists(atPath: "\(embeddedMPVLibDir)/libmpv.2.dylib")
+
+var mpvLinkerFlags: [String] = []
+if hasEmbeddedMPV {
+    mpvLinkerFlags.append(contentsOf: [
+        "-L\(embeddedMPVLibDir)",
+        "-Xlinker", "-rpath", "-Xlinker", embeddedMPVLibDir
+    ])
+}
+mpvLinkerFlags.append(contentsOf: [
+    "-L\(homebrewLibDir)",
+    "-lmpv",
+    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+    "-Xlinker", "-rpath", "-Xlinker", homebrewLibDir
+])
 
 let package = Package(
     name: "Lutra",
@@ -29,14 +47,10 @@ let package = Package(
             dependencies: ["CMPV"],
             path: "Sources/Lutra",
             linkerSettings: [
+                .linkedFramework("Network"),
                 .linkedFramework("Security"),
                 .linkedFramework("MediaPlayer"),
-                .unsafeFlags([
-                    "-L\(homebrewPrefix)/lib",
-                    "-lmpv",
-                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
-                    "-Xlinker", "-rpath", "-Xlinker", "\(homebrewPrefix)/lib"
-                ])
+                .unsafeFlags(mpvLinkerFlags)
             ]
         ),
         .testTarget(

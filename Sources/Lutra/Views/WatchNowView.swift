@@ -83,7 +83,7 @@ struct WatchNowView: View {
                     .padding(.horizontal, 40)
                 }
 
-                // 2. Continue Watching / Up Next (Card tap -> Detail Page; Play button -> Direct Play; Right-click -> Remove!)
+                // 2. Continue Watching / Up Next (Card tap -> Direct Resume; Right-click -> Detail / From Start / Remove)
                 if !combinedUpNext.isEmpty {
                     MediaShelfSection(
                         title: "继续观看",
@@ -93,7 +93,14 @@ struct WatchNowView: View {
                             item: item,
                             emby: emby,
                             onPlay: {
-                                onPlayItem(PlaybackLaunchRequest(item: item))
+                                if item.isSeries {
+                                    onOpenItem(item)
+                                } else {
+                                    onPlayItem(PlaybackLaunchRequest(item: item))
+                                }
+                            },
+                            onPlayFromStart: item.isSeries ? nil : {
+                                onPlayItem(PlaybackLaunchRequest(item: item, startFromBeginning: true))
                             },
                             onOpenDetail: {
                                 onOpenItem(item)
@@ -256,7 +263,7 @@ private struct InfiniteHeroShowcasePager: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ViewState private var activeSlotId: Int?
     @ViewState private var isHovered: Bool = false
-    @ViewState private var recenterTask: Task<Void, Never>? = nil
+    @ViewState private var recenterTask: Task<Void, Never>?
 
     private var slots: [HeroCarouselSlot] {
         guard items.count > 1 else {
@@ -337,7 +344,7 @@ private struct InfiniteHeroShowcasePager: View {
                                 Capsule()
                                     .fill(isCurrent ? Color.white : Color.white.opacity(0.36))
                                     .frame(width: isCurrent ? 20 : 6, height: 6)
-                                    .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.82), value: currentRealIndex)
+                                    .animation(.spring(response: 0.3, dampingFraction: 0.82), value: currentRealIndex)
                                     .onTapGesture {
                                         let base = activeSlotId ?? (midCycle * items.count)
                                         let delta = idx - currentRealIndex
@@ -413,7 +420,7 @@ private struct InfiniteHeroShowcasePager: View {
             guard items.count > 1, !reduceMotion else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 8_500_000_000)
-                guard !isHovered, items.count > 1, !reduceMotion else { continue }
+                guard !isHovered, items.count > 1 else { continue }
                 let base = activeSlotId ?? (midCycle * items.count)
                 withAnimation(.spring(response: 0.55, dampingFraction: 0.88)) {
                     activeSlotId = base + 1

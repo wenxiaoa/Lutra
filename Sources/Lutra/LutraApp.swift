@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
+import CMPV
 
 final class LutraAppDelegate: NSObject, NSApplicationDelegate {
     weak var embyService: EmbyService?
     private var windowObservers: [NSObjectProtocol] = []
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
@@ -39,9 +41,28 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
         guard let emby = embyService, emby.activeSessionHook != nil else {
             return .terminateNow
         }
+        guard !isTerminating else {
+            return .terminateLater
+        }
+        isTerminating = true
+
+        var didReply = false
+        let replyOnce: () -> Void = {
+            if !didReply {
+                didReply = true
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+
+        // Bounded safety net using Task.sleep so Cmd+Q can never hang indefinitely.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            replyOnce()
+        }
+
         Task { @MainActor in
             await emby.flushActivePlaybackBeforeTermination()
-            sender.reply(toApplicationShouldTerminate: true)
+            replyOnce()
         }
         return .terminateLater
     }
@@ -77,6 +98,11 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
 struct LutraApp: App {
     @NSApplicationDelegateAdaptor(LutraAppDelegate.self) private var appDelegate
     @StateObject private var emby = EmbyService()
+
+    init() {
+        // Configure MoltenVK ICD environment before SwiftUI / URLSession spawn worker threads.
+        CMPVRenderBridge.configureMoltenVKEnvironmentIfNeeded()
+    }
 
     var body: some Scene {
         // Use standard WindowGroup + .unified(showsTitle: false) instead of .hiddenTitleBar

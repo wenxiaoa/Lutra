@@ -1,34 +1,6 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Resolved Stream Descriptor
-
-struct ResolvedPlaybackStream {
-    let url: URL
-    let headers: [String: String]
-    let playSessionId: String?
-    let mediaSource: EmbyMediaSource?
-    let allMediaSources: [EmbyMediaSource]
-    let playMethod: EmbyPlayMethod
-    let modeDescription: String
-    let isHLS: Bool
-    let proxyURL: String?
-}
-
-enum PlayerEnginePreference: String, CaseIterable, Identifiable {
-    case universalMetal = "mpv"
-    case nativeAVKit = "avkit"
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .universalMetal: return "原生 Metal + libplacebo 硬解引擎（杜比视界 P5/P8 色彩重塑 / MKV / ASS 特效）"
-        case .nativeAVKit: return "Apple 原生 AVPlayer（适合 MP4 / 支持系统画中画与隔空播放）"
-        }
-    }
-}
-
 // MARK: - Emby / Terminus Core Service
 
 @MainActor
@@ -41,10 +13,7 @@ final class EmbyService: ObservableObject {
     @Published var accessToken: String = ""
     @Published var userId: String = ""
 
-    // Monotonic session epoch incremented on every profile switch, re-auth, or logout (`A -> B -> A` safe!)
-    @Published private(set) var sessionEpoch: UInt64 = 0
-
-    // Saved server profiles (with Terminus backup lines; accessTokens live ONLY in Keychain!)
+    // Saved server profiles (with Terminus backup lines)
     @Published var savedServers: [SavedServerProfile] = []
     @Published var activeProfileId: String?
 
@@ -59,16 +28,11 @@ final class EmbyService: ObservableObject {
     @Published var isLoadingHome = false
     @Published var isAuthenticating = false
     @Published var errorMessage: String?
+    /// Persistent credential / Keychain warning that is NOT cleared by routine Home refreshes.
+    @Published var credentialWarning: String?
 
-    // Local playback progress cache + library/favorites customization revision counters
-    struct LocalPlaybackSnapshot: Equatable {
-        let seconds: Double
-        let duration: Double
-        var updatedAt: Date
-        var serverConfirmed: Bool
-    }
-
-    @Published var localPlaybackSnapshots: [String: LocalPlaybackSnapshot] = [:]
+    // Zero-latency local playback progress cache + library/favorites customization revision counters
+    @Published var localPlaybackSnapshots: [String: (seconds: Double, duration: Double, updatedAt: Date)] = [:]
     @Published var libraryPrefsRevision: Int = 0
     @Published var favoritesRevision: Int = 0
     @Published var cachedFavoriteItems: [EmbyItem] = []
@@ -80,52 +44,127 @@ final class EmbyService: ObservableObject {
     var explicitlyUnplayedIds: Set<String> = []
     var verifiedUserDataIds: Set<String> = []
     var inFlightUserDataProbeIds: Set<String> = []
-    var itemUserDataMutationSeq: [String: UInt64] = [:]
     var pendingViewportProbeIds: [String] = []
-    var viewportProbeWorkerTask: Task<Void, Never>? = nil
+    var viewportProbeWorkerTask: Task<Void, Never>?
+    var favoriteActionSequence: [String: UInt64] = [:]
+    var playedActionSequence: [String: UInt64] = [:]
+    static let maxMovieDetailCacheCount = 120
+    static let maxFranchiseCacheCount = 60
     var movieDetailMemoryCache: [String: EmbyItem] = [:]
+    private var movieDetailCacheOrder: [String] = []
     var franchiseCollectionCache: [String: (title: String, items: [EmbyItem])] = [:]
+    private var franchiseCacheOrder: [String] = []
 
-    // Serial snapshot writer to prevent older disk writes from overwriting newer state or resurrecting deleted profiles
-    let snapshotWriteQueue = DispatchQueue(label: "com.local.lutra.homeSnapshotWriter", qos: .utility)
+    func storeMovieDetailInCache(_ item: EmbyItem) {
+        if movieDetailMemoryCache[item.Id] != nil {
+            movieDetailCacheOrder.removeAll { $0 == item.Id }
+        }
+        movieDetailMemoryCache[item.Id] = item
+        movieDetailCacheOrder.append(item.Id)
+        while movieDetailCacheOrder.count > Self.maxMovieDetailCacheCount {
+            let evicted = movieDetailCacheOrder.removeFirst()
+            movieDetailMemoryCache.removeValue(forKey: evicted)
+        }
+    }
 
-    // Graceful Cmd+Q termination hook for active playback session
+    func storeFranchiseInCache(_ entry: (title: String, items: [EmbyItem]), for itemIds: [String]) {
+        for id in itemIds {
+            if franchiseCollectionCache[id] != nil {
+                franchiseCacheOrder.removeAll { $0 == id }
+            }
+            franchiseCollectionCache[id] = entry
+            franchiseCacheOrder.append(id)
+        }
+        while franchiseCacheOrder.count > Self.maxFranchiseCacheCount {
+            let evicted = franchiseCacheOrder.removeFirst()
+            franchiseCollectionCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func clearMemoryCaches() {
+        movieDetailMemoryCache.removeAll()
+        movieDetailCacheOrder.removeAll()
+        franchiseCollectionCache.removeAll()
+        franchiseCacheOrder.removeAll()
+    }
+
+    // Session boundary & concurrency guards
+    private var sessionEpoch: UInt64 = 0
+    private var snapshotSequence: UInt64 = 0
+    private var activeLoginAttemptId: UUID?
+    let snapshotStore = HomeSnapshotStore()
+
+    func nextSnapshotSequence() -> UInt64 {
+        snapshotSequence &+= 1
+        return snapshotSequence
+    }
+
+    // Injected dependencies (default to production singletons for runtime use; isolated in LutraTests)
+    let defaults: UserDefaults
+    let credentialStore: CredentialStoring
+    let snapshotDirectoryOverride: URL?
+    let protocolClasses: [AnyClass]?
+    let imagePipeline: ImagePipeline
+    let subtitleService: OnlineSubtitleService
+    let seriesMemory: SeriesPlaybackMemoryStore
+
+    // Storage keys
+    private static let savedProfilesKey = "emby_saved_profiles_v1"
+    private static let activeProfileStorageKey = "emby_active_profile_id"
+    private static let explicitLogoutStorageKey = "emby_explicit_logout_v1"
+    private static let deviceIdStorageKey = "emby_device_id"
+    private static let enginePrefStorageKey = "emby_engine_pref"
+
+    // Graceful termination & tvOS background-pause hook for active playback session
     struct ActivePlaybackSessionHook {
-        let stamp: SessionStamp?
         let item: EmbyItem
         let mediaSourceId: String?
         let playSessionId: String?
+        let stamp: SessionStamp?
         let playMethod: EmbyPlayMethod
         let hasReportedStart: () -> Bool
         let currentPositionProvider: () -> (seconds: Double, duration: Double)
-        let consumeStopIntent: () -> PlayerSessionLifecycle.StopPayload?
+        let pauseForBackground: (() -> Void)?
         let engineShutdown: () -> Void
+
+        init(
+            item: EmbyItem,
+            mediaSourceId: String?,
+            playSessionId: String?,
+            stamp: SessionStamp? = nil,
+            playMethod: EmbyPlayMethod = .directPlay,
+            hasReportedStart: @escaping () -> Bool,
+            currentPositionProvider: @escaping () -> (seconds: Double, duration: Double),
+            pauseForBackground: (() -> Void)? = nil,
+            engineShutdown: @escaping () -> Void
+        ) {
+            self.item = item
+            self.mediaSourceId = mediaSourceId
+            self.playSessionId = playSessionId
+            self.stamp = stamp
+            self.playMethod = playMethod
+            self.hasReportedStart = hasReportedStart
+            self.currentPositionProvider = currentPositionProvider
+            self.pauseForBackground = pauseForBackground
+            self.engineShutdown = engineShutdown
+        }
     }
     var activeSessionHook: ActivePlaybackSessionHook?
 
     // Preferences
     @Published var enginePreference: PlayerEnginePreference {
-        didSet { defaults.set(enginePreference.rawValue, forKey: "emby_engine_pref") }
+        didSet { defaults.set(enginePreference.rawValue, forKey: Self.enginePrefStorageKey) }
     }
 
     let deviceId: String
-    let defaults: UserDefaults
-    let session: URLSession
-    let homeSnapshotDirectory: URL?
-    let standardItemFields = "Overview,OriginalTitle,ProviderIds,Chapters,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,DateCreated,PremiereDate,Taglines"
+    private(set) var activeProxy: ProxyEndpoint?
+    private(set) var session: URLSession
+    private(set) var metadataSession: URLSession
+
+    let standardItemFields = "Overview,OriginalTitle,ProviderIds,Chapters,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,CommunityRating,OfficialRating,ProductionYear,DateCreated,PremiereDate,Taglines,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,SeriesPrimaryImageTag"
 
     var isLoggedIn: Bool {
-        !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty && activeProfileId != nil
-    }
-
-    var currentSessionStamp: SessionStamp? {
-        guard isLoggedIn, let pid = activeProfileId else { return nil }
-        return SessionStamp(profileId: pid, epoch: sessionEpoch)
-    }
-
-    func isCurrentSession(_ stamp: SessionStamp?) -> Bool {
-        guard let stamp, let current = currentSessionStamp else { return false }
-        return stamp == current
+        !accessToken.isEmpty && !userId.isEmpty && !serverURL.isEmpty
     }
 
     var activeProfile: SavedServerProfile? {
@@ -133,48 +172,129 @@ final class EmbyService: ObservableObject {
         return savedServers.first(where: { $0.id == id })
     }
 
-    var activeServerOriginURL: URL? {
-        URL(string: cleanBaseURL)
-    }
-
     init(
         defaults: UserDefaults = .standard,
-        customSession: URLSession? = nil,
-        autoLoadProfiles: Bool = true,
-        homeSnapshotDirectory: URL? = nil
+        credentialStore: CredentialStoring = SystemCredentialStore(),
+        snapshotDirectory: URL? = nil,
+        protocolClasses: [AnyClass]? = nil,
+        imagePipeline: ImagePipeline = .shared,
+        subtitleService: OnlineSubtitleService? = nil,
+        seriesMemory: SeriesPlaybackMemoryStore? = nil,
+        autoRestore: Bool = true
     ) {
         self.defaults = defaults
-        self.homeSnapshotDirectory = homeSnapshotDirectory
-        if autoLoadProfiles && defaults === UserDefaults.standard {
+        self.credentialStore = credentialStore
+        self.snapshotDirectoryOverride = snapshotDirectory
+        self.protocolClasses = protocolClasses
+        self.imagePipeline = imagePipeline
+        self.subtitleService = subtitleService ?? .shared
+        self.seriesMemory = seriesMemory ?? .shared
+
+        if defaults === UserDefaults.standard {
             Self.migrateLegacyDefaultsIfNeeded()
         }
 
-        if let savedDevice = defaults.string(forKey: "emby_device_id"), !savedDevice.isEmpty {
+        if let savedDevice = defaults.string(forKey: Self.deviceIdStorageKey), !savedDevice.isEmpty {
             self.deviceId = savedDevice
         } else {
             let newId = UUID().uuidString.lowercased()
-            defaults.set(newId, forKey: "emby_device_id")
+            defaults.set(newId, forKey: Self.deviceIdStorageKey)
             self.deviceId = newId
         }
 
-        self.enginePreference = PlayerEnginePreference(rawValue: defaults.string(forKey: "emby_engine_pref") ?? "") ?? .universalMetal
+        self.enginePreference = PlayerEnginePreference(
+            rawValue: defaults.string(forKey: Self.enginePrefStorageKey) ?? ""
+        ) ?? .universalMetal
 
-        if let customSession {
-            self.session = customSession
+        let savedProxy = NetworkSessionFactory.loadSavedProxy(from: defaults)
+        self.activeProxy = savedProxy
+
+        if let apiSession = try? NetworkSessionFactory.make(.api, proxy: savedProxy, protocolClasses: protocolClasses) {
+            self.session = apiSession
         } else {
-            self.session = NetworkSessionFactory.makeDefaultSession(
-                timeout: 25,
-                maxConnectionsPerHost: 4,
-                userAgent: ClientIdentity.userAgent
-            )
+            let fallback = URLSessionConfiguration.default
+            fallback.protocolClasses = protocolClasses
+            self.session = URLSession(configuration: fallback)
         }
 
-        if autoLoadProfiles {
+        if let metaSession = try? NetworkSessionFactory.make(.metadata, proxy: savedProxy, protocolClasses: protocolClasses) {
+            self.metadataSession = metaSession
+        } else {
+            let fallback = URLSessionConfiguration.ephemeral
+            fallback.protocolClasses = protocolClasses
+            self.metadataSession = URLSession(configuration: fallback)
+        }
+
+        if autoRestore {
             loadSavedProfiles()
         }
     }
 
-    // MARK: - Profile Persistence & Backup Line Management (Keychain-Only Credentials)
+    // MARK: - Account / Session Boundary API
+
+    func currentStamp() -> SessionStamp? {
+        guard let pid = activeProfileId, !pid.isEmpty else { return nil }
+        return SessionStamp(profileID: pid, epoch: sessionEpoch)
+    }
+
+    func isCurrent(_ stamp: SessionStamp) -> Bool {
+        activeProfileId == stamp.profileID && sessionEpoch == stamp.epoch
+    }
+
+    func invalidateSession() {
+        sessionEpoch &+= 1
+        activeLoginAttemptId = nil
+        isLoadingHome = false
+        viewportProbeWorkerTask?.cancel()
+        viewportProbeWorkerTask = nil
+        pendingViewportProbeIds.removeAll()
+        inFlightUserDataProbeIds.removeAll()
+        if let pid = activeProfileId {
+            let seq = nextSnapshotSequence()
+            Task { [snapshotStore] in
+                await snapshotStore.cancelPendingWrites(for: pid, sequence: seq)
+            }
+        }
+    }
+
+    // MARK: - Unified Manual Proxy Hot-Switch (Atomic Build Before Swap)
+
+    @discardableResult
+    func updateManualProxy(_ raw: String, invalidateImmediately: Bool = true) throws -> ProxyEndpoint? {
+        let parsed = try ProxyEndpoint.parse(raw)
+
+        // Build ALL sessions first so a failure never leaves subsystems split across two proxy configs.
+        let newApiSession = try NetworkSessionFactory.make(.api, proxy: parsed, protocolClasses: protocolClasses)
+        let newMetaSession = try NetworkSessionFactory.make(.metadata, proxy: parsed, protocolClasses: protocolClasses)
+        let newImageSession = try imagePipeline.makeSession(for: parsed)
+        let newSubtitleSession = try subtitleService.makeSession(for: parsed)
+        let newBifSession = try NetworkSessionFactory.make(.bif, proxy: parsed, protocolClasses: protocolClasses)
+
+        // Persist validated value only after every session builds cleanly.
+        _ = try NetworkSessionFactory.saveProxyRaw(raw, to: defaults)
+        self.activeProxy = parsed
+
+        let oldApiSession = self.session
+        let oldMetaSession = self.metadataSession
+        self.session = newApiSession
+        self.metadataSession = newMetaSession
+
+        imagePipeline.replaceSession(newImageSession, invalidateImmediately: invalidateImmediately)
+        subtitleService.replaceSession(newSubtitleSession, invalidateImmediately: invalidateImmediately)
+        TrickplayController.replaceSharedBIFSession(newBifSession, invalidateImmediately: invalidateImmediately)
+
+        if invalidateImmediately {
+            oldApiSession.invalidateAndCancel()
+            oldMetaSession.invalidateAndCancel()
+        } else {
+            oldApiSession.finishTasksAndInvalidate()
+            oldMetaSession.finishTasksAndInvalidate()
+        }
+
+        return parsed
+    }
+
+    // MARK: - Profile Persistence & Backup Line Management
 
     private static func migrateLegacyDefaultsIfNeeded() {
         let current = UserDefaults.standard
@@ -190,96 +310,122 @@ final class EmbyService: ObservableObject {
     }
 
     private func loadSavedProfiles() {
-        var didScrubLegacyPlaintext = false
-        var lastKeychainWarning: String? = nil
+        var didMigratePlaintextTokens = false
+        var shouldResaveProfiles = false
 
-        if let data = defaults.data(forKey: "emby_saved_profiles_v1"),
+        if let data = defaults.data(forKey: Self.savedProfilesKey),
            var decoded = try? JSONDecoder().decode([SavedServerProfile].self, from: data) {
             for idx in decoded.indices {
                 let pid = decoded[idx].id
                 let legacyPlaintext = decoded[idx].accessToken
-                if !legacyPlaintext.isEmpty {
-                    didScrubLegacyPlaintext = true
-                }
-                switch KeychainStore.readTokenResult(for: pid) {
+                switch credentialStore.readTokenResult(for: pid) {
                 case .found(let kcToken):
+                    if !legacyPlaintext.isEmpty {
+                        didMigratePlaintextTokens = true
+                        shouldResaveProfiles = true
+                    }
                     decoded[idx].accessToken = kcToken
                 case .notFound:
                     if !legacyPlaintext.isEmpty {
-                        let saveRes = KeychainStore.saveTokenResult(legacyPlaintext, for: pid)
-                        if !saveRes.isSuccess {
-                            lastKeychainWarning = saveRes.errorDescription
-                            decoded[idx].accessToken = ""
+                        let status = credentialStore.saveToken(legacyPlaintext, for: pid)
+                        if status == errSecSuccess {
+                            didMigratePlaintextTokens = true
+                            shouldResaveProfiles = true
+                        } else {
+                            // Refuse to mark migration complete or write plaintext back; keep in-memory for this run.
+                            credentialWarning = KeychainStore.userFacingWarning(action: "迁移保存服务器凭据", status: status)
                         }
-                    } else {
-                        decoded[idx].accessToken = ""
                     }
                 case .failure(let status):
-                    lastKeychainWarning = KeychainStore.describeStatus(status)
-                    decoded[idx].accessToken = ""
+                    // Read failure must NOT delete the profile or overwrite stored credentials.
+                    credentialWarning = KeychainStore.userFacingWarning(action: "读取钥匙串凭据", status: status)
                 }
             }
             self.savedServers = decoded
         }
 
-        if didScrubLegacyPlaintext {
-            _ = persistProfiles(saveTokensToKeychain: false)
+        if didMigratePlaintextTokens && shouldResaveProfiles {
+            persistProfiles()
         }
 
-        let lastActiveId = defaults.string(forKey: "emby_active_profile_id")
+        // Respect explicit logout before checking active profile ID or legacy first-profile fallback.
+        let explicitLogout = defaults.bool(forKey: Self.explicitLogoutStorageKey)
+        guard !explicitLogout else {
+            return
+        }
+
+        let lastActiveId = defaults.string(forKey: Self.activeProfileStorageKey)
         if let id = lastActiveId, let prof = savedServers.first(where: { $0.id == id }) {
             if !prof.accessToken.isEmpty {
-                applyProfile(prof)
-            } else {
-                self.errorMessage = lastKeychainWarning ?? "无法从系统钥匙串读取已保存的登录凭据，请重新登录"
+                applyProfile(prof, userInitiated: false)
             }
-        } else if let first = savedServers.first, lastActiveId != nil, !first.accessToken.isEmpty {
-            applyProfile(first)
+        }
+    }
+
+    private func persistProfiles() {
+        var scrubbedForDefaults: [SavedServerProfile] = []
+        scrubbedForDefaults.reserveCapacity(savedServers.count)
+
+        var lastSaveFailure: OSStatus? = nil
+
+        for prof in savedServers {
+            var copy = prof
+            if !prof.accessToken.isEmpty {
+                let status = credentialStore.saveToken(prof.accessToken, for: prof.id)
+                if status != errSecSuccess {
+                    lastSaveFailure = status
+                    fputs("[EmbyService] Keychain save failed (OSStatus \(status)); refusing plaintext UserDefaults fallback\n", stderr)
+                }
+                copy.accessToken = ""
+            } else {
+                // Always scrub token field from UserDefaults regardless of Keychain state.
+                copy.accessToken = ""
+            }
+            scrubbedForDefaults.append(copy)
+        }
+
+        if let failure = lastSaveFailure {
+            credentialWarning = KeychainStore.userFacingWarning(action: "保存服务器凭据", status: failure)
+        } else if lastSaveFailure == nil, !savedServers.isEmpty, savedServers.contains(where: { !$0.accessToken.isEmpty }) {
+            credentialWarning = nil
+        }
+
+        if let data = try? JSONEncoder().encode(scrubbedForDefaults) {
+            defaults.set(data, forKey: Self.savedProfilesKey)
+        }
+        if let activeProfileId {
+            defaults.set(activeProfileId, forKey: Self.activeProfileStorageKey)
+        } else {
+            defaults.removeObject(forKey: Self.activeProfileStorageKey)
         }
     }
 
     @discardableResult
-    private func persistProfiles(saveTokensToKeychain: Bool = true) -> Bool {
-        var allKeychainOK = true
-        var scrubbedForDefaults: [SavedServerProfile] = []
-        scrubbedForDefaults.reserveCapacity(savedServers.count)
-
-        for prof in savedServers {
-            if saveTokensToKeychain && !prof.accessToken.isEmpty {
-                let res = KeychainStore.saveTokenResult(prof.accessToken, for: prof.id)
-                if !res.isSuccess {
-                    allKeychainOK = false
-                    self.errorMessage = "无法将登录凭据安全写入系统钥匙串：\(res.errorDescription ?? "")"
-                }
-            }
-            // NEVER write plaintext accessToken to UserDefaults!
-            var copy = prof
-            copy.accessToken = ""
-            scrubbedForDefaults.append(copy)
-        }
-
-        if let data = try? JSONEncoder().encode(scrubbedForDefaults) {
-            defaults.set(data, forKey: "emby_saved_profiles_v1")
-        }
-        if let activeProfileId {
-            defaults.set(activeProfileId, forKey: "emby_active_profile_id")
+    func applyProfile(_ profile: SavedServerProfile, userInitiated: Bool = true) -> Bool {
+        let resolvedToken: String
+        if !profile.accessToken.isEmpty {
+            resolvedToken = profile.accessToken
         } else {
-            defaults.removeObject(forKey: "emby_active_profile_id")
-        }
-        return allKeychainOK
-    }
-
-    func applyProfile(_ profile: SavedServerProfile) {
-        let resolvedToken: String = {
-            if !profile.accessToken.isEmpty { return profile.accessToken }
-            if case .found(let tok) = KeychainStore.readTokenResult(for: profile.id) {
-                return tok
+            switch credentialStore.readTokenResult(for: profile.id) {
+            case .found(let token):
+                resolvedToken = token
+            case .notFound:
+                resolvedToken = ""
+            case .failure(let status):
+                credentialWarning = KeychainStore.userFacingWarning(action: "读取钥匙串凭据", status: status)
+                resolvedToken = ""
             }
-            return ""
-        }()
+        }
 
-        resetVolatileSessionState()
-        self.sessionEpoch &+= 1
+        guard !resolvedToken.isEmpty else {
+            if userInitiated {
+                errorMessage = "该服务器缺少有效登录凭据，请重新输入密码登录"
+            }
+            return false
+        }
+
+        invalidateSession()
+
         self.activeProfileId = profile.id
         self.serverURL = profile.activeURL
         self.apiPrefix = profile.apiPrefix
@@ -287,29 +433,15 @@ final class EmbyService: ObservableObject {
         self.userId = profile.userId
         self.username = profile.username
         self.accessToken = resolvedToken
-        if resolvedToken.isEmpty {
-            self.errorMessage = "该账号的登录凭据不可用或已失效，请重新登录"
-        }
 
         if let idx = savedServers.firstIndex(where: { $0.id == profile.id }),
            savedServers[idx].accessToken != resolvedToken {
             savedServers[idx].accessToken = resolvedToken
         }
 
-        SeriesPlaybackMemoryStore.shared.switchProfile(to: profile.id)
-        ImagePipeline.shared.resetMemoryForAccountSwitch()
-        loadKnownUserDataSets(for: profile.id)
-        _ = persistProfiles()
-        loadCachedHomeSnapshot(for: profile.id)
-    }
-
-    private func resetVolatileSessionState() {
-        viewportProbeWorkerTask?.cancel()
-        viewportProbeWorkerTask = nil
-        pendingViewportProbeIds.removeAll()
-        activeSessionHook = nil
-        isLoadingHome = false
-        errorMessage = nil
+        if userInitiated {
+            defaults.set(false, forKey: Self.explicitLogoutStorageKey)
+        }
 
         libraries = []
         resumeItems = []
@@ -318,151 +450,23 @@ final class EmbyService: ObservableObject {
         latestShows = []
         librarySections = []
         cachedFavoriteItems = []
-
         localPlaybackSnapshots.removeAll()
-        favoriteItemIds.removeAll()
-        playedItemIds.removeAll()
+        errorMessage = nil
         explicitlyUnfavoritedIds.removeAll()
         explicitlyUnplayedIds.removeAll()
         verifiedUserDataIds.removeAll()
         inFlightUserDataProbeIds.removeAll()
-        itemUserDataMutationSeq.removeAll()
-        movieDetailMemoryCache.removeAll()
-        franchiseCollectionCache.removeAll()
-        Self.clearWikidataSeriesMemo()
+        pendingViewportProbeIds.removeAll()
+        favoriteActionSequence.removeAll()
+        playedActionSequence.removeAll()
+        clearMemoryCaches()
+        loadKnownUserDataSets(for: profile.id)
+        persistProfiles()
+        loadCachedHomeSnapshot(for: profile.id)
+        return true
     }
 
-    // MARK: - Local SWR Home Snapshot Cache (< 15ms Cold Launch)
 
-    static func homeSnapshotFileURL(for profileId: String, directoryOverride: URL? = nil) -> URL? {
-        let cacheDir: URL
-        if let directoryOverride {
-            cacheDir = directoryOverride
-        } else {
-            guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-                return nil
-            }
-            cacheDir = appSupport.appendingPathComponent("Lutra/HomeCache", isDirectory: true)
-        }
-        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        let safeFileName = Data(profileId.utf8).base64EncodedString()
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "=", with: "")
-        return cacheDir.appendingPathComponent("home_\(safeFileName).json")
-    }
-
-    func homeSnapshotFileURL(for profileId: String) -> URL? {
-        Self.homeSnapshotFileURL(for: profileId, directoryOverride: homeSnapshotDirectory)
-    }
-
-    private func loadCachedHomeSnapshot(for profileId: String) {
-        guard let url = homeSnapshotFileURL(for: profileId),
-              let data = try? Data(contentsOf: url),
-              let cached = try? JSONDecoder().decode(HomeSnapshotCache.self, from: data) else {
-            return
-        }
-        let hiddenResume = loadHiddenResumeIds()
-        let hiddenLibs = loadHiddenLibraryIds()
-        let orderedViews = sortLibrariesByUserOrder(cached.libraries)
-        self.libraries = orderedViews
-        self.resumeItems = cached.resumeItems
-            .filter { !hiddenResume.contains($0.Id) }
-            .map { overlayLiveUserData(on: $0) }
-        self.nextUpItems = cached.nextUpItems
-            .filter { !hiddenResume.contains($0.Id) }
-            .map { overlayLiveUserData(on: $0) }
-        self.latestMovies = cached.latestMovies.map { overlayLiveUserData(on: $0) }
-        self.latestShows = cached.latestShows.map { overlayLiveUserData(on: $0) }
-        var sections = cached.sections
-            .filter { !hiddenLibs.contains($0.library.Id) }
-            .map { (library: $0.library, items: $0.items.map { self.overlayLiveUserData(on: $0) }) }
-        let orderedIds = loadOrderedLibraryIds()
-        if !orderedIds.isEmpty {
-            var rank: [String: Int] = [:]
-            for (i, id) in orderedIds.enumerated() { rank[id] = i }
-            sections.sort { (rank[$0.library.Id] ?? 999) < (rank[$1.library.Id] ?? 999) }
-        }
-        self.librarySections = sections
-    }
-
-    func persistCurrentHomeSnapshot(for profileId: String) {
-        guard savedServers.contains(where: { $0.id == profileId }),
-              let url = homeSnapshotFileURL(for: profileId) else { return }
-        let snapshot = HomeSnapshotCache(
-            libraries: libraries,
-            resumeItems: resumeItems,
-            nextUpItems: nextUpItems,
-            latestMovies: latestMovies,
-            latestShows: latestShows,
-            sections: librarySections.map { CachedLibraryShelf(library: $0.library, items: $0.items) },
-            savedAt: Date()
-        )
-        guard let encoded = try? JSONEncoder().encode(snapshot) else { return }
-        snapshotWriteQueue.async {
-            try? encoded.write(to: url, options: .atomic)
-        }
-    }
-
-    private func deleteCachedHomeSnapshot(for profileId: String) {
-        guard let url = homeSnapshotFileURL(for: profileId) else { return }
-        snapshotWriteQueue.async {
-            try? FileManager.default.removeItem(at: url)
-        }
-    }
-
-    // MARK: - Graceful App Termination Flush (Cmd + Q Safe Progress Sync)
-
-    func flushActivePlaybackBeforeTermination() async {
-        guard let hook = activeSessionHook else { return }
-        activeSessionHook = nil
-
-        let stopPayload = hook.consumeStopIntent()
-        let (finalPos, knownDur) = hook.currentPositionProvider()
-        if finalPos > 2 && isCurrentSession(hook.stamp) {
-            recordLocalPlaybackProgress(item: hook.item, seconds: finalPos, knownDuration: knownDur, serverConfirmed: false)
-            if let pid = activeProfileId, let url = homeSnapshotFileURL(for: pid) {
-                let snapshot = HomeSnapshotCache(
-                    libraries: libraries,
-                    resumeItems: resumeItems,
-                    nextUpItems: nextUpItems,
-                    latestMovies: latestMovies,
-                    latestShows: latestShows,
-                    sections: librarySections.map { CachedLibraryShelf(library: $0.library, items: $0.items) },
-                    savedAt: Date()
-                )
-                if let encoded = try? JSONEncoder().encode(snapshot) {
-                    snapshotWriteQueue.sync {
-                        try? encoded.write(to: url, options: .atomic)
-                    }
-                }
-            }
-        }
-
-        let didStart = (stopPayload?.shouldReportStop ?? hook.hasReportedStart())
-        hook.engineShutdown()
-
-        guard didStart, stopPayload != nil else { return }
-        let stopTicks = Int64(min(max(finalPos, 0), 864_000) * 10_000_000)
-        let capturedStamp = hook.stamp
-
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor [weak self] in
-                await self?.reportPlaybackStopped(
-                    itemId: hook.item.Id,
-                    mediaSourceId: hook.mediaSourceId,
-                    playSessionId: hook.playSessionId,
-                    positionTicks: stopTicks,
-                    stamp: capturedStamp
-                )
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 1_100_000_000)
-            }
-            _ = await group.next()
-            group.cancelAll()
-        }
-    }
 
     /// Switch between primary and backup lines without re-authenticating or pinging multiple servers at once
     func switchLine(to lineURL: String) async {
@@ -472,7 +476,7 @@ final class EmbyService: ObservableObject {
         if let idx = savedServers.firstIndex(where: { $0.id == activeProfileId }) {
             savedServers[idx].activeURL = normalized
             savedServers[idx].lastConnectedAt = Date()
-            _ = persistProfiles(saveTokensToKeychain: false)
+            persistProfiles()
         }
         await fetchHomeContent(force: true)
     }
@@ -483,7 +487,7 @@ final class EmbyService: ObservableObject {
               let idx = savedServers.firstIndex(where: { $0.id == activeProfileId }) else { return }
         if !savedServers[idx].allLines.contains(normalized) {
             savedServers[idx].backupURLs.append(normalized)
-            _ = persistProfiles(saveTokensToKeychain: false)
+            persistProfiles()
         }
     }
 
@@ -494,7 +498,7 @@ final class EmbyService: ObservableObject {
             savedServers[idx].activeURL = savedServers[idx].primaryURL
             self.serverURL = savedServers[idx].primaryURL
         }
-        _ = persistProfiles(saveTokensToKeychain: false)
+        persistProfiles()
     }
 
     func updateServerDisplayName(_ rawName: String) {
@@ -503,170 +507,81 @@ final class EmbyService: ObservableObject {
               let idx = savedServers.firstIndex(where: { $0.id == activeProfileId }) else { return }
         savedServers[idx].name = trimmed
         self.serverName = trimmed
-        _ = persistProfiles(saveTokensToKeychain: false)
+        persistProfiles()
     }
 
-    private var hiddenResumeStorageKey: String {
-        "emby_hidden_resume_\(activeProfileId ?? "default")"
-    }
 
-    func loadHiddenResumeIds() -> Set<String> {
-        let arr = defaults.stringArray(forKey: hiddenResumeStorageKey) ?? []
-        return Set(arr)
-    }
-
-    func markHiddenFromResume(_ itemId: String) {
-        var current = loadHiddenResumeIds()
-        current.insert(itemId)
-        defaults.set(Array(current), forKey: hiddenResumeStorageKey)
-    }
-
-    func unmarkHiddenFromResume(_ itemId: String) {
-        var current = loadHiddenResumeIds()
-        if current.remove(itemId) != nil {
-            defaults.set(Array(current), forKey: hiddenResumeStorageKey)
-        }
-    }
-
-    // MARK: - Library Visibility & Ordering Customization (Per Server Profile)
-
-    private var hiddenLibrariesKey: String {
-        "emby_hidden_libs_\(activeProfileId ?? "default")"
-    }
-
-    private var orderedLibrariesKey: String {
-        "emby_ordered_libs_\(activeProfileId ?? "default")"
-    }
-
-    func loadHiddenLibraryIds() -> Set<String> {
-        Set(defaults.stringArray(forKey: hiddenLibrariesKey) ?? [])
-    }
-
-    func loadOrderedLibraryIds() -> [String] {
-        defaults.stringArray(forKey: orderedLibrariesKey) ?? []
-    }
-
-    func isLibraryHidden(_ libId: String) -> Bool {
-        _ = libraryPrefsRevision
-        return loadHiddenLibraryIds().contains(libId)
-    }
-
-    var orderedAllLibraries: [EmbyItem] {
-        _ = libraryPrefsRevision
-        return sortLibrariesByUserOrder(libraries)
-    }
-
-    var visibleLibraries: [EmbyItem] {
-        _ = libraryPrefsRevision
-        let hidden = loadHiddenLibraryIds()
-        return sortLibrariesByUserOrder(libraries).filter { !hidden.contains($0.Id) }
-    }
-
-    private func sortLibrariesByUserOrder(_ input: [EmbyItem]) -> [EmbyItem] {
-        let order = loadOrderedLibraryIds()
-        guard !order.isEmpty else { return input }
-        var rankMap: [String: Int] = [:]
-        for (i, id) in order.enumerated() {
-            rankMap[id] = i
-        }
-        return input.enumerated().sorted { lhs, rhs in
-            let r1 = rankMap[lhs.element.Id] ?? (10_000 + lhs.offset)
-            let r2 = rankMap[rhs.element.Id] ?? (10_000 + rhs.offset)
-            return r1 < r2
-        }.map(\.element)
-    }
-
-    func toggleLibraryVisibility(_ libId: String) {
-        var hidden = loadHiddenLibraryIds()
-        let becameVisible: Bool
-        if hidden.contains(libId) {
-            hidden.remove(libId)
-            becameVisible = true
-        } else {
-            hidden.insert(libId)
-            becameVisible = false
-        }
-        defaults.set(Array(hidden), forKey: hiddenLibrariesKey)
-        libraryPrefsRevision &+= 1
-
-        if !becameVisible {
-            librarySections.removeAll { $0.library.Id == libId }
-        } else {
-            Task { await fetchHomeContent(force: true) }
-        }
-    }
-
-    func moveLibrary(libId: String, offset: Int) {
-        var ids = orderedAllLibraries.map(\.Id)
-        guard let idx = ids.firstIndex(of: libId) else { return }
-        let target = min(max(idx + offset, 0), ids.count - 1)
-        guard target != idx else { return }
-        ids.remove(at: idx)
-        ids.insert(libId, at: target)
-        defaults.set(ids, forKey: orderedLibrariesKey)
-        libraryPrefsRevision &+= 1
-        reorderLoadedSections(using: ids)
-    }
-
-    func moveLibraryToTop(libId: String) {
-        var ids = orderedAllLibraries.map(\.Id)
-        guard let idx = ids.firstIndex(of: libId), idx > 0 else { return }
-        ids.remove(at: idx)
-        ids.insert(libId, at: 0)
-        defaults.set(ids, forKey: orderedLibrariesKey)
-        libraryPrefsRevision &+= 1
-        Task { await fetchHomeContent(force: true) }
-    }
-
-    func resetLibraryDisplayPreferences() {
-        defaults.removeObject(forKey: hiddenLibrariesKey)
-        defaults.removeObject(forKey: orderedLibrariesKey)
-        libraryPrefsRevision &+= 1
-        Task { await fetchHomeContent(force: true) }
-    }
-
-    private func reorderLoadedSections(using orderedIds: [String]) {
-        var rank: [String: Int] = [:]
-        for (i, id) in orderedIds.enumerated() { rank[id] = i }
-        librarySections.sort { (rank[$0.library.Id] ?? 999) < (rank[$1.library.Id] ?? 999) }
-    }
 
     func deleteServerProfile(_ profile: SavedServerProfile) {
-        KeychainStore.deleteToken(for: profile.id)
-        deleteCachedHomeSnapshot(for: profile.id)
+        let wasActive = (activeProfileId == profile.id)
+        if wasActive {
+            invalidateSession()
+        }
+
+        let deleteStatus = credentialStore.deleteToken(for: profile.id)
+        if deleteStatus != errSecSuccess && deleteStatus != errSecItemNotFound {
+            credentialWarning = KeychainStore.userFacingWarning(action: "删除钥匙串凭据", status: deleteStatus)
+        }
+
+        if let url = homeSnapshotFileURL(for: profile.id) {
+            let seq = nextSnapshotSequence()
+            Task { [snapshotStore] in
+                await snapshotStore.cancelAndDelete(profileID: profile.id, url: url, sequence: seq)
+            }
+        }
         deleteKnownUserDataSets(for: profile.id)
-        defaults.removeObject(forKey: "emby_hidden_resume_\(profile.id)")
-        defaults.removeObject(forKey: "emby_hidden_libs_\(profile.id)")
-        defaults.removeObject(forKey: "emby_ordered_libs_\(profile.id)")
-        SeriesPlaybackMemoryStore.shared.deleteData(for: profile.id)
-        OnlineSubtitleService.shared.deleteData(forProfile: profile.id)
-        SearchHistoryStore.clear(for: profile.id, defaults: defaults)
+        defaults.removeObject(forKey: Self.hiddenResumeStorageKey(for: profile.id))
+        defaults.removeObject(forKey: Self.hiddenLibrariesKey(for: profile.id))
+        defaults.removeObject(forKey: Self.orderedLibrariesKey(for: profile.id))
+        subtitleService.clearDownloadedSubtitles(forProfileID: profile.id)
+        seriesMemory.clearProfiles(forProfileID: profile.id)
 
         savedServers.removeAll { $0.id == profile.id }
-        if activeProfileId == profile.id {
-            if let next = savedServers.first, !next.accessToken.isEmpty {
-                applyProfile(next)
+
+        if wasActive {
+            if let next = savedServers.first(where: {
+                !$0.accessToken.isEmpty || credentialStore.readToken(for: $0.id) != nil
+            }) {
+                applyProfile(next, userInitiated: true)
                 Task { await fetchHomeContent(force: true) }
             } else {
+                activeProfileId = nil
+                persistProfiles()
                 logout()
-                _ = persistProfiles(saveTokensToKeychain: false)
             }
         } else {
-            _ = persistProfiles(saveTokensToKeychain: false)
+            // Deleting an inactive profile must NOT reset or disturb the active session.
+            persistProfiles()
         }
     }
 
     func logout() {
-        resetVolatileSessionState()
-        sessionEpoch &+= 1
+        invalidateSession()
         accessToken = ""
         userId = ""
         serverURL = ""
-        username = ""
         activeProfileId = nil
-        SeriesPlaybackMemoryStore.shared.switchProfile(to: nil)
-        ImagePipeline.shared.resetMemoryForAccountSwitch()
-        defaults.removeObject(forKey: "emby_active_profile_id")
+        libraries = []
+        resumeItems = []
+        nextUpItems = []
+        latestMovies = []
+        latestShows = []
+        librarySections = []
+        cachedFavoriteItems = []
+        favoriteItemIds = []
+        playedItemIds = []
+        localPlaybackSnapshots = [:]
+        errorMessage = nil
+        explicitlyUnfavoritedIds = []
+        explicitlyUnplayedIds = []
+        verifiedUserDataIds = []
+        inFlightUserDataProbeIds = []
+        pendingViewportProbeIds = []
+        favoriteActionSequence = [:]
+        playedActionSequence = [:]
+        clearMemoryCaches()
+        defaults.set(true, forKey: Self.explicitLogoutStorageKey)
+        defaults.removeObject(forKey: Self.activeProfileStorageKey)
     }
 
     // MARK: - URL & Headers Construction
@@ -675,9 +590,14 @@ final class EmbyService: ObservableObject {
         var str = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !str.isEmpty else { return "" }
         if !str.lowercased().hasPrefix("http://") && !str.lowercased().hasPrefix("https://") {
-            let hostPart = str.split(separator: "/").first?.split(separator: ":").first.map(String.init) ?? str
-            let isLocal = NetworkSessionFactory.isLocalNetworkHost(hostPart)
-            str = (isLocal ? "http://" : "https://") + str
+            let hostPart = str.split(separator: "/").first.map(String.init)?.split(separator: ":").first.map(String.init)?.lowercased() ?? str.lowercased()
+            let isRFC1918_172: Bool = {
+                let parts = hostPart.split(separator: ".")
+                guard parts.count == 4, parts[0] == "172", let second = Int(parts[1]) else { return false }
+                return (16...31).contains(second)
+            }()
+            let isLocalIP = hostPart.hasPrefix("192.168.") || hostPart.hasPrefix("10.") || hostPart.hasPrefix("127.") || hostPart == "localhost" || isRFC1918_172
+            str = (isLocalIP ? "http://" : "https://") + str
         }
         while str.hasSuffix("/") {
             str.removeLast()
@@ -693,7 +613,7 @@ final class EmbyService: ObservableObject {
     }
 
     var clientAuthHeaderValue: String {
-        ClientIdentity.embyAuthorizationHeader(deviceId: deviceId, token: accessToken)
+        ClientIdentity.embyAuthorizationHeader(deviceId: deviceId, token: accessToken.isEmpty ? nil : accessToken)
     }
 
     var standardHeaders: [String: String] {
@@ -709,20 +629,56 @@ final class EmbyService: ObservableObject {
     }
 
     var redirectSafeStreamHeaders: [String: String] {
-        [
-            "User-Agent": ClientIdentity.userAgent
-        ]
+        ["User-Agent": ClientIdentity.userAgent]
     }
 
+    private nonisolated static let apiKeyRedactRegex = try? NSRegularExpression(pattern: "(?i)api_key=[^&\\s\"')]+")
+    private nonisolated static let tokenRedactRegex = try? NSRegularExpression(pattern: "(?i)token=\"[^\"]+\"")
+    private nonisolated static let headerTokenRedactRegex = try? NSRegularExpression(pattern: "(?i)(X-Emby-Token|X-MediaBrowser-Token)\\s*[:=]\\s*[^\\s,;\"')]+")
+
     nonisolated static func redactSensitiveTokens(in raw: String) -> String {
-        NetworkSessionFactory.redactSensitiveTokens(in: raw)
+        guard !raw.isEmpty else { return raw }
+        var out = raw
+        if let r = apiKeyRedactRegex {
+            out = r.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "api_key=[REDACTED]")
+        }
+        if let r = tokenRedactRegex {
+            out = r.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "Token=\"[REDACTED]\"")
+        }
+        if let r = headerTokenRedactRegex {
+            out = r.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "$1: [REDACTED]")
+        }
+        return out
+    }
+
+    /// Converts raw MPV / network / file errors into safe, user-facing Chinese messages
+    /// without ever exposing stream URLs, auth query parameters, headers, or local paths.
+    nonisolated static func sanitizePlayerErrorMessage(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+            return "媒体流访问被拒绝或凭据已失效，请重新登录或切换线路"
+        }
+        if lower.contains("404") || lower.contains("not found") {
+            return "未找到该媒体流，请刷新媒体库后重试"
+        }
+        if lower.contains("timed out") || lower.contains("timeout") || lower.contains("network") || lower.contains("connection") || lower.contains("dns") || lower.contains("tcp") || lower.contains("tls") || lower.contains("ssl") || lower.contains("http") {
+            return "网络连接失败或超时，请检查服务器线路或网络设置"
+        }
+        if lower.contains("codec") || lower.contains("format") || lower.contains("demux") || lower.contains("unsupported") || lower.contains("unrecognized") {
+            return "当前引擎无法解码该视频格式，建议切换至另一播放引擎重试"
+        }
+        if lower.contains("wid") || lower.contains("metal") || lower.contains("vulkan") || lower.contains("vo") {
+            return "视频渲染层初始化失败，请重试或切换渲染管线"
+        }
+        return "视频播放失败，请稍后重试或切换播放引擎"
     }
 
     func endpointURL(_ path: String, baseOverride: String? = nil, prefixOverride: String? = nil) -> URL? {
         let base = baseOverride ?? cleanBaseURL
         let prefix = prefixOverride ?? apiPrefix
         guard !base.isEmpty else { return nil }
-        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+        let lowerPath = path.lowercased()
+        if lowerPath.hasPrefix("http://") || lowerPath.hasPrefix("https://") {
             return URL(string: path)
         }
         let cleanPath = path.hasPrefix("/") ? path : "/\(path)"
@@ -733,7 +689,20 @@ final class EmbyService: ObservableObject {
     }
 
     private func describeHTTPError(statusCode: Int) -> String {
-        NetworkSessionFactory.classifyHTTPStatus(statusCode).userMessage
+        switch statusCode {
+        case 401:
+            return "认证失败（HTTP 401）：请检查用户名与密码是否正确"
+        case 403:
+            return "访问被拒绝（HTTP 403）：若连接的是 Terminus / 终点站，请确认代理节点非中国大陆/日本/Cloudflare IP，或稍候再试"
+        case 404:
+            return "接口未找到（HTTP 404）：请检查服务器地址和端口是否正确，或确认未触发防火墙临时限制"
+        case 429:
+            return "请求受限（HTTP 429 Emby Locked）：登录尝试过多或超出同时观看设备上限，约 30 分钟后自动恢复"
+        case 500...599:
+            return "服务器暂时繁忙（HTTP \(statusCode)），请稍后重试"
+        default:
+            return "请求失败（HTTP \(statusCode)）"
+        }
     }
 
     // MARK: - Authentication (Auto-detects /emby or root prefix)
@@ -745,12 +714,18 @@ final class EmbyService: ObservableObject {
         user: String,
         password: String
     ) async -> Bool {
+        let attemptID = UUID()
+        activeLoginAttemptId = attemptID
         isAuthenticating = true
         errorMessage = nil
-        defer { isAuthenticating = false }
+        defer {
+            if activeLoginAttemptId == attemptID {
+                isAuthenticating = false
+            }
+        }
 
         let normalizedBase = Self.normalizeServerURL(server)
-        guard !normalizedBase.isEmpty, let parsedServerURL = URL(string: normalizedBase), parsedServerURL.host?.isEmpty == false else {
+        guard !normalizedBase.isEmpty else {
             errorMessage = "请输入有效的 Emby 服务器地址"
             return false
         }
@@ -761,10 +736,13 @@ final class EmbyService: ObservableObject {
             return false
         }
 
+        let capturedSession = self.session
         let candidatePrefixes = ["/emby", ""]
         var lastError: String = "无法连接到服务器"
 
+        let startedAt = CFAbsoluteTimeGetCurrent()
         for prefix in candidatePrefixes {
+            guard activeLoginAttemptId == attemptID, !Task.isCancelled else { return false }
             guard let authURL = endpointURL("/Users/AuthenticateByName", baseOverride: normalizedBase, prefixOverride: prefix) else {
                 continue
             }
@@ -775,7 +753,7 @@ final class EmbyService: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.setValue(ClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue(
-                ClientIdentity.embyAuthorizationHeader(deviceId: deviceId, token: nil),
+                ClientIdentity.embyAuthorizationHeader(deviceId: deviceId),
                 forHTTPHeaderField: "X-Emby-Authorization"
             )
 
@@ -785,54 +763,43 @@ final class EmbyService: ObservableObject {
             ]
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-            let loginStartedAt = CFAbsoluteTimeGetCurrent()
             do {
-                let (data, response) = try await session.data(for: request)
-                let loginDurMs = Int((CFAbsoluteTimeGetCurrent() - loginStartedAt) * 1000)
+                let (data, response) = try await capturedSession.data(for: request)
+                let durMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
+                guard activeLoginAttemptId == attemptID, !Task.isCancelled else { return false }
+
                 if let http = response as? HTTPURLResponse {
                     if http.statusCode == 404 && prefix == "/emby" {
-                        DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: 404, durationMs: loginDurMs, outcome: "prefix-miss")
+                        DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: 404, durationMs: durMs, outcome: "prefix-miss")
                         continue
                     }
                     if !(200...299).contains(http.statusCode) {
-                        DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: http.statusCode, durationMs: loginDurMs, outcome: "HTTP-\(http.statusCode)", isError: true)
+                        DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: http.statusCode, durationMs: durMs, outcome: "HTTP-\(http.statusCode)", isError: true)
                         lastError = describeHTTPError(statusCode: http.statusCode)
                         break
                     }
                 }
-                let loginStatus = (response as? HTTPURLResponse)?.statusCode
+                DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: (response as? HTTPURLResponse)?.statusCode, durationMs: durMs, outcome: "ok")
 
                 let auth = try JSONDecoder().decode(EmbyAuthResponse.self, from: data)
-                guard !auth.AccessToken.isEmpty, !auth.User.Id.isEmpty else {
-                    DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: loginStatus, durationMs: loginDurMs, outcome: "auth-invalid", isError: true)
-                    lastError = "服务端返回的登录凭据无效，请稍后重试"
-                    break
-                }
-
-                let profileId = "\(normalizedBase)|\(auth.User.Id)"
-                let keychainResult = KeychainStore.saveTokenResult(auth.AccessToken, for: profileId)
-                guard keychainResult.isSuccess else {
-                    DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: loginStatus, durationMs: loginDurMs, outcome: "keychain-error", isError: true)
-                    lastError = "无法将登录凭据安全写入系统钥匙串：\(keychainResult.errorDescription ?? "")"
-                    break
-                }
-
-                DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", statusCode: loginStatus, durationMs: loginDurMs, outcome: "ok")
 
                 var resolvedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if resolvedName.isEmpty {
-                    if let info = await fetchPublicInfo(base: normalizedBase, prefix: prefix),
+                    if let info = await fetchPublicInfo(base: normalizedBase, prefix: prefix, using: capturedSession),
                        let sName = info.ServerName, !sName.isEmpty {
                         resolvedName = sName
                     } else {
-                        resolvedName = parsedServerURL.host ?? "Emby 媒体库"
+                        resolvedName = URL(string: normalizedBase)?.host ?? "Emby 媒体库"
                     }
                 }
+
+                guard activeLoginAttemptId == attemptID, !Task.isCancelled else { return false }
 
                 let normalizedBackups = backupLines
                     .map { Self.normalizeServerURL($0) }
                     .filter { !$0.isEmpty && $0 != normalizedBase }
 
+                let profileId = "\(normalizedBase)|\(auth.User.Id)"
                 let profile = SavedServerProfile(
                     id: profileId,
                     name: resolvedName,
@@ -854,34 +821,36 @@ final class EmbyService: ObservableObject {
                     var updated = profile
                     updated.backupURLs = mergedBackups
                     savedServers[existingIdx] = updated
-                    applyProfile(updated)
+                    applyProfile(updated, userInitiated: true)
                 } else {
                     savedServers.insert(profile, at: 0)
-                    applyProfile(profile)
+                    applyProfile(profile, userInitiated: true)
                 }
 
                 await fetchHomeContent(force: true)
                 return true
             } catch {
-                let loginDurMs = Int((CFAbsoluteTimeGetCurrent() - loginStartedAt) * 1000)
-                let failure = NetworkSessionFactory.classifyError(error, serverURL: parsedServerURL)
-                if failure.isCancellation { return false }
-                DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", durationMs: loginDurMs, outcome: failure.diagnosticCode ?? "network-error", isError: true)
-                lastError = failure.userMessage
+                let durMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
+                guard activeLoginAttemptId == attemptID else { return false }
+                DiagnosticsLogger.shared.record(category: "network", route: "/Users/AuthenticateByName", durationMs: durMs, outcome: "network-error", isError: true)
+                let cleanDesc = Self.redactSensitiveTokens(in: error.localizedDescription)
+                lastError = "网络连接失败：\(cleanDesc)（如使用公益服/海外服，请检查系统代理或节点连接）"
                 break
             }
         }
 
-        errorMessage = lastError
+        if activeLoginAttemptId == attemptID {
+            errorMessage = lastError
+        }
         return false
     }
 
-    private func fetchPublicInfo(base: String, prefix: String) async -> EmbyPublicSystemInfo? {
+    private func fetchPublicInfo(base: String, prefix: String, using reqSession: URLSession) async -> EmbyPublicSystemInfo? {
         guard let url = endpointURL("/System/Info/Public", baseOverride: base, prefixOverride: prefix) else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 6
         req.setValue(ClientIdentity.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, res) = try? await session.data(for: req),
+        guard let (data, res) = try? await reqSession.data(for: req),
               let http = res as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             return nil
         }
@@ -891,41 +860,46 @@ final class EmbyService: ObservableObject {
     // MARK: - Home Content (Watch Now + Libraries, Direct On-Demand Mode)
 
     func fetchHomeContent(force: Bool = false) async {
-        guard let stamp = currentSessionStamp else { return }
+        guard isLoggedIn, let stamp = currentStamp() else { return }
         if isLoadingHome && !force { return }
+
+        let capturedUserId = self.userId
         isLoadingHome = true
         errorMessage = nil
         defer {
-            if isCurrentSession(stamp) {
+            if isCurrent(stamp) {
                 isLoadingHome = false
             }
         }
 
-        async let viewsTask = fetchViewsResult(stamp: stamp)
-        async let favoritesTask: Void = syncFavoritesRegistryFromServer(stamp: stamp)
-        async let resumeTask = fetchItemsWithResult(
-            path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+        async let viewsTask = fetchItemsWithStatus(path: "/Users/\(capturedUserId)/Views", stamp: stamp)
+        async let favoritesTask: Void = syncFavoritesRegistryFromServer()
+        async let resumeTask = fetchItemsWithStatus(
+            path: "/Users/\(capturedUserId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
             stamp: stamp
         )
-        async let nextUpTask = fetchNextUpResult(stamp: stamp)
+        async let nextUpTask = fetchNextUpResult(userId: capturedUserId, stamp: stamp)
 
         let viewsOutcome = await viewsTask
         _ = await favoritesTask
         let resumeOutcome = await resumeTask
         let nextUpOutcome = await nextUpTask
+        guard isCurrent(stamp), !Task.isCancelled else { return }
 
-        guard isCurrentSession(stamp) else { return }
+        let fetchedViews = viewsOutcome.items
+        let fetchedResume = resumeOutcome.items
+        let fetchedNextUp = nextUpOutcome.items
 
         let hiddenIds = loadHiddenResumeIds()
-        let filteredResume = resumeOutcome.items
+        let filteredResume = fetchedResume
             .filter { !hiddenIds.contains($0.Id) }
             .map { overlayFreshLocalProgress(on: $0) }
         let resumeIds = Set(filteredResume.map(\.Id))
-        let filteredNextUp = nextUpOutcome.items
+        let filteredNextUp = fetchedNextUp
             .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
             .map { overlayFreshLocalProgress(on: $0) }
 
-        let orderedViews = sortLibrariesByUserOrder(viewsOutcome.items)
+        let orderedViews = sortLibrariesByUserOrder(fetchedViews)
         let hiddenLibs = loadHiddenLibraryIds()
         let enabledViews = orderedViews.filter { !hiddenLibs.contains($0.Id) }
 
@@ -935,15 +909,13 @@ final class EmbyService: ObservableObject {
         }()
 
         let targetLibs = Array(curatedViews.prefix(12))
-        let capturedUserId = userId
-        let capturedFields = standardItemFields
         var indexedSections: [(Int, EmbyItem, [EmbyItem])] = []
         await withTaskGroup(of: (Int, EmbyItem, [EmbyItem]).self) { group in
             for (index, lib) in targetLibs.enumerated() {
                 group.addTask { [weak self] in
                     guard let self else { return (index, lib, []) }
                     let latestInLib = await self.fetchItems(
-                        path: "/Users/\(capturedUserId)/Items/Latest?ParentId=\(lib.Id)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(capturedFields)",
+                        path: "/Users/\(capturedUserId)/Items/Latest?ParentId=\(lib.Id)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(self.standardItemFields)",
                         stamp: stamp
                     )
                     return (index, lib, latestInLib)
@@ -953,7 +925,7 @@ final class EmbyService: ObservableObject {
                 indexedSections.append(entry)
             }
         }
-        guard isCurrentSession(stamp) else { return }
+        guard isCurrent(stamp), !Task.isCancelled else { return }
 
         let sections = indexedSections
             .sorted { $0.0 < $1.0 }
@@ -970,71 +942,41 @@ final class EmbyService: ObservableObject {
 
         let resolvedMovies: [EmbyItem]
         let resolvedShows: [EmbyItem]
-        if !movieSectionItems.isEmpty || !showSectionItems.isEmpty {
+        if !fetchedViews.isEmpty && enabledViews.isEmpty {
+            // User explicitly hid all libraries — honor that choice instead of falling back to global items.
+            resolvedMovies = []
+            resolvedShows = []
+        } else if !movieSectionItems.isEmpty || !showSectionItems.isEmpty {
             resolvedMovies = Array(movieSectionItems.prefix(16))
             resolvedShows = Array(showSectionItems.prefix(16))
         } else {
             async let moviesTask = fetchItems(
-                path: "/Users/\(userId)/Items/Latest?Limit=20&IncludeItemTypes=Movie&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+                path: "/Users/\(capturedUserId)/Items/Latest?Limit=20&IncludeItemTypes=Movie&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
                 stamp: stamp
             )
             async let showsTask = fetchItems(
-                path: "/Users/\(userId)/Items/Latest?Limit=20&IncludeItemTypes=Series&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+                path: "/Users/\(capturedUserId)/Items/Latest?Limit=20&IncludeItemTypes=Series&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
                 stamp: stamp
             )
             resolvedMovies = await moviesTask.filter { !$0.isEpisode }
             resolvedShows = await showsTask.filter { !$0.isEpisode }
         }
 
-        guard isCurrentSession(stamp) else { return }
-
-        // Surface auth/permission/rate-limit errors immediately; otherwise treat optional
-        // NextUp failures (e.g. HTTP 400 on custom Emby forks) as non-fatal when core shelves load.
-        let authOrLimitFailure = [viewsOutcome.failure, resumeOutcome.failure, nextUpOutcome.failure]
-            .compactMap { $0 }
-            .first { f in
-                switch f.kind {
-                case .unauthorized, .forbidden, .rateLimited: return true
-                default: return false
-                }
-            }
+        guard isCurrent(stamp), !Task.isCancelled else { return }
         let hasCoreHomeContent = !sections.isEmpty || !resolvedMovies.isEmpty || !resolvedShows.isEmpty
-        if let authOrLimitFailure {
-            self.errorMessage = authOrLimitFailure.userMessage
-        } else if !viewsOutcome.didSucceed && !hasCoreHomeContent {
-            if let coreFailure = [viewsOutcome.failure, resumeOutcome.failure].compactMap({ $0 }).first(where: { !$0.isCancellation }) {
-                self.errorMessage = coreFailure.userMessage
-            }
-        } else if let viewsFailure = viewsOutcome.failure, !viewsFailure.isCancellation,
-                  viewsOutcome.items.isEmpty && !resumeOutcome.didSucceed {
-            self.errorMessage = viewsFailure.userMessage
+        if !hasCoreHomeContent && !viewsOutcome.didSucceed && !resumeOutcome.didSucceed && errorMessage == nil {
+            errorMessage = "无法加载首页内容，请检查服务器或网络状态"
         }
-
         withAnimation(.easeOut(duration: 0.32)) {
-            if viewsOutcome.didSucceed || !orderedViews.isEmpty {
-                self.libraries = orderedViews
-            }
-            if resumeOutcome.didSucceed || !filteredResume.isEmpty {
-                self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }
-            }
-            if nextUpOutcome.didSucceed || !filteredNextUp.isEmpty {
-                self.nextUpItems = filteredNextUp.map { overlayLiveUserData(on: $0) }
-            }
-            if !sections.isEmpty {
-                self.librarySections = sections
-            }
-            if !resolvedMovies.isEmpty {
-                self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
-            }
-            if !resolvedShows.isEmpty {
-                self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
-            }
+            self.libraries = orderedViews
+            self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }
+            self.nextUpItems = filteredNextUp.map { overlayLiveUserData(on: $0) }
+            self.librarySections = sections
+            self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
+            self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
         }
 
-        let anyHomeRequestSucceeded = viewsOutcome.didSucceed || resumeOutcome.didSucceed || nextUpOutcome.didSucceed || hasCoreHomeContent
-        if anyHomeRequestSucceeded {
-            persistCurrentHomeSnapshot(for: stamp.profileId)
-        }
+        persistCurrentHomeSnapshot(for: stamp.profileID)
 
         var homeVisibleIds: [String] = []
         var seenVisible = Set<String>()
@@ -1051,410 +993,100 @@ final class EmbyService: ObservableObject {
             .prefix(8)
 
         if !homeFavoriteCandidates.isEmpty {
-            let candidates = Array(homeFavoriteCandidates)
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                for id in candidates {
-                    guard !Task.isCancelled, self.isCurrentSession(stamp) else { break }
-                    await self.probeItemUserDataIfNeeded(itemId: id, stamp: stamp)
+                for id in homeFavoriteCandidates {
+                    guard !Task.isCancelled, self.isCurrent(stamp) else { break }
+                    await self.probeItemUserDataIfNeeded(itemId: id)
                 }
             }
         }
     }
 
-    func fetchViews() async -> [EmbyItem] {
-        await fetchViewsResult(stamp: currentSessionStamp).items
-    }
 
-    private func fetchViewsResult(stamp: SessionStamp?) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
-        await fetchItemsWithResult(path: "/Users/\(userId)/Views", stamp: stamp)
-    }
-
-    func fetchNextUpResult(stamp: SessionStamp?) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
-        let primaryPath = "/Shows/NextUp?UserId=\(userId)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=BasicSyncInfo,Overview,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,DateCreated"
-        let primary = await fetchItemsWithResult(path: primaryPath, stamp: stamp)
-        if primary.failure?.diagnosticCode == "HTTP-400" {
-            let fallbackPath = "/Shows/NextUp?UserId=\(userId)&Limit=16"
-            return await fetchItemsWithResult(path: fallbackPath, stamp: stamp)
-        }
-        return primary
-    }
-
-    // MARK: - Paginated Library Browsing (Distinguishes Failure vs Empty!)
-
-    func fetchLibraryPageResult(
-        parentId: String? = nil,
-        includeItemTypes: String? = nil,
-        personId: String? = nil,
-        sortBy: String = "DateCreated,SortName",
-        sortOrder: String = "Descending",
-        isFavorite: Bool = false,
-        watchedFilter: Bool? = nil,
-        genre: String? = nil,
-        startIndex: Int = 0,
-        limit: Int = 36,
-        stamp: SessionStamp? = nil
-    ) async -> (items: [EmbyItem], total: Int, failure: NetworkFailure?) {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        var components = URLComponents()
-        var queryItems: [URLQueryItem] = [
-            URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "SortBy", value: sortBy),
-            URLQueryItem(name: "SortOrder", value: sortOrder),
-            URLQueryItem(name: "StartIndex", value: "\(startIndex)"),
-            URLQueryItem(name: "Limit", value: "\(limit)"),
-            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
-            URLQueryItem(name: "Fields", value: standardItemFields)
-        ]
-        if let parentId, !parentId.isEmpty {
-            queryItems.append(URLQueryItem(name: "ParentId", value: parentId))
-        }
-        if let includeItemTypes, !includeItemTypes.isEmpty {
-            queryItems.append(URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes))
-        }
-        if let personId, !personId.isEmpty {
-            queryItems.append(URLQueryItem(name: "PersonIds", value: personId))
-        }
-
-        var filters: [String] = []
-        if isFavorite { filters.append("IsFavorite") }
-        if let watchedFilter {
-            filters.append(watchedFilter ? "IsPlayed" : "IsUnplayed")
-        }
-        if !filters.isEmpty {
-            queryItems.append(URLQueryItem(name: "Filters", value: filters.joined(separator: ",")))
-        }
-        if let genre, !genre.isEmpty {
-            queryItems.append(URLQueryItem(name: "Genres", value: genre))
-        }
-
-        components.queryItems = queryItems
-        let query = components.percentEncodedQuery ?? ""
-        let outcome = await fetchItemsWithResult(path: "/Users/\(userId)/Items?\(query)", stamp: effectiveStamp)
-        return (outcome.items, outcome.total, outcome.failure)
-    }
-
-    func fetchGenres(parentId: String?, includeItemTypes: String?, stamp: SessionStamp? = nil) async -> [String] {
-        var comps = URLComponents()
-        var q: [URLQueryItem] = [
-            URLQueryItem(name: "UserId", value: userId),
-            URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "Limit", value: "30")
-        ]
-        if let parentId, !parentId.isEmpty {
-            q.append(URLQueryItem(name: "ParentId", value: parentId))
-        }
-        if let includeItemTypes, !includeItemTypes.isEmpty {
-            q.append(URLQueryItem(name: "IncludeItemTypes", value: includeItemTypes))
-        }
-        comps.queryItems = q
-        let query = comps.percentEncodedQuery ?? ""
-        let items = await fetchItems(path: "/Genres?\(query)", stamp: stamp ?? currentSessionStamp)
-        return items.map(\.Name).filter { !$0.isEmpty }
-    }
-
-    // MARK: - Item Details, Seasons, Episodes, Similar & Search
-
-    func fetchItemDetail(itemId: String, stamp: SessionStamp? = nil) async -> EmbyItem? {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp),
-              let url = endpointURL("/Users/\(userId)/Items/\(itemId)") else { return nil }
-        var req = URLRequest(url: url)
-        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        do {
-            let (data, res) = try await session.data(for: req)
-            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else { return nil }
-            if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) { return nil }
-            let decoded = try JSONDecoder().decode(EmbyItem.self, from: data)
-            applyAuthoritativeItemUserData(decoded, stamp: effectiveStamp)
-            let overlaid = overlayLiveUserData(on: decoded)
-            movieDetailMemoryCache[overlaid.Id] = overlaid
-            return overlaid
-        } catch {
-            return nil
-        }
-    }
-
-    func fetchSeasons(seriesId: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
-        await fetchItems(
-            path: "/Shows/\(seriesId)/Seasons?UserId=\(userId)&Fields=Overview,PrimaryImageAspectRatio",
-            stamp: stamp ?? currentSessionStamp
-        )
-    }
-
-    func fetchEpisodes(seriesId: String, seasonId: String? = nil, stamp: SessionStamp? = nil) async -> [EmbyItem] {
-        let res = await fetchEpisodesResult(seriesId: seriesId, seasonId: seasonId, stamp: stamp)
-        return res.items
-    }
-
-    func fetchEpisodesResult(
-        seriesId: String,
-        seasonId: String? = nil,
-        stamp: SessionStamp? = nil
-    ) async -> (items: [EmbyItem], failure: NetworkFailure?) {
-        var path = "/Shows/\(seriesId)/Episodes?UserId=\(userId)&Fields=\(standardItemFields)"
-        if let seasonId, !seasonId.isEmpty {
-            path += "&SeasonId=\(seasonId)"
-        }
-        let outcome = await fetchItemsWithResult(path: path, stamp: stamp ?? currentSessionStamp)
-        return (outcome.items.map { overlayLiveUserData(on: $0) }, outcome.failure)
-    }
-
-    func fetchSimilar(itemId: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
-        await fetchItems(
-            path: "/Items/\(itemId)/Similar?UserId=\(userId)&Limit=14&Fields=Overview,PrimaryImageAspectRatio,ProductionYear,CommunityRating",
-            stamp: stamp ?? currentSessionStamp
-        )
-    }
-
-    func fetchCollectionItems(boxSetId: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
-        let path = "/Users/\(userId)/Items?ParentId=\(boxSetId)&SortBy=ProductionYear,PremiereDate,SortName&SortOrder=Ascending&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)"
-        let children = await fetchItems(path: path, stamp: stamp ?? currentSessionStamp)
-        return children.map { overlayLiveUserData(on: $0) }
-    }
-
-    func bifTrickplayURLs(itemId: String, mediaSourceId: String?) -> [URL] {
-        var urls: [URL] = []
-        for width in [320, 240] {
-            var path = "/Videos/\(itemId)/index.bif?Width=\(width)&api_key=\(accessToken)"
-            if let msId = mediaSourceId, !msId.isEmpty,
-               let encoded = msId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                path += "&MediaSourceId=\(encoded)"
-            }
-            if let u = endpointURL(path) {
-                urls.append(u)
-            }
-        }
-        return urls
-    }
-
-    func chapterImageURL(itemId: String, chapterIndex: Int, imageTag: String?, maxWidth: Int = 360) -> URL? {
-        guard let tag = imageTag, !tag.isEmpty else { return nil }
-        return endpointURL("/Items/\(itemId)/Images/Chapter/\(chapterIndex)?maxWidth=\(maxWidth)&quality=84&tag=\(tag)")
-    }
-
-    func searchResult(query: String, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], failure: NetworkFailure?) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ([], nil) }
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "SearchTerm", value: trimmed),
-            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
-            URLQueryItem(name: "Limit", value: "40"),
-            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
-            URLQueryItem(name: "Fields", value: standardItemFields)
-        ]
-        let q = comps.percentEncodedQuery ?? ""
-        let outcome = await fetchItemsWithResult(path: "/Users/\(userId)/Items?\(q)", stamp: stamp ?? currentSessionStamp)
-        return (outcome.items.filter { $0.itemType != "CollectionFolder" }, outcome.failure)
-    }
-
-    func search(query: String) async -> [EmbyItem] {
-        await searchResult(query: query).items
-    }
-
-    // MARK: - Artwork URL Builders
-
-    func posterURL(for item: EmbyItem, maxWidth: Int = 460) -> URL? {
-        if item.isEpisode, let seriesId = item.SeriesId {
-            if let tag = item.SeriesPrimaryImageTag {
-                return endpointURL("/Items/\(seriesId)/Images/Primary?maxWidth=\(maxWidth)&quality=90&tag=\(tag)")
-            }
-            return endpointURL("/Items/\(seriesId)/Images/Primary?maxWidth=\(maxWidth)&quality=90")
-        }
-        if let tag = item.ImageTags?["Primary"] {
-            return endpointURL("/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&quality=90&tag=\(tag)")
-        }
-        return endpointURL("/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&quality=90")
-    }
-
-    func wideCardURL(for item: EmbyItem, maxWidth: Int = 760) -> URL? {
-        if item.isEpisode {
-            if let tag = item.ImageTags?["Primary"] {
-                return endpointURL("/Items/\(item.Id)/Images/Primary?maxWidth=\(maxWidth)&quality=88&tag=\(tag)")
-            }
-            if let thumbTag = item.ImageTags?["Thumb"] {
-                return endpointURL("/Items/\(item.Id)/Images/Thumb?maxWidth=\(maxWidth)&quality=88&tag=\(thumbTag)")
-            }
-        }
-        if let thumbTag = item.ImageTags?["Thumb"] {
-            return endpointURL("/Items/\(item.Id)/Images/Thumb?maxWidth=\(maxWidth)&quality=88&tag=\(thumbTag)")
-        }
-        return backdropURL(for: item, maxWidth: maxWidth) ?? posterURL(for: item, maxWidth: maxWidth)
-    }
-
-    func backdropURL(for item: EmbyItem, maxWidth: Int = 1920) -> URL? {
-        if let tags = item.BackdropImageTags, let first = tags.first {
-            return endpointURL("/Items/\(item.Id)/Images/Backdrop/0?maxWidth=\(maxWidth)&quality=90&tag=\(first)")
-        }
-        if let parentId = item.ParentBackdropItemId,
-           let pTags = item.ParentBackdropImageTags, let first = pTags.first {
-            return endpointURL("/Items/\(parentId)/Images/Backdrop/0?maxWidth=\(maxWidth)&quality=90&tag=\(first)")
-        }
-        if item.isEpisode, let seriesId = item.SeriesId {
-            return endpointURL("/Items/\(seriesId)/Images/Backdrop/0?maxWidth=\(maxWidth)&quality=90")
-        }
-        return nil
-    }
-
-    func logoURL(for item: EmbyItem, maxWidth: Int = 800) -> URL? {
-        if let logoTag = item.ImageTags?["Logo"] {
-            return endpointURL("/Items/\(item.Id)/Images/Logo?maxWidth=\(maxWidth)&quality=92&tag=\(logoTag)")
-        }
-        if let parentLogoId = item.ParentLogoItemId, let parentTag = item.ParentLogoImageTag {
-            return endpointURL("/Items/\(parentLogoId)/Images/Logo?maxWidth=\(maxWidth)&quality=92&tag=\(parentTag)")
-        }
-        return nil
-    }
-
-    func personImageURL(for person: EmbyPerson, maxWidth: Int = 260) -> URL? {
-        guard let pid = person.Id else { return nil }
-        if let tag = person.PrimaryImageTag {
-            return endpointURL("/Items/\(pid)/Images/Primary?maxWidth=\(maxWidth)&quality=85&tag=\(tag)")
-        }
-        return endpointURL("/Items/\(pid)/Images/Primary?maxWidth=\(maxWidth)&quality=85")
-    }
-
-    // MARK: - Emby Server Remote Subtitle Search & Download
-
-    struct RemoteSubtitleResult: Decodable {
-        let Id: String
-        let Name: String
-        let Format: String?
-        let ProviderName: String?
-        let ThreeLetterISOLanguageName: String?
-        let IsHashMatch: Bool?
-        let DownloadCount: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case Id, Name, Format, ProviderName, ThreeLetterISOLanguageName, IsHashMatch, DownloadCount
-        }
-
-        init(from decoder: Decoder) throws {
-            let c = try decoder.container(keyedBy: CodingKeys.self)
-            self.Id = c.decodeFlexString(.Id) ?? ""
-            self.Name = c.decodeFlexString(.Name) ?? ""
-            self.Format = c.decodeFlexString(.Format)
-            self.ProviderName = c.decodeFlexString(.ProviderName)
-            self.ThreeLetterISOLanguageName = c.decodeFlexString(.ThreeLetterISOLanguageName)
-            self.IsHashMatch = c.decodeFlexBool(.IsHashMatch)
-            self.DownloadCount = c.decodeFlexInt(.DownloadCount)
-        }
-    }
-
-    func searchServerRemoteSubtitles(itemId: String, language: String, mediaSourceId: String?, stamp: SessionStamp? = nil) async -> [RemoteSubtitleResult] {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return [] }
-        var path = "/Items/\(itemId)/RemoteSearch/Subtitles/\(language)"
-        if let msId = mediaSourceId, !msId.isEmpty,
-           let encoded = msId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            path += "?MediaSourceId=\(encoded)"
-        }
-        guard let url = endpointURL(path) else { return [] }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 5.0
-        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (data, res) = try? await session.data(for: req),
-              !Task.isCancelled,
-              isCurrentSession(effectiveStamp),
-              let http = res as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let list = try? JSONDecoder().decode([RemoteSubtitleResult].self, from: data) else {
-            return []
-        }
-        return list.filter { !$0.Id.isEmpty && !$0.Name.isEmpty }
-    }
-
-    func downloadServerRemoteSubtitle(itemId: String, subtitleId: String, stamp: SessionStamp? = nil) async -> Bool {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp),
-              let encodedSubId = subtitleId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = endpointURL("/Items/\(itemId)/RemoteSearch/Subtitles/\(encodedSubId)") else {
-            return false
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 14.0
-        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (_, res) = try? await session.data(for: req),
-              isCurrentSession(effectiveStamp),
-              let http = res as? HTTPURLResponse else {
-            return false
-        }
-        return (200...299).contains(http.statusCode)
-    }
 
     // MARK: - Internal Item Fetch Helpers
 
+    func fetchNextUpResult(userId capturedUserId: String? = nil, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], total: Int, didSucceed: Bool) {
+        let uid = capturedUserId ?? self.userId
+        let primaryPath = "/Shows/NextUp?UserId=\(uid)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=BasicSyncInfo,Overview,PrimaryImageAspectRatio,MediaSources,MediaStreams,Genres,DateCreated"
+        let primary = await fetchItemsWithDetailedStatus(path: primaryPath, stamp: stamp)
+        if primary.statusCode == 400 {
+            let fallbackPath = "/Shows/NextUp?UserId=\(uid)&Limit=16"
+            let fallback = await fetchItemsWithDetailedStatus(path: fallbackPath, stamp: stamp)
+            return (fallback.items, fallback.total, fallback.didSucceed)
+        }
+        return (primary.items, primary.total, primary.didSucceed)
+    }
+
     func fetchItems(path: String, stamp: SessionStamp? = nil) async -> [EmbyItem] {
-        await fetchItemsWithResult(path: path, stamp: stamp).items
+        await fetchItemsWithCount(path: path, stamp: stamp).items
+    }
+
+    func fetchItemsWithCount(path: String, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], total: Int) {
+        let res = await fetchItemsWithStatus(path: path, stamp: stamp)
+        return (res.items, res.total)
     }
 
     func fetchItemsWithStatus(path: String, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], total: Int, didSucceed: Bool) {
-        let res = await fetchItemsWithResult(path: path, stamp: stamp)
+        let res = await fetchItemsWithDetailedStatus(path: path, stamp: stamp)
         return (res.items, res.total, res.didSucceed)
     }
 
-    func fetchItemsWithResult(
-        path: String,
-        stamp: SessionStamp? = nil
-    ) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, failure: NetworkFailure?) {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp) else {
-            return ([], 0, false, NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "STALE-SESSION"))
+    private func fetchItemsWithDetailedStatus(path: String, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], total: Int, didSucceed: Bool, statusCode: Int?) {
+        guard let effectiveStamp = stamp ?? currentStamp(),
+              isCurrent(effectiveStamp),
+              let url = endpointURL(path) else {
+            return ([], 0, false, nil)
         }
-        guard let url = endpointURL(path) else {
-            DiagnosticsLogger.shared.record(category: "network", route: path, outcome: "bad-url", isError: true)
-            return ([], 0, false, NetworkFailure(kind: .other(nil, "Invalid URL"), userMessage: "请求地址无效", diagnosticCode: "BAD-URL"))
-        }
+        let capturedSession = self.session
         var req = URLRequest(url: url)
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
         let startedAt = CFAbsoluteTimeGetCurrent()
         do {
-            let (data, res) = try await session.data(for: req)
+            let (data, res) = try await capturedSession.data(for: req)
             let durMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
-            guard !Task.isCancelled, isCurrentSession(effectiveStamp) else {
-                return ([], 0, false, NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "CANCELLED"))
+            guard isCurrent(effectiveStamp), !Task.isCancelled else {
+                return ([], 0, false, nil)
             }
+            let statusCode = (res as? HTTPURLResponse)?.statusCode
             if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                let failure = NetworkSessionFactory.classifyHTTPStatus(http.statusCode)
                 DiagnosticsLogger.shared.record(
                     category: "network",
                     route: path,
                     statusCode: http.statusCode,
                     durationMs: durMs,
-                    outcome: failure.diagnosticCode ?? "HTTP-\(http.statusCode)",
+                    outcome: "HTTP-\(http.statusCode)",
                     isError: true
                 )
                 if http.statusCode == 401 || http.statusCode == 403 || http.statusCode == 429 {
-                    self.errorMessage = failure.userMessage
+                    self.errorMessage = describeHTTPError(statusCode: http.statusCode)
                 }
-                return ([], 0, false, failure)
+                return ([], 0, false, http.statusCode)
             }
-            let statusCode = (res as? HTTPURLResponse)?.statusCode
             if let wrapped = try? JSONDecoder().decode(EmbyItemsResponse.self, from: data) {
+                guard isCurrent(effectiveStamp) else { return ([], 0, false, statusCode) }
                 DiagnosticsLogger.shared.record(category: "network", route: path, statusCode: statusCode, durationMs: durMs, outcome: "ok")
-                harvestPositiveUserData(from: wrapped.Items, stamp: effectiveStamp)
+                harvestPositiveUserData(from: wrapped.Items)
                 let overlaid = wrapped.Items.map { overlayLiveUserData(on: $0) }
-                return (overlaid, wrapped.TotalRecordCount ?? overlaid.count, true, nil)
+                return (overlaid, wrapped.TotalRecordCount ?? overlaid.count, true, statusCode)
             }
             if let array = try? JSONDecoder().decode([EmbyItem].self, from: data) {
+                guard isCurrent(effectiveStamp) else { return ([], 0, false, statusCode) }
                 DiagnosticsLogger.shared.record(category: "network", route: path, statusCode: statusCode, durationMs: durMs, outcome: "ok")
-                harvestPositiveUserData(from: array, stamp: effectiveStamp)
+                harvestPositiveUserData(from: array)
                 let overlaid = array.map { overlayLiveUserData(on: $0) }
-                return (overlaid, overlaid.count, true, nil)
+                return (overlaid, overlaid.count, true, statusCode)
             }
             DiagnosticsLogger.shared.record(category: "network", route: path, statusCode: statusCode, durationMs: durMs, outcome: "decode-error", isError: true)
-            return ([], 0, false, NetworkFailure(kind: .decoding("Invalid JSON"), userMessage: "服务器响应格式异常，请稍后重试", diagnosticCode: "DECODE"))
+            return ([], 0, false, statusCode)
         } catch {
             let durMs = Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
-            let failure = NetworkSessionFactory.classifyError(error, serverURL: activeServerOriginURL)
-            if failure.kind != .cancelled {
-                DiagnosticsLogger.shared.record(category: "network", route: path, durationMs: durMs, outcome: failure.diagnosticCode ?? "network-error", isError: true)
+            if !Task.isCancelled && (error as? URLError)?.code != .cancelled {
+                DiagnosticsLogger.shared.record(category: "network", route: path, durationMs: durMs, outcome: "network-error", isError: true)
             }
-            return ([], 0, false, failure)
         }
+        return ([], 0, false, nil)
     }
 }
