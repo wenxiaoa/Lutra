@@ -15,6 +15,7 @@ struct TVMediaDetailView: View {
     @State private var episodes: [EmbyItem] = []
     @State private var selectedMediaSourceId: String?
     @State private var showVersionPicker = false
+    @State private var showMoreDialog = false
     @State private var franchiseCollection: (title: String, items: [EmbyItem])?
     @State private var similarItems: [EmbyItem] = []
     @State private var isLoadingEpisodes = false
@@ -103,10 +104,30 @@ struct TVMediaDetailView: View {
 
                     VStack(alignment: .leading, spacing: 20) {
                         if current.isEpisode, let seriesName = current.SeriesName, !seriesName.isEmpty {
-                            Text(seriesName)
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(.white.opacity(0.75))
+                            Button {
+                                guard let seriesId = current.SeriesId else { return }
+                                Task {
+                                    if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                        onSelectItem(series)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "tv")
+                                        .font(.caption2)
+                                        .fontWeight(.semibold)
+                                    Text(seriesName)
+                                        .font(.caption2)
+                                        .fontWeight(.semibold)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2)
+                                        .fontWeight(.bold)
+                                        .opacity(0.68)
+                                }
+                            }
+                            .buttonStyle(TVFilterPillButtonStyle(selected: false))
+                            .accessibilityLabel("查看剧集 \(seriesName)")
                         }
 
                         if !current.isEpisode, let logoURL = emby.logoURL(for: current, maxWidth: 700) {
@@ -171,103 +192,123 @@ struct TVMediaDetailView: View {
                                 .frame(maxWidth: 960, alignment: .leading)
                         }
 
-                        TVGlassContainer(spacing: 22) {
-                            HStack(spacing: 22) {
-                                let currentEps = activeSeasonEpisodes
-                                let target = primaryPlayTarget
-                                let canPlayPrimary = !current.isSeries || !currentEps.isEmpty
-                                let playTitle: String = {
-                                    if current.isSeries {
-                                        if currentEps.isEmpty {
-                                            return isLoadingEpisodes ? "加载剧集中..." : "暂无剧集"
-                                        }
-                                        if let epCode = target.episodeShortCode {
-                                            return target.resumeSeconds > 15 ? "继续播放 \(epCode)" : "播放 \(epCode)"
-                                        }
+                        HStack(spacing: 20) {
+                            let currentEps = activeSeasonEpisodes
+                            let target = emby.overlayLiveUserData(on: primaryPlayTarget)
+                            let targetIsPlayed = emby.isEffectivelyPlayed(target)
+                            let hasResume = !targetIsPlayed && (target.resumeSeconds > 15 || target.progressRatio > 0.01)
+                            let canPlayPrimary = !current.isSeries || !currentEps.isEmpty
+                            let playTitle: String = {
+                                if current.isSeries {
+                                    if currentEps.isEmpty {
+                                        return isLoadingEpisodes ? "加载剧集中..." : "暂无剧集"
                                     }
-                                    return target.resumeSeconds > 15 ? "继续播放" : "立即播放"
-                                }()
+                                    if let epCode = target.episodeShortCode {
+                                        return hasResume ? "继续播放 \(epCode)" : "播放 \(epCode)"
+                                    }
+                                }
+                                return hasResume ? "继续播放" : "立即播放"
+                            }()
 
+                            Button {
+                                launch(target, fromStart: false)
+                            } label: {
+                                Label(playTitle, systemImage: "play.fill")
+                                    .font(.caption)
+                                    .fontWeight(.semibold)
+                            }
+                            .buttonStyle(TVActionPillButtonStyle(emphasis: .primary))
+                            .disabled(!canPlayPrimary)
+
+                            if canPlayPrimary && hasResume {
                                 Button {
-                                    launch(target, fromStart: false)
+                                    launch(target, fromStart: true)
                                 } label: {
-                                    Label(playTitle, systemImage: "play.fill")
+                                    Label("从头播放", systemImage: "arrow.counterclockwise")
                                         .font(.caption)
                                         .fontWeight(.semibold)
                                 }
-                                .tvGlassActionButtonStyle(prominent: true)
-                                .disabled(!canPlayPrimary)
+                                .buttonStyle(TVActionPillButtonStyle(emphasis: .secondary))
+                            }
 
-                                if canPlayPrimary && target.resumeSeconds > 15 {
-                                    Button {
-                                        launch(target, fromStart: true)
-                                    } label: {
-                                        Label("从头播放", systemImage: "arrow.counterclockwise")
-                                            .font(.caption)
-                                    }
-                                    .tvGlassActionButtonStyle(prominent: false)
-                                }
-
-                                if mediaSources.count > 1, let selected = selectedMediaSource {
-                                    Button {
-                                        showVersionPicker = true
-                                    } label: {
-                                        Label(shortVersionButtonTitle(for: selected), systemImage: "square.stack")
-                                            .font(.caption)
-                                    }
-                                    .tvGlassActionButtonStyle(prominent: false)
-                                }
-
+                            if mediaSources.count > 1, let selected = selectedMediaSource {
                                 Button {
-                                    Task { _ = await emby.setPlayed(itemId: current.Id, played: !isPlayed) }
+                                    showVersionPicker = true
                                 } label: {
-                                    Label(isPlayed ? "已观看" : "标为已看", systemImage: isPlayed ? "checkmark.circle.fill" : "checkmark.circle")
+                                    Label(shortVersionButtonTitle(for: selected), systemImage: "square.stack")
                                         .font(.caption)
+                                        .fontWeight(.semibold)
                                 }
-                                .tvGlassActionButtonStyle(prominent: false)
+                                .buttonStyle(TVActionPillButtonStyle(emphasis: .secondary))
+                            }
 
+                            // Textless 60x60 circle watched toggle (matching ♡ and …)
+                            Button {
+                                Task { _ = await emby.setPlayed(itemId: current.Id, played: !isPlayed) }
+                            } label: {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 24, weight: .bold))
+                            }
+                            .buttonStyle(TVActionCircleButtonStyle(isActive: isPlayed))
+                            .accessibilityLabel(isPlayed ? "标记为未观看" : "标记为已观看")
+
+                            Button {
+                                Task { _ = await emby.setFavorite(itemId: current.Id, favorite: !isFav, itemSnapshot: current) }
+                            } label: {
+                                Image(systemName: isFav ? "heart.fill" : "heart")
+                                    .font(.system(size: 23, weight: .semibold))
+                            }
+                            .buttonStyle(
+                                TVActionCircleButtonStyle(
+                                    isActive: isFav,
+                                    activeIconColor: TVPalette.favoritePink,
+                                    focusedActiveIconColor: TVPalette.favoritePinkOnLight
+                                )
+                            )
+                            .accessibilityLabel(isFav ? "取消收藏" : "加入收藏")
+
+                            if !currentEps.isEmpty || (current.isEpisode && current.SeriesId != nil) {
                                 Button {
-                                    Task { _ = await emby.setFavorite(itemId: current.Id, favorite: !isFav, itemSnapshot: current) }
+                                    showMoreDialog = true
                                 } label: {
-                                    Image(systemName: isFav ? "heart.fill" : "heart")
-                                        .font(.caption)
-                                        .foregroundStyle(isFav ? AnyShapeStyle(Color.pink) : AnyShapeStyle(.primary))
+                                    Image(systemName: "ellipsis")
+                                        .font(.system(size: 23, weight: .bold))
                                 }
-                                .tvGlassActionButtonStyle(prominent: false)
-                                .accessibilityLabel(isFav ? "取消收藏" : "加入收藏")
-
-                                if !currentEps.isEmpty {
-                                    let capturedSeasonId = selectedSeasonId
-                                    let capturedIds = currentEps.map(\.Id)
-                                    let allWatched = currentEps.allSatisfy { emby.isEffectivelyPlayed($0) }
-                                    Menu {
-                                        Button {
-                                            let capturedStamp = emby.currentStamp()
-                                            Task {
-                                                _ = await emby.setSeasonPlayed(
-                                                    seasonId: capturedSeasonId,
-                                                    episodeIds: capturedIds,
-                                                    played: !allWatched,
-                                                    expectedStamp: capturedStamp
-                                                )
-                                            }
-                                        } label: {
-                                            Label(
-                                                allWatched ? "本季标为未看" : "本季标为已看",
-                                                systemImage: allWatched ? "eye.slash" : "checkmark.circle"
-                                            )
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis")
-                                            .font(.caption)
-                                    }
-                                    .tvGlassActionButtonStyle(prominent: false)
-                                    .accessibilityLabel("更多操作")
-                                }
+                                .buttonStyle(TVActionCircleButtonStyle(isActive: false))
+                                .accessibilityLabel("更多操作")
                             }
                         }
                         .padding(.top, 8)
                         .focusSection()
+                        .confirmationDialog("更多操作", isPresented: $showMoreDialog, titleVisibility: .visible) {
+                            let currentEps = activeSeasonEpisodes
+                            if !currentEps.isEmpty {
+                                let capturedSeasonId = selectedSeasonId
+                                let capturedIds = currentEps.map(\.Id)
+                                let allWatched = currentEps.allSatisfy { emby.isEffectivelyPlayed($0) }
+                                Button(allWatched ? "本季标为未看" : "本季标为已看") {
+                                    let capturedStamp = emby.currentStamp()
+                                    Task {
+                                        _ = await emby.setSeasonPlayed(
+                                            seasonId: capturedSeasonId,
+                                            episodeIds: capturedIds,
+                                            played: !allWatched,
+                                            expectedStamp: capturedStamp
+                                        )
+                                    }
+                                }
+                            }
+                            if current.isEpisode, let seriesId = current.SeriesId {
+                                Button("查看所属剧集") {
+                                    Task {
+                                        if let series = await emby.fetchItemDetail(itemId: seriesId) {
+                                            onSelectItem(series)
+                                        }
+                                    }
+                                }
+                            }
+                            Button("取消", role: .cancel) {}
+                        }
                     }
                     .padding(.horizontal, 80)
                     .padding(.bottom, 60)
@@ -349,11 +390,16 @@ struct TVMediaDetailView: View {
                                             item: ep,
                                             emby: emby,
                                             width: 420,
-                                            primaryOpensDetail: false,
+                                            primaryOpensDetail: true,
                                             showSeriesName: false,
                                             showRemoveFromResume: false,
+                                            isCurrentViewing: current.isEpisode && ep.Id == current.Id,
                                             onPlay: { launch(ep, fromStart: false) },
-                                            onOpenDetail: { onSelectItem(ep) }
+                                            onOpenDetail: {
+                                                if ep.Id != current.Id {
+                                                    onSelectItem(ep)
+                                                }
+                                            }
                                         )
                                     }
                                 }
@@ -380,7 +426,12 @@ struct TVMediaDetailView: View {
                                     TVPosterCard(
                                         item: movie,
                                         emby: emby,
-                                        onOpen: { onSelectItem(movie) },
+                                        isCurrentViewing: movie.Id == current.Id,
+                                        onOpen: {
+                                            if movie.Id != current.Id {
+                                                onSelectItem(movie)
+                                            }
+                                        },
                                         onPlay: { launch(movie, fromStart: false) }
                                     )
                                 }
@@ -656,20 +707,19 @@ private struct TVMediaSourcePickerSheet: View {
                                                 .fontWeight(.bold)
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 4)
-                                                .background(Color.white.opacity(0.16), in: Capsule())
+                                                .background(Color.gray.opacity(0.24), in: Capsule())
                                         }
                                         if !metrics.isEmpty {
                                             Text(metrics)
                                                 .font(.caption2)
                                                 .fontWeight(.semibold)
                                                 .monospacedDigit()
-                                                .foregroundStyle(.secondary)
+                                                .opacity(0.72)
                                         }
                                     }
 
                                     Text(src.rawFileName)
                                         .font(.caption)
-                                        .foregroundStyle(.primary)
                                         .multilineTextAlignment(.leading)
                                         .lineLimit(3)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -679,13 +729,11 @@ private struct TVMediaSourcePickerSheet: View {
                                 if isSelected {
                                     Image(systemName: "checkmark.circle.fill")
                                         .font(.title3)
-                                        .foregroundStyle(.primary)
                                 }
                             }
-                            .padding(.vertical, 8)
-                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
                         }
-                        .tvSelectablePillStyle(selected: isSelected, cornerRadius: 22)
+                        .buttonStyle(TVCardRowButtonStyle(selected: isSelected, cornerRadius: 22))
                     }
                 }
                 .padding(.vertical, 20)

@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_DIR"
 FILE_VERSION="$(grep -E '^LUTRA_VERSION=' "$REPO_DIR/VERSION" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
-VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.2}}"
+VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.3}}"
 
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
 if [[ -z "$BRANCH" || "$BRANCH" == "HEAD" ]]; then

@@ -11,6 +11,13 @@ struct LoginView: View {
     @ViewState private var serverAlias: String = ""
     @ViewState private var username: String = ""
     @ViewState private var password: String = ""
+    @ViewState private var pendingDeleteProfile: SavedServerProfile? = nil
+
+    private var isSubmitDisabled: Bool {
+        serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        emby.isAuthenticating
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -79,10 +86,11 @@ struct LoginView: View {
                                     }
                                     Spacer()
                                     Button("进入") {
-                                        emby.applyProfile(prof)
-                                        Task {
-                                            await emby.fetchHomeContent(force: true)
-                                            onConnected?()
+                                        if emby.applyProfile(prof) {
+                                            Task {
+                                                await emby.fetchHomeContent(force: true)
+                                                onConnected?()
+                                            }
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -90,12 +98,14 @@ struct LoginView: View {
                                     .foregroundStyle(.black)
 
                                     Button {
-                                        emby.deleteServerProfile(prof)
+                                        pendingDeleteProfile = prof
                                     } label: {
                                         Image(systemName: "trash")
-                                            .foregroundStyle(.white.opacity(0.45))
+                                            .foregroundStyle(.white.opacity(0.48))
+                                            .frame(width: 24, height: 24)
                                     }
                                     .buttonStyle(.plain)
+                                    .interactiveGlassHover(scale: 1.08)
                                 }
                                 .padding(12)
                                 .liquidGlassRounded(cornerRadius: 14)
@@ -186,11 +196,8 @@ struct LoginView: View {
                             .background(Color.white, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
                         .buttonStyle(.plain)
-                        .disabled(
-                            serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                            username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                            emby.isAuthenticating
-                        )
+                        .opacity(isSubmitDisabled ? 0.38 : 1.0)
+                        .disabled(isSubmitDisabled)
                         .keyboardShortcut(.defaultAction)
                     }
                     .padding(24)
@@ -206,6 +213,24 @@ struct LoginView: View {
                 WindowTopDragStrip()
                     .frame(height: 34)
             }
+        }
+        .alert(
+            "删除服务器配置？",
+            isPresented: Binding(
+                get: { pendingDeleteProfile != nil },
+                set: { if !$0 { pendingDeleteProfile = nil } }
+            ),
+            presenting: pendingDeleteProfile
+        ) { prof in
+            Button("取消", role: .cancel) {
+                pendingDeleteProfile = nil
+            }
+            Button("删除", role: .destructive) {
+                emby.deleteServerProfile(prof)
+                pendingDeleteProfile = nil
+            }
+        } message: { prof in
+            Text("将移除「\(prof.name)」的本地登录配置、已下载字幕及剧集偏好，不会删除 Emby 服务器上的任何媒体文件。")
         }
     }
 

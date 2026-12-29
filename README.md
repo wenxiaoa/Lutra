@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.3.2-white?style=flat-square" alt="v1.3.2" />
+    <img src="https://img.shields.io/badge/Version-v1.3.3-white?style=flat-square" alt="v1.3.3" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20%7C%20tvOS%2026%2B-white?style=flat-square&logo=apple" alt="macOS 26+ | tvOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
@@ -76,7 +76,7 @@
 
 ### 从源码编译并安装（推荐）
 
-当前正式版本为 [**v1.3.2（Build 16）**](../../releases/tag/v1.3.2)，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令构建并安装。
+当前正式版本为 [**v1.3.3（Build 17）**](../../releases/tag/v1.3.3)，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令构建并安装。
 
 环境要求：Apple Silicon Mac（`arm64`）、支持 macOS 26 SDK 的 Xcode 工具链、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
 
@@ -87,7 +87,7 @@
 brew install mpv molten-vk meson ninja pkgconf
 
 # 2. 克隆仓库并运行回归测试 / 一键构建自包含 App 并直接安装到 /Applications/Lutra.app（默认不生成 DMG）
-git clone --branch v1.3.2 https://github.com/wenxiaoa/Lutra.git
+git clone --branch v1.3.3 https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 swift test
 ./bundle.sh
@@ -120,6 +120,8 @@ Lutra/
 ---
 
 ## 版本演进 · Changelog
+
+- **[v1.3.3](../../releases/tag/v1.3.3)**：双端交互统一、设置与播放器菜单精简版（`VERSION = 1.3.3 / Build 17`）——① **卡片点击统一先进入详情页**：移除 macOS 卡片悬停快捷播放按钮与分集缩略图播放按钮，tvOS 继续观看与分集卡默认打开详情（长按/右键保留直播与从头播放），并修复已观看影片在 Hero/详情页残留「继续播放」的问题；② **tvOS 全局焦点与按钮尺寸统一**：重构 `TVActionPillButtonStyle`（固定 `60pt`）、`TVActionCircleButtonStyle`（`60×60pt` 无文字已看圆钮）、`TVFilterPillButtonStyle`（固定 `52pt`）与 `TVCardRowButtonStyle`，彻底分离「选中/主按钮」与「焦点纯白高亮」状态，修复详情页切焦点后继续播放仍呈按压白色的问题，并用类型化导航栈防剧集无限叠栈；③ **双端平铺单页设置**：tvOS 移除左侧栏与二级页面，macOS 合并服务器卡片并内联折叠片库管理，移除冗余工程项（渲染管线、缓冲长说明、音频同步、贴底高度等）；④ **双端播放器菜单瘦身与两档字号**：精简 macOS `⋯` 与 tvOS `更多` 菜单（tvOS 扁平化字幕列表并补齐切换版本与右上角播放信息开关），字幕字号精简为「标准（1.22）/ 大号（1.45，默认）」两档并自动迁移旧小字号；⑤ 修复 macOS 详情页在线字幕弹层按 `Esc` 误退详情页的问题。
 
 - **[v1.3.2](../../releases/tag/v1.3.2)**：统一 **macOS 26+ / tvOS 26+** 双端主线与版本号单一源（`VERSION = 1.3.2 / Build 16`）——完成 Stage 0–4 审计修复（跨账号/跨季操作隔离、进度防覆盖、收藏/空季/续看回滚、播放事件返回状态与脱敏诊断、tvOS 切集/换引擎竞态与预解析缓存隔离、纯 Swift 安全 ZIP 解压），保留 MoltenVK 内嵌 `libmpv` 探针、`audioDelay`、防重名截图、播完完成卡与无障碍适配；统一回归测试 `78/78` 通过。默认从源码直接安装，不附带 DMG。
 

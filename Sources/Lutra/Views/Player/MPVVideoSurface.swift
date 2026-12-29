@@ -788,7 +788,7 @@ final class MPVPlayerController: ObservableObject {
     @Published var hasFirstFrame: Bool = false
     @Published var volume: Double = 100
     @Published var playbackSpeed: Double = 1.0
-    @Published var subtitleScale: Double = 1.0
+    @Published var subtitleScale: Double = SubtitleSizePreset.defaultPreset.scale
     @Published var subtitleDelay: Double = 0.0
     @Published var audioDelay: Double = 0.0
     @Published var assRenderMode: ASSRenderMode = .current
@@ -828,11 +828,10 @@ final class MPVPlayerController: ObservableObject {
 
     init() {
         let savedVol = UserDefaults.standard.object(forKey: "emby_player_volume") as? Double ?? 100.0
-        let savedScale = UserDefaults.standard.object(forKey: "emby_sub_scale") as? Double ?? 1.0
-        let savedIdleLift = UserDefaults.standard.object(forKey: "emby_sub_idle_lift_pt") as? Double ?? 0.0
+        let preset = SubtitleSizePreset.current
         self.volume = min(max(savedVol, 0), 130)
-        self.subtitleScale = min(max(savedScale, 0.5), 2.5)
-        self.subtitleExtraLiftPt = min(max(savedIdleLift, 0), 60)
+        self.subtitleScale = preset.scale
+        self.subtitleExtraLiftPt = 0.0
         self.assRenderMode = .current
         self.bufferProfile = .current
         self.attachedBridge = renderBridge
@@ -1044,9 +1043,10 @@ final class MPVPlayerController: ObservableObject {
     }
 
     func setSubtitleScale(_ scale: Double) {
-        subtitleScale = scale
-        UserDefaults.standard.set(scale, forKey: "emby_sub_scale")
-        engine.setProperty("sub-scale", String(format: "%.2f", scale))
+        let resolved = SubtitleSizePreset.resolved(fromStoredScale: scale)
+        subtitleScale = resolved.scale
+        SubtitleSizePreset.current = resolved
+        engine.setProperty("sub-scale", String(format: "%.2f", resolved.scale))
         if !isPlaying {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 30_000_000)

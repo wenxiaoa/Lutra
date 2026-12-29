@@ -36,6 +36,52 @@ enum ASSRenderMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum SubtitleSizePreset: String, CaseIterable, Identifiable {
+    case normal = "normal" // 1.22 (标准，原大号)
+    case large = "large"   // 1.45 (大号，默认，原特大)
+
+    #if os(tvOS)
+    static let storageKey = "lutra_tv_sub_scale"
+    #else
+    static let storageKey = "emby_sub_scale"
+    #endif
+
+    static let defaultPreset: SubtitleSizePreset = .large
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .normal: return "标准"
+        case .large: return "大号"
+        }
+    }
+
+    var scale: Double {
+        switch self {
+        case .normal: return 1.22
+        case .large: return 1.45
+        }
+    }
+
+    static func resolved(fromStoredScale stored: Double?) -> SubtitleSizePreset {
+        guard let stored, stored.isFinite else { return defaultPreset }
+        if stored >= 1.15 && stored < 1.33 {
+            return .normal
+        }
+        return .large
+    }
+
+    static var current: SubtitleSizePreset {
+        get {
+            resolved(fromStoredScale: UserDefaults.standard.object(forKey: storageKey) as? Double)
+        }
+        set {
+            UserDefaults.standard.set(newValue.scale, forKey: storageKey)
+        }
+    }
+}
+
 enum PlaybackBufferProfile: String, CaseIterable, Identifiable {
     case low = "low"           // macOS: 256 MB (标准缓冲) | tvOS: 64 MB
     case balanced = "balanced" // macOS: 1 GB (晚高峰抗卡顿) | tvOS: 128 MB
@@ -84,6 +130,8 @@ enum PlaybackBufferProfile: String, CaseIterable, Identifiable {
 
     var shortLabel: String { label }
 
+    var compactLabel: String { label }
+
     var demuxerMaxBytes: String {
         switch self {
         case .low: return "64MiB"
@@ -111,6 +159,14 @@ enum PlaybackBufferProfile: String, CaseIterable, Identifiable {
     var readaheadSecs: String { "30" }
     #else
     var label: String { shortLabel }
+
+    var compactLabel: String {
+        switch self {
+        case .low: return "省内存 · 256MB"
+        case .balanced: return "平衡 · 1GB"
+        case .high: return "抗卡顿 · 2GB"
+        }
+    }
 
     var shortLabel: String {
         switch self {

@@ -12,6 +12,7 @@ struct RootView: View {
     @ViewState private var searchText: String = ""
     @ViewState private var showAddServerSheet: Bool = false
     @ViewState private var isWindowFullscreen: Bool = false
+    @ViewState private var isDetailModalActive: Bool = false
     @ViewState private var didPerformColdLaunchSync: Bool = false
     @ViewState private var mouseBackMonitor: Any? = nil
     private let maxDetailStackDepth = 8
@@ -84,7 +85,8 @@ struct RootView: View {
                                     .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
                                 }
                                 .buttonStyle(.plain)
-                                .keyboardShortcut(.escape, modifiers: [])
+                                .interactiveGlassHover(scale: 1.03)
+                                .modifier(ConditionalEscapeShortcut(isEnabled: !isDetailModalActive))
                                 .help("返回上一级 (Esc / ⌘[)")
 
                                 Spacer()
@@ -166,7 +168,7 @@ struct RootView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .embyNavigateBack)) { _ in
-            if activePlayback == nil && emby.isLoggedIn && canNavigateBack {
+            if activePlayback == nil && emby.isLoggedIn && canNavigateBack && !isDetailModalActive {
                 navigateBackOneLevel()
             }
         }
@@ -195,6 +197,7 @@ struct RootView: View {
             searchText = ""
             activePlayback = nil
             isMiniPlayerActive = false
+            isDetailModalActive = false
         }
         .task {
             // Stale-While-Revalidate: cached home shelves render in <15ms on launch,
@@ -347,6 +350,9 @@ struct RootView: View {
                     withAnimation(.easeInOut(duration: 0.22)) {
                         appendRouteWithDepthCap(.person(personRoute))
                     }
+                },
+                onModalVisibilityChanged: { visible in
+                    isDetailModalActive = visible
                 }
             )
             .id("detail-\(detailItem.Id)")
@@ -399,11 +405,24 @@ struct RootView: View {
         guard mouseBackMonitor == nil else { return }
         mouseBackMonitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { event in
             // Button 3 = standard hardware Mouse Back side button on macOS
-            if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn && canNavigateBack {
+            if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn && canNavigateBack && !isDetailModalActive {
                 navigateBackOneLevel()
                 return nil
             }
             return event
+        }
+    }
+}
+
+private struct ConditionalEscapeShortcut: ViewModifier {
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.keyboardShortcut(.escape, modifiers: [])
+        } else {
+            content
         }
     }
 }

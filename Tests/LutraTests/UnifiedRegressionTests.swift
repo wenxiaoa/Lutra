@@ -516,4 +516,18 @@ final class UnifiedRegressionTests: XCTestCase {
         XCTAssertTrue(lifecycle.consumeStopEligibility())
         XCTAssertFalse(lifecycle.consumeStopEligibility())
     }
+
+    // MARK: - v1.3.3 Two-Tier Subtitle Size Preset & Migration
+
+    func testSubtitleSizePresetDefaultsAndMigration() {
+        XCTAssertEqual(SubtitleSizePreset.allCases.count, 2)
+        XCTAssertEqual(SubtitleSizePreset.defaultPreset, .large)
+        XCTAssertEqual(SubtitleSizePreset.normal.scale, 1.22, accuracy: 0.001)
+        XCTAssertEqual(SubtitleSizePreset.large.scale, 1.45, accuracy: 0.001)
+        XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: nil), .large)
+        XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: 0.82), .large)
+        XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: 1.0), .large)
+        XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: 1.22), .normal)
+        XCTAssertEqual(SubtitleSizePreset.resolved(fromStoredScale: 1.45), .large)
+    }
 }

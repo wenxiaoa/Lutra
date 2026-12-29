@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-// MARK: - Full-Page Liquid Glass Settings View (Top Nav Tab #4: "设置")
+// MARK: - Flat Single-Page Liquid Glass Settings View (Top Nav Tab #4: "设置")
 
 struct SettingsView: View {
     @ObservedObject var emby: EmbyService
@@ -18,33 +18,36 @@ struct SettingsView: View {
     @ViewState private var updateStatusText: String? = nil
     @ViewState private var latestReleaseURL: URL? = nil
     @ViewState private var bufferProfile: PlaybackBufferProfile = .current
+    @ViewState private var assRenderMode: ASSRenderMode = .current
+    @ViewState private var subtitleSizePreset: SubtitleSizePreset = .current
+    @ViewState private var isLibraryManagerExpanded: Bool = false
 
     private static var currentAppVersion: String { ClientIdentity.appVersion }
+    private static var currentBuildNumber: String { ClientIdentity.buildNumber }
 
     var body: some View {
         ZStack {
-            // Subtle ambient color fields so Liquid Glass panels refract rich depth
             ZStack {
                 Circle()
-                    .fill(Color.indigo.opacity(0.16))
-                    .frame(width: 520, height: 520)
+                    .fill(Color.indigo.opacity(0.14))
+                    .frame(width: 500, height: 500)
                     .blur(radius: 130)
-                    .offset(x: -260, y: -160)
+                    .offset(x: -240, y: -150)
 
                 Circle()
-                    .fill(Color.cyan.opacity(0.10))
-                    .frame(width: 440, height: 440)
+                    .fill(Color.cyan.opacity(0.08))
+                    .frame(width: 420, height: 420)
                     .blur(radius: 130)
-                    .offset(x: 280, y: 160)
+                    .offset(x: 260, y: 150)
             }
             .allowsHitTesting(false)
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 18) {
                     if let warn = emby.credentialWarning ?? OnlineSubtitleService.shared.credentialWarning, !warn.isEmpty {
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.orange)
                             Text(warn)
                                 .font(.system(size: 12.5, weight: .medium))
@@ -52,605 +55,27 @@ struct SettingsView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                             Spacer(minLength: 0)
                         }
-                        .padding(16)
-                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(14)
+                        .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.8)
                         )
                     }
 
-                    // 1. Current Server & Account Card (No redundant "设置" heading — directly starts cleanly below top nav!)
-                    if let prof = emby.activeProfile {
-                        VStack(alignment: .leading, spacing: 16) {
-                            HStack(spacing: 14) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color.white.opacity(0.14))
-                                        .frame(width: 44, height: 44)
-                                    Image(systemName: "externaldrive.connected.to.line.below.fill")
-                                        .font(.system(size: 19, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.95))
-                                }
+                    // 1. 服务器与账号 (Merged single card)
+                    serversAndAccountCard
 
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 8) {
-                                        Text(prof.name)
-                                            .font(.system(size: 17, weight: .bold))
-                                            .foregroundStyle(.white)
-                                        Text("已连接")
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(.black)
-                                            .padding(.horizontal, 8.5)
-                                            .padding(.vertical, 2.5)
-                                            .background(Color.white.opacity(0.94), in: Capsule())
-                                        HStack(spacing: 3.5) {
-                                            Image(systemName: "lock.shield.fill")
-                                                .font(.system(size: 10))
-                                            Text("钥匙串加密")
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                        }
-                                        .foregroundStyle(.white.opacity(0.75))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 2.5)
-                                        .background(Color.white.opacity(0.08), in: Capsule())
-                                    }
+                    // 2. 播放 (Compact segmented controls + inline collapsible library manager)
+                    playbackCard
 
-                                    Text("\(prof.username)  ·  \(emby.serverURL)")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.62))
-                                        .lineLimit(1)
-                                }
+                    // 3. 存储 (2 compact rows)
+                    storageCard
 
-                                Spacer()
-
-                                Button {
-                                    guard !isRefreshing else { return }
-                                    isRefreshing = true
-                                    Task {
-                                        await emby.fetchHomeContent(force: true)
-                                        isRefreshing = false
-                                    }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if isRefreshing {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .tint(.white)
-                                        } else {
-                                            Image(systemName: "arrow.clockwise")
-                                                .font(.system(size: 11.5, weight: .semibold))
-                                        }
-                                        Text(isRefreshing ? "正在同步..." : "刷新媒体库")
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7.5)
-                                    .liquidGlassCapsule(interactive: true)
-                                }
-                                .buttonStyle(.plain)
-
-                                Button {
-                                    emby.logout()
-                                } label: {
-                                    Text("退出账号")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.red.opacity(0.95))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 7.5)
-                                        .liquidGlassCapsule(interactive: true, tint: .red.opacity(0.18))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(22)
-                        .liquidGlassRounded(cornerRadius: 20)
-
-
-                    }
-
-                    // 3. Playback Engine Card
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("播放内核")
-                            .font(.system(size: 15.5, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.95))
-
-                        VStack(spacing: 8) {
-                            ForEach(PlayerEnginePreference.allCases) { eng in
-                                let isChosen = (emby.enginePreference == eng)
-                                Button {
-                                    emby.enginePreference = eng
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(isChosen ? .white : .white.opacity(0.4))
-
-                                        Text(eng.label)
-                                            .font(.system(size: 13.5, weight: isChosen ? .semibold : .regular))
-                                            .foregroundStyle(.white.opacity(isChosen ? 0.96 : 0.72))
-
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(isChosen ? Color.white.opacity(0.10) : Color.white.opacity(0.035))
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(22)
-                    .liquidGlassRounded(cornerRadius: 20)
-
-                    // 3b. Compliant Single-Stream Readahead Buffer Card ("网络缓冲与晚高峰抗卡顿")
-                    VStack(alignment: .leading, spacing: 14) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("网络缓冲与晚高峰抗卡顿")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.95))
-                            Text("采用官方允许的播放器单连接顺序内存预读策略，播放中也可在控制栏「更多选项」随时无感切换")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.52))
-                        }
-
-                        VStack(spacing: 8) {
-                            ForEach(PlaybackBufferProfile.allCases) { profile in
-                                let isChosen = (bufferProfile == profile)
-                                Button {
-                                    bufferProfile = profile
-                                    PlaybackBufferProfile.current = profile
-                                } label: {
-                                    HStack(alignment: .top, spacing: 12) {
-                                        Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(isChosen ? .white : .white.opacity(0.4))
-                                            .padding(.top, 1)
-
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 8) {
-                                                Text(profile.shortLabel)
-                                                    .font(.system(size: 13.5, weight: isChosen ? .semibold : .medium))
-                                                    .foregroundStyle(.white.opacity(isChosen ? 0.96 : 0.78))
-                                                if profile == .balanced {
-                                                    Text("默认推荐")
-                                                        .font(.system(size: 10, weight: .bold))
-                                                        .foregroundStyle(.black)
-                                                        .padding(.horizontal, 7)
-                                                        .padding(.vertical, 2)
-                                                        .background(Color.white.opacity(0.92), in: Capsule())
-                                                }
-                                            }
-                                            Text(profile.settingsSubtitle)
-                                                .font(.system(size: 11.5))
-                                                .foregroundStyle(.white.opacity(0.50))
-                                                .fixedSize(horizontal: false, vertical: true)
-                                        }
-
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(isChosen ? Color.white.opacity(0.10) : Color.white.opacity(0.035))
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        HStack(alignment: .top, spacing: 9) {
-                            Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.76))
-                                .padding(.top, 1)
-                            Text("合规防封提示：服务端明确严禁使用下载工具离线缓存或批量拉取视频文件（触发流量风控将自动封号）。大内存单流顺序预读完全符合单设备 1 路并发规范——周末晚高峰开场暂停片刻即可提前缓冲数十分钟正片；若使用国内直连/中转线路，请确保代理规则配置为 DIRECT 直连。")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.white.opacity(0.56))
-                                .lineSpacing(2)
-                        }
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(Color.white.opacity(0.04))
-                        )
-                    }
-                    .padding(22)
-                    .liquidGlassRounded(cornerRadius: 20)
-
-                    // 4. Home Library Visibility & Ordering Card ("首页媒体库展示管理")
-                    if !emby.orderedAllLibraries.isEmpty {
-                        let orderedLibs = emby.orderedAllLibraries
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(alignment: .center) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("首页媒体库展示管理")
-                                        .font(.system(size: 15.5, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.95))
-                                    Text("调整首页快捷频道与内容货架的排序及显隐（排在前面的启用媒体库将优先作为首页货架加载）")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.white.opacity(0.52))
-                                }
-
-                                Spacer()
-
-                                Button {
-                                    emby.resetLibraryDisplayPreferences()
-                                } label: {
-                                    Text("恢复默认")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(0.88))
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 6)
-                                        .liquidGlassCapsule(interactive: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            VStack(spacing: 6) {
-                                ForEach(Array(orderedLibs.enumerated()), id: \.element.Id) { idx, lib in
-                                    let hidden = emby.isLibraryHidden(lib.Id)
-                                    HStack(spacing: 10) {
-                                        Text("\(idx + 1)")
-                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(hidden ? 0.28 : 0.55))
-                                            .frame(width: 22, alignment: .trailing)
-
-                                        Text(lib.Name)
-                                            .font(.system(size: 13.5, weight: hidden ? .regular : .semibold))
-                                            .foregroundStyle(.white.opacity(hidden ? 0.42 : 0.94))
-                                            .lineLimit(1)
-
-                                        Spacer(minLength: 10)
-
-                                        HStack(spacing: 4) {
-                                            Button {
-                                                emby.moveLibraryToTop(libId: lib.Id)
-                                            } label: {
-                                                Image(systemName: "arrow.up.to.line")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundStyle(.white.opacity(idx == 0 ? 0.2 : 0.72))
-                                                    .frame(width: 26, height: 26)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(idx == 0)
-                                            .help("置顶")
-
-                                            Button {
-                                                emby.moveLibrary(libId: lib.Id, offset: -1)
-                                            } label: {
-                                                Image(systemName: "chevron.up")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundStyle(.white.opacity(idx == 0 ? 0.2 : 0.72))
-                                                    .frame(width: 26, height: 26)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(idx == 0)
-                                            .help("上移")
-
-                                            Button {
-                                                emby.moveLibrary(libId: lib.Id, offset: 1)
-                                            } label: {
-                                                Image(systemName: "chevron.down")
-                                                    .font(.system(size: 11, weight: .semibold))
-                                                    .foregroundStyle(.white.opacity(idx == orderedLibs.count - 1 ? 0.2 : 0.72))
-                                                    .frame(width: 26, height: 26)
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(idx == orderedLibs.count - 1)
-                                            .help("下移")
-                                        }
-
-                                        Button {
-                                            emby.toggleLibraryVisibility(lib.Id)
-                                        } label: {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: hidden ? "eye.slash" : "eye.fill")
-                                                    .font(.system(size: 10.5, weight: .bold))
-                                                Text(hidden ? "已隐藏" : "显示")
-                                                    .font(.system(size: 11.5, weight: .semibold))
-                                            }
-                                            .foregroundStyle(hidden ? .white.opacity(0.58) : .black)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(
-                                                hidden ? Color.white.opacity(0.08) : Color.white.opacity(0.94),
-                                                in: Capsule()
-                                            )
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7.5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                            .fill(Color.white.opacity(hidden ? 0.02 : 0.055))
-                                    )
-                                }
-                            }
-                        }
-                        .padding(22)
-                        .liquidGlassRounded(cornerRadius: 20)
-                    }
-
-                    // 5. Multi-Server Profiles Card
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Text("媒体服务器档案")
-                                .font(.system(size: 15.5, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.95))
-
-                            Spacer()
-
-                            Button(action: onAddNewServer) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 11.5, weight: .bold))
-                                    Text("添加服务器")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .liquidGlassCapsule(interactive: true)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ForEach(emby.savedServers) { prof in
-                            let isCurrent = (prof.id == emby.activeProfileId)
-                            HStack(spacing: 12) {
-                                Image(systemName: isCurrent ? "checkmark.seal.fill" : "server.rack")
-                                    .foregroundStyle(isCurrent ? .white : .white.opacity(0.55))
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(prof.name)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                    Text("\(prof.username)  ·  \(prof.activeURL)")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.white.opacity(0.5))
-                                        .lineLimit(1)
-                                }
-
-                                Spacer()
-
-                                if !isCurrent {
-                                    Button {
-                                        if emby.applyProfile(prof) {
-                                            Task { await emby.fetchHomeContent(force: true) }
-                                        }
-                                    } label: {
-                                        Text("切换")
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.black)
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 5.5)
-                                            .background(Color.white, in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        pendingDeleteProfile = prof
-                                    } label: {
-                                        Image(systemName: "trash")
-                                            .foregroundStyle(.white.opacity(0.45))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(isCurrent ? Color.white.opacity(0.08) : Color.white.opacity(0.035))
-                            )
-                        }
-                    }
-                    .padding(22)
-                    .liquidGlassRounded(cornerRadius: 20)
-
-
-                    // 5B. Artwork Cache & Per-Account Downloaded Subtitles Management Card
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("存储与缓存")
-                            .font(.system(size: 15.5, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.95))
-
-                        HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("海报图片缓存（全部账号共享，可自动重建）")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.92))
-                                Text("用于加速冷启动与片库滑动加载，清理后不影响观看进度")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.52))
-                            }
-
-                            Spacer()
-
-                            HStack(spacing: 12) {
-                                Text(didClearImageToast ? "已清空" : Self.formatBytes(imageCacheBytes))
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.82))
-
-                                Button {
-                                    ImagePipeline.shared.clearAllCaches()
-                                    imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        didClearImageToast = true
-                                    }
-                                    Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            didClearImageToast = false
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "trash")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                        Text("清空图片缓存")
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .liquidGlassCapsule(interactive: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        Divider().opacity(0.15)
-
-                        HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("已下载外挂字幕（仅当前账号）")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.92))
-                                Text("仅移除当前账号通过在线搜索保存的本地字幕文件")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.52))
-                            }
-
-                            Spacer()
-
-                            HStack(spacing: 12) {
-                                Text(didClearSubtitleToast ? "已清空" : Self.formatBytes(subtitleCacheBytes))
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.82))
-
-                                Button {
-                                    OnlineSubtitleService.shared.clearDownloadedSubtitles(forProfileID: emby.activeProfileId)
-                                    subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes(forProfileID: emby.activeProfileId)
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        didClearSubtitleToast = true
-                                    }
-                                    Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                        withAnimation(.easeOut(duration: 0.2)) {
-                                            didClearSubtitleToast = false
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "captions.bubble")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                        Text("清空当前账号字幕")
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 7)
-                                    .liquidGlassCapsule(interactive: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    .padding(22)
-                    .liquidGlassRounded(cornerRadius: 20)
-
-                    // 6. Lutra 1.2 Brand Footer & One-Click GitHub Update Checker
-                    HStack(spacing: 12) {
-                        Image(nsImage: NSApplication.shared.applicationIconImage)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: 38, height: 38)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Lutra")
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.92))
-                            Text("Version \(Self.currentAppVersion)  ·  Native Liquid Glass Cinema")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.45))
-                        }
-
-                        Spacer()
-
-                        if let releaseURL = latestReleaseURL, let status = updateStatusText {
-                            Button {
-                                NSWorkspace.shared.open(releaseURL)
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.system(size: 12, weight: .semibold))
-                                    Text(status)
-                                        .font(.system(size: 12, weight: .bold))
-                                }
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 6.5)
-                                .background(Color.white.opacity(0.95), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            if let status = updateStatusText {
-                                Text(status)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.62))
-                            }
-
-                            Button {
-                                let summary = DiagnosticsLogger.shared.exportSanitizedSummary(
-                                    engineName: emby.enginePreference.rawValue,
-                                    bufferProfile: PlaybackBufferProfile.current.rawValue
-                                )
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(summary, forType: .string)
-                                updateStatusText = "已复制脱敏诊断"
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text("复制诊断")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(.white.opacity(0.88))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6.5)
-                                .liquidGlassCapsule(interactive: true)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                Task { await checkForGitHubUpdate() }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if isCheckingUpdate {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .tint(.white)
-                                    } else {
-                                        Image(systemName: "arrow.triangle.2.circlepath")
-                                            .font(.system(size: 11, weight: .semibold))
-                                    }
-                                    Text("检查更新")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(.white.opacity(0.88))
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 6.5)
-                                .liquidGlassCapsule(interactive: true)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isCheckingUpdate)
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .liquidGlassRounded(cornerRadius: 16, clear: true)
+                    // 4. 关于 (Single compact row)
+                    aboutRow
                 }
-                .frame(maxWidth: 780)
+                .frame(maxWidth: 740)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, 40)
                 .padding(.top, isWindowFullscreen ? 104 : 90)
@@ -660,6 +85,9 @@ struct SettingsView: View {
         .onAppear {
             imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
             subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes(forProfileID: emby.activeProfileId)
+            bufferProfile = .current
+            assRenderMode = .current
+            subtitleSizePreset = .current
         }
         .alert(
             "删除服务器配置？",
@@ -678,6 +106,497 @@ struct SettingsView: View {
             }
         } message: { prof in
             Text("将移除「\(prof.name)」的本地登录配置、已下载字幕及剧集偏好，不会删除 Emby 服务器上的任何媒体文件。")
+        }
+    }
+
+    // MARK: - Card 1: 服务器与账号
+
+    private var serversAndAccountCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Text("服务器与账号")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.95))
+
+                Spacer()
+
+                if emby.activeProfile != nil {
+                    Button {
+                        guard !isRefreshing else { return }
+                        isRefreshing = true
+                        Task {
+                            await emby.fetchHomeContent(force: true)
+                            isRefreshing = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isRefreshing {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            Text(isRefreshing ? "同步中" : "刷新媒体库")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .liquidGlassCapsule(interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                    .interactiveGlassHover(scale: 1.03)
+                }
+
+                Button(action: onAddNewServer) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .bold))
+                        Text("添加服务器")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .interactiveGlassHover(scale: 1.03)
+
+                if emby.activeProfile != nil {
+                    Button {
+                        emby.logout()
+                    } label: {
+                        Text("退出账号")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.red.opacity(0.95))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(interactive: true, tint: .red.opacity(0.16))
+                    }
+                    .buttonStyle(.plain)
+                    .interactiveGlassHover(scale: 1.03)
+                }
+            }
+
+            VStack(spacing: 8) {
+                ForEach(emby.savedServers) { prof in
+                    let isCurrent = (prof.id == emby.activeProfileId)
+                    HStack(spacing: 12) {
+                        Image(systemName: isCurrent ? "checkmark.circle.fill" : "server.rack")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(isCurrent ? .white : .white.opacity(0.45))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 7) {
+                                Text(prof.name)
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                if isCurrent {
+                                    Text("已连接")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(.black)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Color.white.opacity(0.92), in: Capsule())
+                                }
+                            }
+                            Text("\(prof.username) · \(isCurrent ? emby.serverURL : prof.activeURL)")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.52))
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        if !isCurrent {
+                            Button {
+                                if emby.applyProfile(prof) {
+                                    Task { await emby.fetchHomeContent(force: true) }
+                                }
+                            } label: {
+                                Text("切换")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.94), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .interactiveGlassHover(scale: 1.03)
+
+                            Button {
+                                pendingDeleteProfile = prof
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.white.opacity(0.48))
+                                    .frame(width: 26, height: 26)
+                            }
+                            .buttonStyle(.plain)
+                            .interactiveGlassHover(scale: 1.08)
+                            .help("删除此服务器")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white.opacity(isCurrent ? 0.09 : 0.035))
+                    )
+                }
+            }
+        }
+        .padding(20)
+        .liquidGlassRounded(cornerRadius: 18)
+    }
+
+    // MARK: - Card 2: 播放
+
+    private var playbackCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("播放")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white.opacity(0.95))
+
+            VStack(spacing: 12) {
+                settingSegmentRow(title: "播放引擎") {
+                    SettingsSegmentedPills(
+                        options: PlayerEnginePreference.allCases.map { ($0, shortEngineLabel($0)) },
+                        selection: emby.enginePreference,
+                        onSelect: { emby.enginePreference = $0 }
+                    )
+                }
+
+                if emby.enginePreference != .nativeAVKit {
+                    settingSegmentRow(title: "网络缓冲") {
+                        SettingsSegmentedPills(
+                            options: PlaybackBufferProfile.allCases.map { ($0, $0.compactLabel) },
+                            selection: bufferProfile,
+                            onSelect: {
+                                bufferProfile = $0
+                                PlaybackBufferProfile.current = $0
+                            }
+                        )
+                    }
+                }
+
+                settingSegmentRow(title: "默认字幕样式") {
+                    SettingsSegmentedPills(
+                        options: ASSRenderMode.allCases.map { ($0, $0.label) },
+                        selection: assRenderMode,
+                        onSelect: {
+                            assRenderMode = $0
+                            ASSRenderMode.current = $0
+                        }
+                    )
+                }
+
+                settingSegmentRow(title: "默认字幕字号") {
+                    SettingsSegmentedPills(
+                        options: SubtitleSizePreset.allCases.map { ($0, $0.label) },
+                        selection: subtitleSizePreset,
+                        onSelect: {
+                            subtitleSizePreset = $0
+                            SubtitleSizePreset.current = $0
+                        }
+                    )
+                }
+            }
+
+            if !emby.orderedAllLibraries.isEmpty {
+                let orderedLibs = emby.orderedAllLibraries
+                let visibleCount = orderedLibs.filter { !emby.isLibraryHidden($0.Id) }.count
+
+                Divider().opacity(0.14)
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        isLibraryManagerExpanded.toggle()
+                    }
+                } label: {
+                    HStack {
+                        Text("首页片库管理")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+
+                        Spacer()
+
+                        Text("已显示 \(visibleCount) / \(orderedLibs.count)")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.50))
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .rotationEffect(.degrees(isLibraryManagerExpanded ? 90 : 0))
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isLibraryManagerExpanded {
+                    VStack(spacing: 6) {
+                        HStack {
+                            Spacer()
+                            Button {
+                                emby.resetLibraryDisplayPreferences()
+                            } label: {
+                                Text("恢复默认顺序")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.08), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .interactiveGlassHover(scale: 1.03)
+                        }
+
+                        ForEach(Array(orderedLibs.enumerated()), id: \.element.Id) { idx, lib in
+                            let hidden = emby.isLibraryHidden(lib.Id)
+                            HStack(spacing: 10) {
+                                Text("\(idx + 1)")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(hidden ? 0.25 : 0.50))
+                                    .frame(width: 20, alignment: .trailing)
+
+                                Text(lib.Name)
+                                    .font(.system(size: 13, weight: hidden ? .regular : .medium))
+                                    .foregroundStyle(.white.opacity(hidden ? 0.40 : 0.92))
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 8)
+
+                                HStack(spacing: 2) {
+                                    libraryActionIcon("arrow.up.to.line", disabled: idx == 0, help: "置顶") {
+                                        emby.moveLibraryToTop(libId: lib.Id)
+                                    }
+                                    libraryActionIcon("chevron.up", disabled: idx == 0, help: "上移") {
+                                        emby.moveLibrary(libId: lib.Id, offset: -1)
+                                    }
+                                    libraryActionIcon("chevron.down", disabled: idx == orderedLibs.count - 1, help: "下移") {
+                                        emby.moveLibrary(libId: lib.Id, offset: 1)
+                                    }
+                                }
+
+                                Button {
+                                    emby.toggleLibraryVisibility(lib.Id)
+                                } label: {
+                                    Text(hidden ? "已隐藏" : "显示")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(hidden ? .white.opacity(0.55) : .black)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            hidden ? Color.white.opacity(0.08) : Color.white.opacity(0.94),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                                .interactiveGlassHover(scale: 1.03)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.white.opacity(hidden ? 0.02 : 0.05))
+                            )
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+        .padding(20)
+        .liquidGlassRounded(cornerRadius: 18)
+    }
+
+    // MARK: - Card 3: 存储
+
+    private var storageCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("存储")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white.opacity(0.95))
+
+            VStack(spacing: 12) {
+                storageRow(
+                    title: "海报图片缓存",
+                    value: didClearImageToast ? "已清空" : Self.formatBytes(imageCacheBytes),
+                    buttonTitle: "清空"
+                ) {
+                    ImagePipeline.shared.clearAllCaches()
+                    imageCacheBytes = ImagePipeline.shared.diskCacheUsageBytes()
+                    withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        withAnimation(.easeOut(duration: 0.2)) { didClearImageToast = false }
+                    }
+                }
+
+                Divider().opacity(0.14)
+
+                storageRow(
+                    title: "已下载外挂字幕",
+                    value: didClearSubtitleToast ? "已清空" : Self.formatBytes(subtitleCacheBytes),
+                    buttonTitle: "清空"
+                ) {
+                    OnlineSubtitleService.shared.clearDownloadedSubtitles(forProfileID: emby.activeProfileId)
+                    subtitleCacheBytes = OnlineSubtitleService.shared.diskUsageBytes(forProfileID: emby.activeProfileId)
+                    withAnimation(.easeOut(duration: 0.2)) { didClearSubtitleToast = true }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        withAnimation(.easeOut(duration: 0.2)) { didClearSubtitleToast = false }
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .liquidGlassRounded(cornerRadius: 18)
+    }
+
+    // MARK: - Card 4: 关于
+
+    private var aboutRow: some View {
+        HStack(spacing: 12) {
+            Image(nsImage: NSApplication.shared.applicationIconImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 34, height: 34)
+
+            Text("Lutra \(Self.currentAppVersion) (\(Self.currentBuildNumber))")
+                .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.90))
+
+            Spacer()
+
+            if let releaseURL = latestReleaseURL, let status = updateStatusText {
+                Button {
+                    NSWorkspace.shared.open(releaseURL)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(status)
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.95), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .interactiveGlassHover(scale: 1.03)
+            } else {
+                if let status = updateStatusText {
+                    Text(status)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                }
+
+                Button {
+                    let summary = DiagnosticsLogger.shared.exportSanitizedSummary(
+                        engineName: emby.enginePreference.rawValue,
+                        bufferProfile: bufferProfile.rawValue
+                    )
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(summary, forType: .string)
+                    updateStatusText = "已复制诊断"
+                } label: {
+                    Text("复制诊断")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.62))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .interactiveGlassHover(scale: 1.03)
+
+                Button {
+                    Task { await checkForGitHubUpdate() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isCheckingUpdate {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        }
+                        Text("检查更新")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.white.opacity(0.90))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlassCapsule(interactive: true)
+                }
+                .buttonStyle(.plain)
+                .interactiveGlassHover(scale: 1.03)
+                .disabled(isCheckingUpdate)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .liquidGlassRounded(cornerRadius: 16, clear: true)
+    }
+
+    // MARK: - Compact Sub-Components
+
+    private func settingSegmentRow<Content: View>(title: String, @ViewBuilder control: () -> Content) -> some View {
+        HStack(spacing: 16) {
+            Text(title)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.86))
+            Spacer(minLength: 12)
+            control()
+        }
+    }
+
+    private func storageRow(title: String, value: String, buttonTitle: String, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+
+            Spacer()
+
+            Text(value)
+                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.66))
+
+            Button(action: action) {
+                Text(buttonTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 5.5)
+                    .liquidGlassCapsule(interactive: true)
+            }
+            .buttonStyle(.plain)
+            .interactiveGlassHover(scale: 1.03)
+        }
+    }
+
+    private func libraryActionIcon(_ name: String, disabled: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(disabled ? 0.20 : 0.72))
+                .frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
+    }
+
+    private func shortEngineLabel(_ pref: PlayerEnginePreference) -> String {
+        switch pref {
+        case .universalMetal: return "MPV（推荐）"
+        case .nativeAVKit: return "AVPlayer"
         }
     }
 
@@ -720,15 +639,15 @@ struct SettingsView: View {
 
         let cleanRemote = rawTag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
         if Self.isVersion(cleanRemote, newerThan: Self.currentAppVersion) {
-            let dmgURLString = release.assets?.first(where: { ($0.name ?? "").lowercased().hasSuffix(".dmg") })?.browser_download_url
-                ?? release.html_url
-            if let str = dmgURLString,
+            let releaseLink = release.html_url
+                ?? release.assets?.first(where: { ($0.name ?? "").lowercased().hasSuffix(".dmg") })?.browser_download_url
+            if let str = releaseLink,
                let url = URL(string: str),
                url.scheme?.lowercased() == "https",
                let host = url.host?.lowercased(),
                (host == "github.com" || host == "objects.githubusercontent.com") {
                 latestReleaseURL = url
-                updateStatusText = "下载新版 v\(cleanRemote)"
+                updateStatusText = "查看新版 v\(cleanRemote)"
             }
         } else {
             latestReleaseURL = nil
@@ -748,5 +667,51 @@ struct SettingsView: View {
             if rv != lv { return rv > lv }
         }
         return false
+    }
+}
+
+private struct SettingsSegmentedPills<Value: Hashable>: View {
+    let options: [(value: Value, label: String)]
+    let selection: Value
+    let onSelect: (Value) -> Void
+
+    @ViewState private var hoveredValue: Value? = nil
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                let isSelected = (selection == option.value)
+                let isHovered = (hoveredValue == option.value)
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        onSelect(option.value)
+                    }
+                } label: {
+                    Text(option.label)
+                        .font(.system(size: 12, weight: isSelected ? .bold : .medium))
+                        .foregroundStyle(isSelected ? .black : .white.opacity(isHovered ? 1.0 : 0.78))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5.5)
+                        .background {
+                            if isSelected {
+                                Capsule().fill(Color.white.opacity(0.95))
+                            } else if isHovered {
+                                Capsule().fill(Color.white.opacity(0.10))
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in
+                    if inside { hoveredValue = option.value } else if hoveredValue == option.value { hoveredValue = nil }
+                }
+            }
+        }
+        .padding(3)
+        .background(
+            Capsule()
+                .fill(Color.white.opacity(0.06))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+        )
     }
 }

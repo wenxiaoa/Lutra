@@ -115,9 +115,13 @@ struct SearchView: View {
                                     } label: {
                                         Text("清空")
                                             .font(.system(size: 12, weight: .medium))
-                                            .foregroundStyle(.white.opacity(0.48))
+                                            .foregroundStyle(.white.opacity(0.56))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.white.opacity(0.05), in: Capsule())
                                     }
                                     .buttonStyle(.plain)
+                                    .interactiveGlassHover(scale: 1.03)
                                 }
 
                                 FlowRecentSearchPills(
@@ -335,10 +339,15 @@ private struct FlowRecentSearchPills: View {
     let onSelect: (String) -> Void
     let onRemove: (String) -> Void
 
+    @ViewState private var hoveredTerm: String? = nil
+    @ViewState private var hoveredRemoveTerm: String? = nil
+
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(terms, id: \.self) { term in
+                    let isPillHovered = (hoveredTerm == term)
+                    let isRemoveHovered = (hoveredRemoveTerm == term)
                     HStack(spacing: 6) {
                         Button {
                             onSelect(term)
@@ -346,10 +355,10 @@ private struct FlowRecentSearchPills: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "clock.arrow.circlepath")
                                     .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.52))
+                                    .foregroundStyle(.white.opacity(isPillHovered ? 0.80 : 0.52))
                                 Text(term)
                                     .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.92))
+                                    .foregroundStyle(.white.opacity(isPillHovered ? 1.0 : 0.90))
                                     .lineLimit(1)
                             }
                         }
@@ -360,19 +369,26 @@ private struct FlowRecentSearchPills: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.40))
-                                .frame(width: 15, height: 15)
+                                .foregroundStyle(.white.opacity(isRemoveHovered ? 0.95 : 0.42))
+                                .frame(width: 16, height: 16)
+                                .background(Circle().fill(isRemoveHovered ? Color.white.opacity(0.18) : Color.clear))
                         }
                         .buttonStyle(.plain)
+                        .onHover { inside in
+                            if inside { hoveredRemoveTerm = term } else if hoveredRemoveTerm == term { hoveredRemoveTerm = nil }
+                        }
                     }
                     .padding(.leading, 12)
                     .padding(.trailing, 8)
                     .padding(.vertical, 7)
                     .background(
                         Capsule()
-                            .fill(Color.white.opacity(0.06))
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                            .fill(Color.white.opacity(isPillHovered ? 0.12 : 0.06))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(isPillHovered ? 0.24 : 0.14), lineWidth: 0.8))
                     )
+                    .onHover { inside in
+                        if inside { hoveredTerm = term } else if hoveredTerm == term { hoveredTerm = nil }
+                    }
                 }
             }
             .padding(.vertical, 2)

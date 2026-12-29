@@ -54,7 +54,7 @@ struct CinemaPlayerView: View {
     @ViewState private var showEpisodeDrawer: Bool = false
     @ViewState private var showSubtitleSearchDrawer: Bool = false
     @ViewState private var subtitleToastText: String? = nil
-    @ViewState private var showPlaybackStats: Bool = true
+    @ViewState private var showPlaybackStats: Bool = UserDefaults.standard.object(forKey: "lutra_show_playback_stats") as? Bool ?? true
     @ViewState private var isHoldingFastForward: Bool = false
     @ViewState private var showVolumeToast: Bool = false
     @ViewState private var autoReconnectCount: Int = 0
@@ -679,6 +679,9 @@ struct CinemaPlayerView: View {
             }
             .onChange(of: showEpisodeDrawer) { _, open in
                 if open { showSubtitleSearchDrawer = false }
+            }
+            .onChange(of: showPlaybackStats) { _, visible in
+                UserDefaults.standard.set(visible, forKey: "lutra_show_playback_stats")
             }
             .onChange(of: mpvController.chapters) { _, newChs in
                 trickplay.updateChapters(item: item, mpvChapters: newChs, emby: emby)

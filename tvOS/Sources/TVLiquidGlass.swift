@@ -1,11 +1,13 @@
 import SwiftUI
 
-// MARK: - Apple TV+ Monochrome Liquid Glass Palette & Modifiers
+// MARK: - Apple TV+ Monochrome Liquid Glass Palette & Unified Focus Button System
 
 enum TVPalette {
     static let canvasBase = Color(red: 0.035, green: 0.039, blue: 0.052)
     static let ambientGlow = Color(red: 0.12, green: 0.14, blue: 0.20)
     static let destructiveRed = Color(red: 1.0, green: 0.38, blue: 0.36)
+    static let favoritePink = Color(red: 1.0, green: 0.34, blue: 0.48)
+    static let favoritePinkOnLight = Color(red: 0.88, green: 0.14, blue: 0.36)
 }
 
 struct TVCinemaBackdrop: View {
@@ -23,91 +25,230 @@ struct TVCinemaBackdrop: View {
     }
 }
 
+/// Passthrough container (avoids `GlassEffectContainer` SDF blur/melting between adjacent buttons).
 struct TVGlassContainer<Content: View>: View {
     var spacing: CGFloat = 16
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        if #available(tvOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
+        content()
     }
 }
 
-struct TVSelectablePillButtonStyle: ButtonStyle {
-    let selected: Bool
+// MARK: - 1. Unified 60pt Action Text Pill (Focus = ONLY solid white state)
+
+enum TVActionButtonEmphasis {
+    case primary
+    case secondary
+}
+
+struct TVActionPillButtonStyle: ButtonStyle {
+    var emphasis: TVActionButtonEmphasis = .secondary
     @Environment(\.isFocused) private var isFocused
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let isLightSurface = isFocused || selected
+        let fillColor: Color = {
+            if isFocused { return Color.white }
+            return emphasis == .primary ? Color.white.opacity(0.24) : Color.white.opacity(0.11)
+        }()
+        let borderColor: Color = {
+            if isFocused { return Color.white }
+            return emphasis == .primary ? Color.white.opacity(0.55) : Color.white.opacity(0.22)
+        }()
+        let borderWidth: CGFloat = emphasis == .primary ? 1.2 : 1.0
+        let textColor: Color = {
+            if isFocused { return Color.black }
+            return emphasis == .primary ? Color.white : Color.white.opacity(0.92)
+        }()
+
         configuration.label
-            .foregroundStyle(isLightSurface ? Color.black : Color.white)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 13)
-            .background(
+            .foregroundStyle(textColor)
+            .padding(.horizontal, 28)
+            .frame(height: 60)
+            .background {
                 Capsule()
-                    .fill(
-                        isFocused
-                            ? Color.white
-                            : (selected ? Color.white.opacity(0.88) : Color.white.opacity(0.12))
-                    )
-                    .shadow(color: isFocused ? Color.black.opacity(0.30) : .clear, radius: 12, y: 5)
-            )
-            .tvLiquidGlassCapsule(interactive: false)
-            .scaleEffect(isFocused ? (configuration.isPressed ? 0.97 : 1.05) : 1.0)
+                    .fill(.ultraThinMaterial)
+                    .opacity(isFocused ? 0.0 : 0.72)
+                    .overlay(Capsule().fill(fillColor))
+                    .overlay(Capsule().strokeBorder(borderColor, lineWidth: borderWidth))
+            }
+            .shadow(color: isFocused ? Color.black.opacity(0.38) : .clear, radius: 16, y: 7)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(isFocused ? (configuration.isPressed ? 0.96 : 1.06) : 1.0)
             .animation(.easeOut(duration: 0.14), value: isFocused)
             .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
     }
 }
 
+// MARK: - 2. Unified 60x60pt Action Circle Icon Button (Pixel-matched with Action Pill)
+
+struct TVActionCircleButtonStyle: ButtonStyle {
+    var isActive: Bool = false
+    var activeIconColor: Color? = nil
+    var focusedActiveIconColor: Color? = nil
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fillColor: Color = {
+            if isFocused { return Color.white }
+            return isActive ? Color.white.opacity(0.25) : Color.white.opacity(0.11)
+        }()
+        let borderColor: Color = {
+            if isFocused { return Color.white }
+            return isActive ? Color.white.opacity(0.60) : Color.white.opacity(0.22)
+        }()
+        let borderWidth: CGFloat = isActive ? 1.4 : 1.0
+        let iconColor: Color = {
+            if isFocused {
+                if isActive, let focusedActiveIconColor { return focusedActiveIconColor }
+                return Color.black
+            }
+            if isActive, let activeIconColor { return activeIconColor }
+            return isActive ? Color.white : Color.white.opacity(0.92)
+        }()
+
+        configuration.label
+            .foregroundStyle(iconColor)
+            .frame(width: 60, height: 60)
+            .background {
+                Circle()
+                    .fill(.ultraThinMaterial)
+                    .opacity(isFocused ? 0.0 : 0.72)
+                    .overlay(Circle().fill(fillColor))
+                    .overlay(Circle().strokeBorder(borderColor, lineWidth: borderWidth))
+            }
+            .shadow(color: isFocused ? Color.black.opacity(0.38) : .clear, radius: 16, y: 7)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(isFocused ? (configuration.isPressed ? 0.95 : 1.07) : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isFocused)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+// MARK: - 3. Unified 52pt Filter / Season / Segmented Pill (Focus != Selected)
+
+struct TVFilterPillButtonStyle: ButtonStyle {
+    var selected: Bool = false
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fillColor: Color = {
+            if isFocused { return Color.white }
+            return selected ? Color.white.opacity(0.24) : Color.white.opacity(0.09)
+        }()
+        let borderColor: Color = {
+            if isFocused { return Color.white }
+            return selected ? Color.white.opacity(0.55) : Color.white.opacity(0.16)
+        }()
+        let borderWidth: CGFloat = selected ? 1.3 : 1.0
+        let textColor: Color = {
+            if isFocused { return Color.black }
+            return selected ? Color.white : Color.white.opacity(0.78)
+        }()
+
+        configuration.label
+            .fontWeight(selected ? .bold : .medium)
+            .foregroundStyle(textColor)
+            .padding(.horizontal, 22)
+            .frame(height: 52)
+            .background {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .opacity(isFocused ? 0.0 : (selected ? 0.72 : 0.65))
+                    .overlay(Capsule().fill(fillColor))
+                    .overlay(Capsule().strokeBorder(borderColor, lineWidth: borderWidth))
+            }
+            .shadow(color: isFocused ? Color.black.opacity(0.32) : .clear, radius: 12, y: 5)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(isFocused ? (configuration.isPressed ? 0.96 : 1.05) : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isFocused)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+// MARK: - 4. Unified Full-Width Rounded Card Row (Servers, Versions, Settings Actions)
+
+struct TVCardRowButtonStyle: ButtonStyle {
+    var selected: Bool = false
+    var cornerRadius: CGFloat = 20
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let fillColor: Color = {
+            if isFocused { return Color.white }
+            return selected ? Color.white.opacity(0.18) : Color.white.opacity(0.08)
+        }()
+        let borderColor: Color = {
+            if isFocused { return Color.white }
+            return selected ? Color.white.opacity(0.42) : Color.white.opacity(0.14)
+        }()
+        let borderWidth: CGFloat = selected ? 1.2 : 1.0
+
+        configuration.label
+            .foregroundStyle(isFocused ? Color.black : Color.white)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+            .background {
+                shape
+                    .fill(fillColor)
+                    .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
+            }
+            .shadow(color: isFocused ? Color.black.opacity(0.34) : .clear, radius: 14, y: 6)
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(isFocused ? (configuration.isPressed ? 0.98 : 1.02) : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isFocused)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+// MARK: - 5. Clean Shelf Header Button Style
+
+struct TVShelfHeaderButtonStyle: ButtonStyle {
+    @Environment(\.isFocused) private var isFocused
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isFocused ? Color.black : Color.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(
+                Capsule()
+                    .fill(isFocused ? Color.white : Color.clear)
+            )
+            .shadow(color: isFocused ? Color.black.opacity(0.28) : .clear, radius: 10, y: 4)
+            .scaleEffect(isFocused ? (configuration.isPressed ? 0.97 : 1.03) : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isFocused)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+// Backwards-compatible helpers mapped strictly to the unified styles above
 extension View {
     func tvCinemaBackdrop() -> some View {
         self.background(TVCinemaBackdrop())
     }
 
-    @ViewBuilder
     func tvGlassActionButtonStyle(prominent: Bool = false) -> some View {
-        if prominent {
-            self.buttonStyle(TVSelectablePillButtonStyle(selected: true))
-        } else if #available(tvOS 26.0, *) {
-            self.buttonStyle(.glass)
-        } else {
-            self.buttonStyle(.bordered)
-        }
+        self.buttonStyle(TVActionPillButtonStyle(emphasis: prominent ? .primary : .secondary))
     }
 
-    /// Apple TV+ monochrome selectable pill/row:
-    /// - Compact pills (`cornerRadius == nil`): uses a single unified `TVSelectablePillButtonStyle` so toggling `selected`
-    ///   NEVER changes SwiftUI structural view identity or causes tvOS UIFocusEngine to jump back to the first item.
-    /// - Full-width rows/cards (`cornerRadius != nil`): always uses `.glass` (no branch on `selected`) so focus stays stable.
     @ViewBuilder
     func tvSelectablePillStyle(selected: Bool, cornerRadius: CGFloat? = nil) -> some View {
         if let cornerRadius {
-            if #available(tvOS 26.0, *) {
-                self.buttonStyle(.glass)
-                    .buttonBorderShape(.roundedRectangle(radius: cornerRadius))
-            } else {
-                self.buttonStyle(.bordered)
-                    .buttonBorderShape(.roundedRectangle(radius: cornerRadius))
-            }
+            self.buttonStyle(TVCardRowButtonStyle(selected: selected, cornerRadius: cornerRadius))
         } else {
-            self.buttonStyle(TVSelectablePillButtonStyle(selected: selected))
+            self.buttonStyle(TVFilterPillButtonStyle(selected: selected))
         }
     }
 
-    @ViewBuilder
     func tvGlassCircleButtonStyle() -> some View {
-        if #available(tvOS 26.0, *) {
-            self.buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-        } else {
-            self.buttonStyle(.bordered)
-                .buttonBorderShape(.circle)
-        }
+        self.buttonStyle(TVActionCircleButtonStyle())
     }
 
     @ViewBuilder
@@ -185,12 +326,13 @@ struct TVMediaItemContextMenu: View {
     }
 }
 
-// MARK: - Reusable Apple TV Poster & Landscape Cards (Native .card 3D Parallax + Dynamic Type >= 23pt)
+// MARK: - Reusable Apple TV Poster & Landscape Cards (Native .card 3D Parallax + Detail-First Tap)
 
 struct TVPosterCard: View {
     let item: EmbyItem
     @ObservedObject var emby: EmbyService
     var width: CGFloat = 246
+    var isCurrentViewing: Bool = false
     var onOpen: () -> Void
     var onPlay: (() -> Void)? = nil
 
@@ -235,18 +377,28 @@ struct TVPosterCard: View {
                         }
                     }
 
-                    if isPlayed {
-                        VStack {
-                            HStack {
-                                Spacer()
+                    VStack {
+                        HStack {
+                            if isCurrentViewing {
+                                Text("当前")
+                                    .font(.caption2)
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.95), in: Capsule())
+                                    .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                            }
+                            Spacer()
+                            if isPlayed {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.caption)
                                     .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(0.7), radius: 6)
-                                    .padding(12)
                             }
-                            Spacer()
                         }
+                        .padding(12)
+                        Spacer()
                     }
                 }
                 .frame(width: width, height: height)
@@ -295,6 +447,7 @@ struct TVWideContinueCard: View {
     var primaryOpensDetail: Bool = true
     var showSeriesName: Bool = true
     var showRemoveFromResume: Bool = true
+    var isCurrentViewing: Bool = false
     var onPlay: () -> Void
     var onPlayFromStart: (() -> Void)? = nil
     var onOpenDetail: () -> Void
@@ -325,18 +478,28 @@ struct TVWideContinueCard: View {
                         endPoint: .bottom
                     )
 
-                    if isPlayed {
-                        VStack {
-                            HStack {
-                                Spacer()
+                    VStack {
+                        HStack {
+                            if isCurrentViewing {
+                                Text("当前")
+                                    .font(.caption2)
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(.black)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.95), in: Capsule())
+                                    .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                            }
+                            Spacer()
+                            if isPlayed {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.caption)
                                     .foregroundStyle(.white)
                                     .shadow(color: .black.opacity(0.7), radius: 6)
-                                    .padding(14)
                             }
-                            Spacer()
                         }
+                        .padding(14)
+                        Spacer()
                     }
 
                     VStack(alignment: .leading, spacing: 8) {

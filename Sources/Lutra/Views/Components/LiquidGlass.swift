@@ -413,6 +413,7 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
     var tooltip: String = ""
     var direction: PopUpMenuDirection = .above
     var isEnabled: Bool = true
+    var onHoverChanged: ((Bool) -> Void)? = nil
     let buildMenu: (AppKitMenuBuilder) -> Void
 
     func makeNSView(context: Context) -> MenuHitNSView {
@@ -420,6 +421,7 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
         v.toolTip = tooltip.isEmpty ? nil : tooltip
         v.direction = direction
         v.isEnabled = isEnabled
+        v.onHoverChanged = onHoverChanged
         v.buildMenu = buildMenu
         return v
     }
@@ -428,14 +430,57 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
         nsView.toolTip = tooltip.isEmpty ? nil : tooltip
         nsView.direction = direction
         nsView.isEnabled = isEnabled
+        nsView.onHoverChanged = onHoverChanged
         nsView.buildMenu = buildMenu
+        nsView.updateTrackingAreas()
     }
 
     final class MenuHitNSView: NSView {
         var direction: PopUpMenuDirection = .above
         var isEnabled: Bool = true
+        var onHoverChanged: ((Bool) -> Void)?
         var buildMenu: ((AppKitMenuBuilder) -> Void)?
         private var retainedDispatcher: AppKitMenuActionDispatcher?
+        private var hoverTrackingArea: NSTrackingArea?
+        private var isPointerInside = false
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = hoverTrackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            guard isEnabled else { return }
+            isPointerInside = true
+            NSCursor.pointingHand.set()
+            onHoverChanged?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            guard isPointerInside else { return }
+            isPointerInside = false
+            NSCursor.arrow.set()
+            onHoverChanged?(false)
+        }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if newWindow == nil && isPointerInside {
+                isPointerInside = false
+                NSCursor.arrow.set()
+                onHoverChanged?(false)
+            }
+            super.viewWillMove(toWindow: newWindow)
+        }
 
         override func mouseDown(with event: NSEvent) {
             guard isEnabled, let buildMenu else { return }
@@ -463,11 +508,30 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
     }
 }
 
+struct InteractiveGlassHoverModifier: ViewModifier {
+    var scaleOnHover: CGFloat = 1.025
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var isHovered: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .brightness(isHovered ? 0.08 : 0.0)
+            .scaleEffect((isHovered && !reduceMotion) ? scaleOnHover : 1.0)
+            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.82), value: isHovered)
+            .onHover { isHovered = $0 }
+    }
+}
+
 extension View {
+    func interactiveGlassHover(scale: CGFloat = 1.025) -> some View {
+        modifier(InteractiveGlassHoverModifier(scaleOnHover: scale))
+    }
+
     func appKitPopUpMenu(
         tooltip: String = "",
         direction: PopUpMenuDirection = .below,
         isEnabled: Bool = true,
+        onHoverChanged: ((Bool) -> Void)? = nil,
         buildMenu: @escaping (AppKitMenuBuilder) -> Void
     ) -> some View {
         self.overlay {
@@ -475,6 +539,7 @@ extension View {
                 tooltip: tooltip,
                 direction: direction,
                 isEnabled: isEnabled,
+                onHoverChanged: onHoverChanged,
                 buildMenu: buildMenu
             )
         }

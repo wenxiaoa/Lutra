@@ -77,7 +77,7 @@ struct TVLoginView: View {
                                 _ = try? emby.updateManualProxy("")
                                 localError = nil
                             }
-                            .tvGlassActionButtonStyle(prominent: false)
+                            .buttonStyle(TVActionPillButtonStyle(emphasis: .secondary))
                         }
                         .frame(maxWidth: 920)
                     }
@@ -96,14 +96,14 @@ struct TVLoginView: View {
                                         .fontWeight(.semibold)
                                 }
                             }
-                            .tvGlassActionButtonStyle(prominent: true)
+                            .buttonStyle(TVActionPillButtonStyle(emphasis: .primary))
                             .disabled(emby.isAuthenticating)
 
                             if isSheet, let onDismiss {
                                 Button("取消") {
                                     onDismiss()
                                 }
-                                .tvGlassActionButtonStyle(prominent: false)
+                                .buttonStyle(TVActionPillButtonStyle(emphasis: .secondary))
                             }
                         }
                     }
@@ -130,17 +130,15 @@ struct TVLoginView: View {
                                                 .fontWeight(.semibold)
                                             Text("\(prof.username) · \(prof.activeURL)")
                                                 .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .opacity(0.62)
                                         }
                                         Spacer()
                                         Image(systemName: "arrow.right.circle.fill")
                                             .font(.body)
                                     }
-                                    .padding(.horizontal, 28)
-                                    .padding(.vertical, 18)
-                                    .frame(maxWidth: 920)
                                 }
-                                .tvGlassActionButtonStyle(prominent: false)
+                                .buttonStyle(TVCardRowButtonStyle(selected: false, cornerRadius: 20))
+                                .frame(maxWidth: 920)
                             }
                         }
                         .padding(.top, 20)

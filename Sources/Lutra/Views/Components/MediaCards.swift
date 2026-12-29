@@ -62,42 +62,16 @@ struct UpNextWideCard: View {
                         .allowsHitTesting(false)
                 }
 
-                // Bottom Overlay: Episode Badge + Dedicated Play Button + Progress Bar
+                // Bottom Overlay: Episode Badge + Progress Bar (Clicking card opens Detail; right-click to play directly)
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .bottom) {
-                        if let code = liveItem.episodeShortCode {
-                            Text(code)
-                                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.96))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .liquidGlassCapsule()
-                                .allowsHitTesting(false)
-                        }
-
-                        Spacer()
-
-                        // Dedicated Play Button: ONLY clicking this button triggers direct playback!
-                        Button(action: onPlay) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundStyle(isHovered ? .black : .white)
-                                .frame(width: 36, height: 36)
-                                .background {
-                                    if isHovered {
-                                        Circle().fill(Color.white)
-                                    } else {
-                                        Circle()
-                                            .fill(.ultraThinMaterial)
-                                            .overlay(
-                                                Circle().strokeBorder(Color.white.opacity(0.32), lineWidth: 0.8)
-                                            )
-                                    }
-                                }
-                                .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
-                        }
-                        .buttonStyle(.plain)
-                        .help(!effectivePlayed && liveItem.resumeSeconds > 15 ? "直接继续播放" : "直接播放")
+                    if let code = liveItem.episodeShortCode {
+                        Text(code)
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.96))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .liquidGlassCapsule()
+                            .allowsHitTesting(false)
                     }
 
                     if !effectivePlayed && liveItem.progressRatio > 0 {
@@ -132,8 +106,8 @@ struct UpNextWideCard: View {
             .offset(y: isHovered ? -2 : 0)
             .animation(.spring(response: 0.26, dampingFraction: 0.8), value: isHovered)
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            // Continue Watching primary click resumes playback directly (Series falls back to Detail).
-            .onTapGesture(perform: item.isSeries ? onOpenDetail : onPlay)
+            // Always open Detail first on card click; direct play stays in context menu.
+            .onTapGesture(perform: onOpenDetail)
             .onAppear { emby.enqueueViewportUserDataCalibration(itemId: item.Id) }
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
@@ -156,7 +130,7 @@ struct UpNextWideCard: View {
             }
             .frame(width: 308, height: 36, alignment: .topLeading)
             .contentShape(Rectangle())
-            .onTapGesture(perform: item.isSeries ? onOpenDetail : onPlay)
+            .onTapGesture(perform: onOpenDetail)
         }
         .contextMenu {
             MediaItemContextMenu(
@@ -264,46 +238,30 @@ struct LandscapeShowcaseCard: View {
                     .allowsHitTesting(false)
                 }
 
-                // Bottom-left Logo or Cinema Title + Bottom-right Quick Play
-                HStack(alignment: .bottom, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        if let logoURL = emby.logoURL(for: item, maxWidth: 420) {
-                            CachedRemoteImage(url: logoURL, contentMode: .fit, maxPixelSize: 420) {
-                                Text(item.Name)
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: 185, maxHeight: 44, alignment: .bottomLeading)
-                        } else {
+                // Bottom-left Logo or Cinema Title (Card click opens Detail; right-click to play directly)
+                VStack(alignment: .leading, spacing: 3) {
+                    if let logoURL = emby.logoURL(for: item, maxWidth: 420) {
+                        CachedRemoteImage(url: logoURL, contentMode: .fit, maxPixelSize: 420) {
                             Text(item.Name)
-                                .font(.system(size: 16.5, weight: .bold))
+                                .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                                .shadow(color: .black.opacity(0.6), radius: 4, y: 2)
                         }
-
-                        Text(secondaryMetaLine)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.68))
+                        .frame(maxWidth: 230, maxHeight: 44, alignment: .bottomLeading)
+                    } else {
+                        Text(item.Name)
+                            .font(.system(size: 16.5, weight: .bold))
+                            .foregroundStyle(.white)
                             .lineLimit(1)
+                            .shadow(color: .black.opacity(0.6), radius: 4, y: 2)
                     }
 
-                    Spacer()
-
-                    if isHovered && !item.isSeries {
-                        Button(action: onPlayDirect) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(.black)
-                                .frame(width: 34, height: 34)
-                                .background(Color.white, in: Circle())
-                                .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.scale.combined(with: .opacity))
-                    }
+                    Text(secondaryMetaLine)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14)
             }
             .frame(width: width, height: height)
@@ -474,30 +432,14 @@ struct PosterCardView: View {
                 .padding(9)
                 .allowsHitTesting(false)
 
-                // Hover Quick-Play Corner Button (Apple TV macOS style)
+                // Subtle Hover Lighting Gradient (Card click always opens Detail)
                 if isHovered {
-                    ZStack(alignment: .bottomTrailing) {
-                        LinearGradient(
-                            colors: [.white.opacity(0.05), .clear, .black.opacity(0.45)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        .allowsHitTesting(false)
-
-                        if !item.isSeries {
-                            Button(action: onPlayDirect) {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                    .foregroundStyle(.black)
-                                    .frame(width: 32, height: 32)
-                                    .background(Color.white, in: Circle())
-                                    .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(10)
-                            .help("立即播放")
-                        }
-                    }
+                    LinearGradient(
+                        colors: [.white.opacity(0.05), .clear, .black.opacity(0.32)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .allowsHitTesting(false)
                 }
 
                 // Bottom Progress Bar if Partially Watched (Monochrome Apple TV White)
@@ -562,6 +504,8 @@ struct PosterCardView: View {
                     .lineLimit(1)
             }
             .frame(width: width, height: 35, alignment: .topLeading)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
         }
         .contextMenu {
             MediaItemContextMenu(
@@ -658,6 +602,7 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
     @ViewBuilder var cardBuilder: (Item) -> CardContent
 
     @ViewState private var isShelfHovered = false
+    @ViewState private var isHeaderHovered = false
     @ViewState private var anchorIndex: Int = 0
 
     var body: some View {
@@ -668,13 +613,16 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
                         HStack(spacing: 5) {
                             Text(title)
                                 .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.96))
+                                .foregroundStyle(.white.opacity(isHeaderHovered ? 1.0 : 0.94))
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.45))
+                                .foregroundStyle(.white.opacity(isHeaderHovered ? 0.92 : 0.45))
+                                .offset(x: isHeaderHovered ? 2 : 0)
                         }
+                        .animation(.easeOut(duration: 0.16), value: isHeaderHovered)
                     }
                     .buttonStyle(.plain)
+                    .onHover { isHeaderHovered = $0 }
                 } else {
                     Text(title)
                         .font(.system(size: 20, weight: .bold))
@@ -704,34 +652,41 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
                         .padding(.vertical, 12)
                     }
 
-                    // Apple TV macOS edge hover page chevrons (complements two-finger trackpad swipe)
+                    // Apple TV macOS edge hover page chevrons (hidden at edges)
                     if isShelfHovered && items.count > 5 {
+                        let maxAnchor = max(items.count - 4, 0)
                         HStack {
-                            Button {
-                                let prev = max(anchorIndex - 4, 0)
-                                anchorIndex = prev
-                                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                    proxy.scrollTo("shelf-\(title)-\(prev)", anchor: .leading)
+                            if anchorIndex > 0 {
+                                Button {
+                                    let prev = max(anchorIndex - 4, 0)
+                                    anchorIndex = prev
+                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                        proxy.scrollTo("shelf-\(title)-\(prev)", anchor: .leading)
+                                    }
+                                } label: {
+                                    shelfArrowPill(systemName: "chevron.left")
                                 }
-                            } label: {
-                                shelfArrowPill(systemName: "chevron.left")
+                                .buttonStyle(.plain)
+                                .interactiveGlassHover(scale: 1.04)
+                                .padding(.leading, 10)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.leading, 10)
 
                             Spacer()
 
-                            Button {
-                                let next = min(anchorIndex + 4, max(items.count - 1, 0))
-                                anchorIndex = next
-                                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                    proxy.scrollTo("shelf-\(title)-\(next)", anchor: .leading)
+                            if anchorIndex < maxAnchor {
+                                Button {
+                                    let next = min(anchorIndex + 4, maxAnchor)
+                                    anchorIndex = next
+                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                        proxy.scrollTo("shelf-\(title)-\(next)", anchor: .leading)
+                                    }
+                                } label: {
+                                    shelfArrowPill(systemName: "chevron.right")
                                 }
-                            } label: {
-                                shelfArrowPill(systemName: "chevron.right")
+                                .buttonStyle(.plain)
+                                .interactiveGlassHover(scale: 1.04)
+                                .padding(.trailing, 10)
                             }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 10)
                         }
                         .transition(.opacity.animation(.easeOut(duration: 0.18)))
                     }

@@ -83,7 +83,7 @@ struct WatchNowView: View {
                     .padding(.horizontal, 40)
                 }
 
-                // 2. Continue Watching / Up Next (Card tap -> Direct Resume; Right-click -> Detail / From Start / Remove)
+                // 2. Continue Watching / Up Next (Card tap -> Open Detail; Right-click -> Direct Play / From Start / Remove)
                 if !combinedUpNext.isEmpty {
                     MediaShelfSection(
                         title: "继续观看",
@@ -134,6 +134,7 @@ struct WatchNowView: View {
                                         .liquidGlassCapsule(interactive: true)
                                     }
                                     .buttonStyle(.plain)
+                                    .interactiveGlassHover(scale: 1.03)
                                 }
                             }
                         }
@@ -574,13 +575,15 @@ private struct HeroSlideContentView: View {
                     }
 
                     LiquidGlassCluster(spacing: 12) {
+                        let liveHero = emby.overlayLiveUserData(on: item)
+                        let hasHeroResume = !liveHero.isSeries && !emby.isEffectivelyPlayed(liveHero) && (liveHero.resumeSeconds > 15 || liveHero.progressRatio > 0.01)
                         HStack(spacing: 12) {
                             LiquidGlassProgressPlayButton(
-                                title: item.isSeries
+                                title: liveHero.isSeries
                                     ? "浏览剧集"
-                                    : (item.resumeSeconds > 15 ? "继续播放 · \(item.resumeTimeFormatted)" : "立即播放"),
-                                icon: item.isSeries ? "rectangle.stack.fill" : "play.fill",
-                                progress: (!item.isSeries && item.resumeSeconds > 15) ? item.progressRatio : 0,
+                                    : (hasHeroResume ? "继续播放 · \(liveHero.resumeTimeFormatted)" : "立即播放"),
+                                icon: liveHero.isSeries ? "rectangle.stack.fill" : "play.fill",
+                                progress: hasHeroResume ? liveHero.progressRatio : 0,
                                 action: onPlay
                             )
 
@@ -597,6 +600,7 @@ private struct HeroSlideContentView: View {
                                 .liquidGlassCapsule(interactive: true)
                             }
                             .buttonStyle(.plain)
+                            .interactiveGlassHover(scale: 1.025)
                         }
                     }
                     .padding(.top, 4)

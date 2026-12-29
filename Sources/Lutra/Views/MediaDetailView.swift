@@ -9,6 +9,7 @@ struct MediaDetailView: View {
     let onOpenItem: (EmbyItem) -> Void
     let onOpenParentSeries: ((String) -> Void)?
     let onOpenPerson: ((SelectedPersonRoute) -> Void)?
+    var onModalVisibilityChanged: ((Bool) -> Void)? = nil
 
     @ViewState private var item: EmbyItem
     @ViewState private var seasons: [EmbyItem] = []
@@ -41,6 +42,7 @@ struct MediaDetailView: View {
     @ViewState private var selectedSubtitleIndex: Int? = nil // -1 = Off, nil = Default
     @ViewState private var selectedSavedSubtitleId: String? = nil
     @ViewState private var showOnlineSubtitleSheet: Bool = false
+    @ViewState private var hoveredSelectorId: String? = nil
 
     init(
         item: EmbyItem,
@@ -48,7 +50,8 @@ struct MediaDetailView: View {
         onPlay: @escaping (PlaybackLaunchRequest) -> Void,
         onOpenItem: @escaping (EmbyItem) -> Void,
         onOpenParentSeries: ((String) -> Void)? = nil,
-        onOpenPerson: ((SelectedPersonRoute) -> Void)? = nil
+        onOpenPerson: ((SelectedPersonRoute) -> Void)? = nil,
+        onModalVisibilityChanged: ((Bool) -> Void)? = nil
     ) {
         self.initialItem = item
         self.emby = emby
@@ -56,6 +59,7 @@ struct MediaDetailView: View {
         self.onOpenItem = onOpenItem
         self.onOpenParentSeries = onOpenParentSeries
         self.onOpenPerson = onOpenPerson
+        self.onModalVisibilityChanged = onModalVisibilityChanged
         let overlaid = emby.overlayFreshLocalProgress(on: item)
         self._item = ViewState(initialValue: overlaid)
         self._selectedMediaSourceId = ViewState(initialValue: overlaid.MediaSources?.first?.Id)
@@ -208,6 +212,10 @@ struct MediaDetailView: View {
         .onDisappear {
             episodeLoadTask?.cancel()
             similarLoadTask?.cancel()
+            onModalVisibilityChanged?(false)
+        }
+        .onChange(of: showOnlineSubtitleSheet) { _, isVisible in
+            onModalVisibilityChanged?(isVisible)
         }
         .onReceive(emby.$localPlaybackSnapshots) { _ in
             self.item = emby.overlayLiveUserData(on: self.item)
@@ -269,6 +277,17 @@ struct MediaDetailView: View {
                             }
                         }
                     )
+
+                    // Capture Esc exclusively for closing the online subtitle sheet
+                    Button("") {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showOnlineSubtitleSheet = false
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .keyboardShortcut(.escape, modifiers: [])
                 }
                 .transition(.opacity)
             }
@@ -449,17 +468,18 @@ struct MediaDetailView: View {
                         HStack(spacing: 12) {
                             if item.isBoxSet {
                                 if let targetMovie = primaryPlayableCollectionItem {
-                                    let hasResume = targetMovie.resumeSeconds > 15
-                                    let pctText = Int(round(targetMovie.progressRatio * 100))
+                                    let liveTarget = emby.overlayLiveUserData(on: targetMovie)
+                                    let hasResume = !emby.isEffectivelyPlayed(liveTarget) && (liveTarget.resumeSeconds > 15 || liveTarget.progressRatio > 0.01)
+                                    let pctText = Int(round(liveTarget.progressRatio * 100))
                                     let playableQueue = collectionItems.filter { !$0.isSeries && !$0.isBoxSet }
                                     LiquidGlassProgressPlayButton(
                                         title: hasResume
-                                            ? "继续播放《\(targetMovie.Name)》· \(pctText)%"
-                                            : "顺序播放 ·《\(targetMovie.Name)》",
-                                        progress: hasResume ? targetMovie.progressRatio : 0,
+                                            ? "继续播放《\(liveTarget.Name)》· \(pctText)%"
+                                            : "顺序播放 ·《\(liveTarget.Name)》",
+                                        progress: hasResume ? liveTarget.progressRatio : 0,
                                         action: {
                                             onPlay(PlaybackLaunchRequest(
-                                                item: targetMovie,
+                                                item: liveTarget,
                                                 episodeQueue: playableQueue
                                             ))
                                         }
@@ -473,26 +493,55 @@ struct MediaDetailView: View {
                                 }
                             } else if item.isSeries {
                                 if let targetEp = primaryPlayableEpisode {
-                                    let hasResume = targetEp.resumeSeconds > 15
-                                    let pctText = Int(round(targetEp.progressRatio * 100))
+                                    let liveEp = emby.overlayLiveUserData(on: targetEp)
+                                    let hasResume = !emby.isEffectivelyPlayed(liveEp) && (liveEp.resumeSeconds > 15 || liveEp.progressRatio > 0.01)
+                                    let pctText = Int(round(liveEp.progressRatio * 100))
                                     LiquidGlassProgressPlayButton(
                                         title: hasResume
-                                            ? "继续播放 \(targetEp.episodeShortCode ?? "") · \(pctText)%（\(targetEp.resumeTimeFormatted)）"
-                                            : "播放 \(targetEp.episodeShortCode ?? "第 1 集")",
-                                        progress: hasResume ? targetEp.progressRatio : 0,
+                                            ? "继续播放 \(liveEp.episodeShortCode ?? "") · \(pctText)%（\(liveEp.resumeTimeFormatted)）"
+                                            : "播放 \(liveEp.episodeShortCode ?? "第 1 集")",
+                                        progress: hasResume ? liveEp.progressRatio : 0,
                                         action: {
                                             let chosenSaved = selectedSavedSubtitle
                                             onPlay(PlaybackLaunchRequest(
-                                                item: targetEp,
+                                                item: liveEp,
                                                 mediaSourceId: activeMediaSource?.Id,
                                                 preferredAudioStreamIndex: selectedAudioIndex,
                                                 preferredSubtitleStreamIndex: chosenSaved != nil ? nil : selectedSubtitleIndex,
-                                                preferredLocalSubtitlePath: chosenSaved.flatMap { subtitleService.localFileURL(for: $0, itemId: targetEp.Id, profileID: emby.activeProfileId)?.path },
+                                                preferredLocalSubtitlePath: chosenSaved.flatMap { subtitleService.localFileURL(for: $0, itemId: liveEp.Id, profileID: emby.activeProfileId)?.path },
                                                 preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
                                                 episodeQueue: episodes
                                             ))
                                         }
                                     )
+
+                                    if hasResume {
+                                        Button {
+                                            let chosenSaved = selectedSavedSubtitle
+                                            onPlay(PlaybackLaunchRequest(
+                                                item: liveEp,
+                                                mediaSourceId: activeMediaSource?.Id,
+                                                preferredAudioStreamIndex: selectedAudioIndex,
+                                                preferredSubtitleStreamIndex: chosenSaved != nil ? nil : selectedSubtitleIndex,
+                                                preferredLocalSubtitlePath: chosenSaved.flatMap { subtitleService.localFileURL(for: $0, itemId: liveEp.Id, profileID: emby.activeProfileId)?.path },
+                                                preferredLocalSubtitleTitle: chosenSaved?.displayTitle,
+                                                startFromBeginning: true,
+                                                episodeQueue: episodes
+                                            ))
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                Image(systemName: "arrow.counterclockwise")
+                                                Text("从头播放")
+                                            }
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 18)
+                                            .padding(.vertical, 11)
+                                            .liquidGlassCapsule(interactive: true)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .interactiveGlassHover(scale: 1.025)
+                                    }
                                 }
                             } else {
                                 let liveItem = emby.overlayLiveUserData(on: item)
@@ -524,6 +573,7 @@ struct MediaDetailView: View {
                                         .liquidGlassCapsule(interactive: true)
                                     }
                                     .buttonStyle(.plain)
+                                    .interactiveGlassHover(scale: 1.025)
                                 }
                             }
 
@@ -596,10 +646,13 @@ struct MediaDetailView: View {
                         pureValueSelectorCapsule(
                             icon: "film.stack.fill",
                             value: collapsedSourceText,
+                            isHovered: hoveredSelectorId == "source",
                             maxWidth: 360,
                             truncationMode: .middle
                         )
-                        .appKitPopUpMenu(direction: .below) { builder in
+                        .appKitPopUpMenu(direction: .below, onHoverChanged: { hovered in
+                            if hovered { hoveredSelectorId = "source" } else if hoveredSelectorId == "source" { hoveredSelectorId = nil }
+                        }) { builder in
                             for src in availableSources {
                                 builder.addItem(
                                     title: src.richValuesSummary(fallbackDate: activeFallbackDate),
@@ -627,10 +680,13 @@ struct MediaDetailView: View {
                         pureValueSelectorCapsule(
                             icon: "speaker.wave.2.fill",
                             value: collapsedAudioText,
+                            isHovered: hoveredSelectorId == "audio",
                             maxWidth: 250,
                             truncationMode: .tail
                         )
-                        .appKitPopUpMenu(direction: .below) { builder in
+                        .appKitPopUpMenu(direction: .below, onHoverChanged: { hovered in
+                            if hovered { hoveredSelectorId = "audio" } else if hoveredSelectorId == "audio" { hoveredSelectorId = nil }
+                        }) { builder in
                             for stream in audioStreams {
                                 builder.addItem(
                                     title: stream.readableTitle,
@@ -670,10 +726,13 @@ struct MediaDetailView: View {
                         pureValueSelectorCapsule(
                             icon: selectedSubtitleIndex == -1 ? "captions.bubble" : "captions.bubble.fill",
                             value: collapsedSubText,
+                            isHovered: hoveredSelectorId == "subtitle",
                             maxWidth: 260,
                             truncationMode: .tail
                         )
-                        .appKitPopUpMenu(direction: .below) { builder in
+                        .appKitPopUpMenu(direction: .below, onHoverChanged: { hovered in
+                            if hovered { hoveredSelectorId = "subtitle" } else if hoveredSelectorId == "subtitle" { hoveredSelectorId = nil }
+                        }) { builder in
                             builder.addItem(
                                 title: "关闭字幕",
                                 checked: selectedSubtitleIndex == -1
@@ -741,26 +800,29 @@ struct MediaDetailView: View {
     private func pureValueSelectorCapsule(
         icon: String,
         value: String,
+        isHovered: Bool = false,
         maxWidth: CGFloat = 320,
         truncationMode: Text.TruncationMode = .tail
     ) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.76))
+                .foregroundStyle(.white.opacity(isHovered ? 0.96 : 0.76))
             Text(value)
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.96))
+                .foregroundStyle(.white.opacity(isHovered ? 1.0 : 0.94))
                 .lineLimit(1)
                 .truncationMode(truncationMode)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 9.5, weight: .bold))
-                .foregroundStyle(.white.opacity(0.48))
+                .foregroundStyle(.white.opacity(isHovered ? 0.78 : 0.48))
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 9)
         .frame(maxWidth: maxWidth)
         .liquidGlassCapsule(interactive: true)
+        .brightness(isHovered ? 0.08 : 0.0)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
     }
 
     private static func middleShorten(_ text: String, head: Int, tail: Int) -> String {
@@ -1332,8 +1394,8 @@ private struct EpisodeCardRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 18) {
-            // Strictly fixed 210×118 Retina-sharp thumbnail container (Zero clutter on watched thumbnails!)
-            ZStack(alignment: .bottomTrailing) {
+            // Strictly fixed 210×118 Retina-sharp thumbnail container (Click row to open Episode Detail; right-click to play directly)
+            ZStack(alignment: .bottomLeading) {
                 CachedRemoteImage(url: emby.wideCardURL(for: episode, maxWidth: 640), maxPixelSize: 640) {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(Color.white.opacity(0.07))
@@ -1344,30 +1406,6 @@ private struct EpisodeCardRow: View {
                 }
                 .frame(width: thumbWidth, height: thumbHeight)
                 .clipped()
-
-                // Dedicated Vector-Crisp Play Button pinned to bottom-right of the 210×118 thumbnail
-                Button(action: onPlayDirect) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(isHovered ? .black : .white)
-                        .frame(width: 34, height: 34)
-                        .background {
-                            if isHovered {
-                                Circle().fill(Color.white)
-                            } else {
-                                Circle()
-                                    .fill(.ultraThinMaterial)
-                                    .overlay(
-                                        Circle().strokeBorder(Color.white.opacity(0.34), lineWidth: 0.8)
-                                    )
-                            }
-                        }
-                        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 10)
-                .padding(.bottom, (episode.progressRatio > 0 && !effectiveEpisodePlayed) ? 14 : 10)
-                .help("立即播放本集")
 
                 // Watch Progress Bar pinned strictly inside thumbnail width (only when partially watched)
                 if episode.progressRatio > 0 && !effectiveEpisodePlayed {

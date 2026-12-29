@@ -27,6 +27,9 @@ struct FavoritesView: View {
     @ViewState private var sortOption: LibrarySortOption = .latest
     @ViewState private var isLoading: Bool = false
     @ViewState private var hasLoadedOnce: Bool = false
+    @ViewState private var hoveredCategoryTab: FavoriteCategoryTab? = nil
+    @ViewState private var hoveredWatchedFilter: WatchedStatusFilter? = nil
+    @ViewState private var isSortHovered: Bool = false
 
     private var activeFavoriteItems: [EmbyItem] {
         items.filter { item in
@@ -83,6 +86,7 @@ struct FavoritesView: View {
                     HStack(spacing: 4) {
                         ForEach(visibleCategoryTabs) { tab in
                             let active = (categoryTab == tab)
+                            let hovered = (hoveredCategoryTab == tab)
                             Button {
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                                     categoryTab = tab
@@ -90,12 +94,16 @@ struct FavoritesView: View {
                             } label: {
                                 Text(tab.rawValue)
                                     .font(.system(size: 12.5, weight: active ? .bold : .medium))
-                                    .foregroundStyle(active ? .black : .white.opacity(0.84))
+                                    .foregroundStyle(active ? .black : .white.opacity(hovered ? 1.0 : 0.82))
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 6.5)
-                                    .background(active ? Color.white.opacity(0.95) : Color.clear, in: Capsule())
+                                    .background(active ? Color.white.opacity(0.95) : (hovered ? Color.white.opacity(0.10) : Color.clear), in: Capsule())
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
+                            .onHover { inside in
+                                if inside { hoveredCategoryTab = tab } else if hoveredCategoryTab == tab { hoveredCategoryTab = nil }
+                            }
                         }
                     }
                     .padding(3.5)
@@ -112,17 +120,22 @@ struct FavoritesView: View {
                         HStack(spacing: 4) {
                             ForEach(WatchedStatusFilter.allCases) { wf in
                                 let active = (watchedFilter == wf)
+                                let hovered = (hoveredWatchedFilter == wf)
                                 Button {
                                     watchedFilter = wf
                                 } label: {
                                     Text(wf.rawValue)
                                         .font(.system(size: 12, weight: active ? .bold : .medium))
-                                        .foregroundStyle(active ? .black : .white.opacity(0.84))
+                                        .foregroundStyle(active ? .black : .white.opacity(hovered ? 1.0 : 0.82))
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6.5)
-                                        .background(active ? Color.white.opacity(0.95) : Color.clear, in: Capsule())
+                                        .background(active ? Color.white.opacity(0.95) : (hovered ? Color.white.opacity(0.10) : Color.clear), in: Capsule())
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
+                                .onHover { inside in
+                                    if inside { hoveredWatchedFilter = wf } else if hoveredWatchedFilter == wf { hoveredWatchedFilter = nil }
+                                }
                             }
                         }
                         .padding(3.5)
@@ -140,15 +153,15 @@ struct FavoritesView: View {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9, weight: .bold))
                         }
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(isSortHovered ? 1.0 : 0.90))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(
                             Capsule()
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                                .fill(Color.white.opacity(isSortHovered ? 0.12 : 0.06))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(isSortHovered ? 0.24 : 0.14), lineWidth: 0.8))
                         )
-                        .appKitPopUpMenu(direction: .below) { builder in
+                        .appKitPopUpMenu(direction: .below, onHoverChanged: { isSortHovered = $0 }) { builder in
                             for opt in LibrarySortOption.allCases {
                                 builder.addItem(
                                     title: opt.label,

@@ -14,6 +14,8 @@ struct TVLibraryTabView: View {
     @State private var totalCount: Int = 0
     @State private var isLoading = false
     @State private var isLoadingMore = false
+    @State private var showSortDialog = false
+    @State private var showWatchFilterDialog = false
     @State private var reloadTask: Task<Void, Never>?
     @State private var nextPageTask: Task<Void, Never>?
     @State private var queryGeneration: UInt64 = 0
@@ -90,70 +92,72 @@ struct TVLibraryTabView: View {
                         }
                     )
 
-                    TVGlassContainer(spacing: 14) {
-                        HStack(spacing: 14) {
-                            Menu {
-                                ForEach(SortOption.allCases) { opt in
-                                    Button {
-                                        sortOption = opt
-                                    } label: {
-                                        if sortOption == opt {
-                                            Label(opt.rawValue, systemImage: "checkmark")
-                                        } else {
-                                            Text(opt.rawValue)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Label(sortOption.rawValue, systemImage: "arrow.up.arrow.down")
-                                    .font(.caption2)
-                            }
-                            .tvGlassActionButtonStyle(prominent: false)
-
-                            Menu {
-                                ForEach(WatchStatusFilter.allCases) { status in
-                                    Button {
-                                        watchStatus = status
-                                    } label: {
-                                        if watchStatus == status {
-                                            Label(status.rawValue, systemImage: "checkmark")
-                                        } else {
-                                            Text(status.rawValue)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                Label(watchStatus.rawValue, systemImage: "line.3.horizontal.decrease.circle")
-                                    .font(.caption2)
-                            }
-                            .tvSelectablePillStyle(selected: watchStatus != .all)
+                    HStack(spacing: 14) {
+                        Button {
+                            showSortDialog = true
+                        } label: {
+                            Label(sortOption.rawValue, systemImage: "arrow.up.arrow.down")
+                                .font(.caption)
                         }
+                        .buttonStyle(TVFilterPillButtonStyle(selected: false))
+
+                        Button {
+                            showWatchFilterDialog = true
+                        } label: {
+                            Label(watchStatus.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                                .font(.caption)
+                        }
+                        .buttonStyle(TVFilterPillButtonStyle(selected: watchStatus != .all))
                     }
                     .fixedSize()
                 }
                 .padding(.horizontal, 80)
                 .focusSection()
+                .confirmationDialog("排序方式", isPresented: $showSortDialog, titleVisibility: .visible) {
+                    ForEach(SortOption.allCases) { opt in
+                        Button(sortOption == opt ? "✓ \(opt.rawValue)" : opt.rawValue) {
+                            sortOption = opt
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                }
+                .confirmationDialog("观看状态", isPresented: $showWatchFilterDialog, titleVisibility: .visible) {
+                    ForEach(WatchStatusFilter.allCases) { status in
+                        Button(watchStatus == status ? "✓ \(status.rawValue)" : status.rawValue) {
+                            watchStatus = status
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                }
 
-                LazyVGrid(columns: columns, spacing: 46) {
-                    ForEach(items) { item in
-                        TVPosterCard(
-                            item: item,
-                            emby: emby,
-                            width: 256,
-                            onOpen: { onOpenItem(item) },
-                            onPlay: {
-                                if item.isSeries { onOpenItem(item) } else { onPlayItem(PlaybackLaunchRequest(item: item)) }
-                            }
-                        )
-                        .onAppear {
-                            if item.Id == items.last?.Id && items.count < totalCount && !isLoading && !isLoadingMore {
-                                scheduleLoadNextPageIfNeeded()
+                if !isLoading && items.isEmpty {
+                    Text("当前筛选下暂无影片")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 100)
+                } else {
+                    LazyVGrid(columns: columns, spacing: 46) {
+                        ForEach(items) { item in
+                            TVPosterCard(
+                                item: item,
+                                emby: emby,
+                                width: 256,
+                                onOpen: { onOpenItem(item) },
+                                onPlay: {
+                                    if item.isSeries { onOpenItem(item) } else { onPlayItem(PlaybackLaunchRequest(item: item)) }
+                                }
+                            )
+                            .onAppear {
+                                if item.Id == items.last?.Id && items.count < totalCount && !isLoading && !isLoadingMore {
+                                    scheduleLoadNextPageIfNeeded()
+                                }
                             }
                         }
                     }
+                    .padding(.horizontal, 80)
+                    .focusSection()
                 }
-                .padding(.horizontal, 80)
-                .focusSection()
 
                 if isLoading || isLoadingMore {
                     HStack {
@@ -384,6 +388,7 @@ struct TVFavoritesView: View {
     @State private var favorites: [EmbyItem] = []
     @State private var typeFilter: TypeFilter = .all
     @State private var watchFilter: WatchFilter = .all
+    @State private var showWatchFilterDialog = false
     @State private var isLoading = false
 
     private let columns = [
@@ -433,27 +438,25 @@ struct TVFavoritesView: View {
 
                     Spacer()
 
-                    Menu {
-                        ForEach(WatchFilter.allCases) { status in
-                            Button {
-                                watchFilter = status
-                            } label: {
-                                if watchFilter == status {
-                                    Label(status.rawValue, systemImage: "checkmark")
-                                } else {
-                                    Text(status.rawValue)
-                                }
-                            }
-                        }
+                    Button {
+                        showWatchFilterDialog = true
                     } label: {
                         Label(watchFilter.rawValue, systemImage: "line.3.horizontal.decrease.circle")
-                            .font(.caption2)
+                            .font(.caption)
                     }
-                    .tvSelectablePillStyle(selected: watchFilter != .all)
+                    .buttonStyle(TVFilterPillButtonStyle(selected: watchFilter != .all))
                 }
                 .padding(.horizontal, 80)
                 .padding(.vertical, 8)
                 .focusSection()
+                .confirmationDialog("观看状态", isPresented: $showWatchFilterDialog, titleVisibility: .visible) {
+                    ForEach(WatchFilter.allCases) { status in
+                        Button(watchFilter == status ? "✓ \(status.rawValue)" : status.rawValue) {
+                            watchFilter = status
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                }
 
                 if isLoading && favorites.isEmpty {
                     HStack {

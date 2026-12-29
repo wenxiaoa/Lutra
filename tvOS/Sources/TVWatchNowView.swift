@@ -60,7 +60,7 @@ struct TVWatchNowView: View {
                     .focusSection()
                 }
 
-                // Unified Continue Watching / Up Next Shelf (Tap -> Direct Resume; Long-press -> Detail / From Start / Remove)
+                // Unified Continue Watching / Up Next Shelf (Tap -> Open Detail; Long-press -> Direct Play / From Start / Remove)
                 if !combinedUpNext.isEmpty {
                     shelfSection(title: "继续观看") {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -70,7 +70,7 @@ struct TVWatchNowView: View {
                                     TVWideContinueCard(
                                         item: item,
                                         emby: emby,
-                                        primaryOpensDetail: false,
+                                        primaryOpensDetail: true,
                                         showRemoveFromResume: isResume,
                                         onPlay: {
                                             if item.isSeries {
@@ -295,45 +295,51 @@ struct TVWatchNowView: View {
                             .frame(maxWidth: 920, alignment: .leading)
                     }
 
-                    TVGlassContainer(spacing: 22) {
-                        HStack(spacing: 22) {
-                            Button {
-                                if item.isSeries {
-                                    onOpenItem(item)
-                                } else {
-                                    onPlayItem(PlaybackLaunchRequest(item: item))
-                                }
-                            } label: {
-                                Label(
-                                    item.isSeries ? "查看剧集" : (item.resumeSeconds > 15 ? "继续播放" : "立即播放"),
-                                    systemImage: item.isSeries ? "rectangle.stack.fill" : "play.fill"
-                                )
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                            }
-                            .tvGlassActionButtonStyle(prominent: true)
+                    HStack(spacing: 20) {
+                        let liveHero = emby.overlayLiveUserData(on: item)
+                        let hasHeroResume = !liveHero.isSeries && !emby.isEffectivelyPlayed(liveHero) && (liveHero.resumeSeconds > 15 || liveHero.progressRatio > 0.01)
 
-                            if !item.isSeries {
-                                Button {
-                                    onOpenItem(item)
-                                } label: {
-                                    Label("影片详情", systemImage: "info.circle")
-                                        .font(.caption)
-                                        .fontWeight(.medium)
-                                }
-                                .tvGlassActionButtonStyle(prominent: false)
+                        Button {
+                            if liveHero.isSeries {
+                                onOpenItem(liveHero)
+                            } else {
+                                onPlayItem(PlaybackLaunchRequest(item: liveHero))
                             }
-
-                            Button {
-                                Task { _ = await emby.setFavorite(itemId: item.Id, favorite: !isFav, itemSnapshot: item) }
-                            } label: {
-                                Image(systemName: isFav ? "heart.fill" : "heart")
-                                    .font(.caption)
-                                    .foregroundStyle(isFav ? AnyShapeStyle(Color.pink) : AnyShapeStyle(.primary))
-                            }
-                            .tvGlassActionButtonStyle(prominent: false)
-                            .accessibilityLabel(isFav ? "取消收藏" : "加入收藏")
+                        } label: {
+                            Label(
+                                liveHero.isSeries ? "查看剧集" : (hasHeroResume ? "继续播放" : "立即播放"),
+                                systemImage: liveHero.isSeries ? "rectangle.stack.fill" : "play.fill"
+                            )
+                            .font(.caption)
+                            .fontWeight(.semibold)
                         }
+                        .buttonStyle(TVActionPillButtonStyle(emphasis: .primary))
+
+                        if !liveHero.isSeries {
+                            Button {
+                                onOpenItem(liveHero)
+                            } label: {
+                                Label("影片详情", systemImage: "info.circle")
+                                    .font(.caption)
+                                    .fontWeight(.semibold)
+                            }
+                            .buttonStyle(TVActionPillButtonStyle(emphasis: .secondary))
+                        }
+
+                        Button {
+                            Task { _ = await emby.setFavorite(itemId: item.Id, favorite: !isFav, itemSnapshot: liveHero) }
+                        } label: {
+                            Image(systemName: isFav ? "heart.fill" : "heart")
+                                .font(.system(size: 23, weight: .semibold))
+                        }
+                        .buttonStyle(
+                            TVActionCircleButtonStyle(
+                                isActive: isFav,
+                                activeIconColor: TVPalette.favoritePink,
+                                focusedActiveIconColor: TVPalette.favoritePinkOnLight
+                            )
+                        )
+                        .accessibilityLabel(isFav ? "取消收藏" : "加入收藏")
                     }
                     .padding(.top, 6)
                     .focusSection()
@@ -360,11 +366,11 @@ struct TVWatchNowView: View {
                         Image(systemName: "chevron.right")
                             .font(.caption)
                             .fontWeight(.bold)
-                            .foregroundStyle(.secondary)
+                            .opacity(0.60)
                     }
                 }
-                .tvGlassActionButtonStyle(prominent: false)
-                .padding(.horizontal, 80)
+                .buttonStyle(TVShelfHeaderButtonStyle())
+                .padding(.horizontal, 64)
             } else {
                 Text(title)
                     .font(.callout)

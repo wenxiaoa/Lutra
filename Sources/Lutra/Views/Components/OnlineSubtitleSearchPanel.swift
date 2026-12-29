@@ -25,6 +25,8 @@ struct OnlineSubtitleSearchPanel: View {
     @ViewState private var activeDownloadedId: String? = nil
     @ViewState private var errorBanner: String? = nil
     @ViewState private var warningBanner: String? = nil
+    @ViewState private var hoveredFilter: SubtitleLanguageFilter? = nil
+    @ViewState private var isCloseHovered: Bool = false
 
     private var filteredResults: [OnlineSubtitleCandidate] {
         results.filter { $0.matches(filter: selectedFilter) }
@@ -56,11 +58,12 @@ struct OnlineSubtitleSearchPanel: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(.white.opacity(isCloseHovered ? 1.0 : 0.68))
                         .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.08)))
+                        .background(Circle().fill(Color.white.opacity(isCloseHovered ? 0.18 : 0.08)))
                 }
                 .buttonStyle(.plain)
+                .onHover { isCloseHovered = $0 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -122,19 +125,23 @@ struct OnlineSubtitleSearchPanel: View {
             HStack(spacing: 6) {
                 ForEach(SubtitleLanguageFilter.allCases) { filter in
                     let isSelected = (selectedFilter == filter)
+                    let isHovered = (hoveredFilter == filter)
                     Button {
                         selectedFilter = filter
                     } label: {
                         Text(filter.rawValue)
                             .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
-                            .foregroundStyle(isSelected ? .black : .white.opacity(0.80))
+                            .foregroundStyle(isSelected ? .black : .white.opacity(isHovered ? 1.0 : 0.80))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4.5)
                             .background(
-                                Capsule().fill(isSelected ? Color.white.opacity(0.95) : Color.white.opacity(0.08))
+                                Capsule().fill(isSelected ? Color.white.opacity(0.95) : Color.white.opacity(isHovered ? 0.16 : 0.08))
                             )
                     }
                     .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hoveredFilter = filter } else if hoveredFilter == filter { hoveredFilter = nil }
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -272,6 +279,8 @@ struct OnlineSubtitleSearchPanel: View {
 
 private struct InPlayerSubtitleQuickControlsFooter: View {
     @ObservedObject var controller: MPVPlayerController
+    @ViewState private var hoveredMode: ASSRenderMode? = nil
+    @ViewState private var hoveredSyncLabel: String? = nil
 
     var body: some View {
         VStack(spacing: 8) {
@@ -288,19 +297,23 @@ private struct InPlayerSubtitleQuickControlsFooter: View {
                 HStack(spacing: 3) {
                     ForEach(ASSRenderMode.allCases) { mode in
                         let active = (controller.assRenderMode == mode)
+                        let hovered = (hoveredMode == mode)
                         Button {
                             controller.setASSRenderMode(mode)
                         } label: {
                             Text(mode.menuTitle)
                                 .font(.system(size: 11, weight: active ? .bold : .medium))
-                                .foregroundStyle(active ? .black : .white.opacity(0.80))
+                                .foregroundStyle(active ? .black : .white.opacity(hovered ? 1.0 : 0.80))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
                                 .background(
-                                    Capsule().fill(active ? Color.white.opacity(0.95) : Color.clear)
+                                    Capsule().fill(active ? Color.white.opacity(0.95) : (hovered ? Color.white.opacity(0.14) : Color.clear))
                                 )
                         }
                         .buttonStyle(.plain)
+                        .onHover { inside in
+                            if inside { hoveredMode = mode } else if hoveredMode == mode { hoveredMode = nil }
+                        }
                     }
                 }
                 .padding(2)
@@ -332,6 +345,7 @@ private struct InPlayerSubtitleQuickControlsFooter: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .interactiveGlassHover(scale: 1.04)
                 .help("点击重置同步为 0.0s（快捷键 Z / X）")
 
                 syncStepButton("+0.1s") { controller.adjustSubtitleDelay(by: 0.1) }
@@ -341,18 +355,22 @@ private struct InPlayerSubtitleQuickControlsFooter: View {
     }
 
     private func syncStepButton(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        let hovered = (hoveredSyncLabel == label)
+        return Button(action: action) {
             Text(label)
                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.86))
+                .foregroundStyle(.white.opacity(hovered ? 1.0 : 0.86))
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
+                        .fill(Color.white.opacity(hovered ? 0.18 : 0.09))
                 )
         }
         .buttonStyle(.plain)
+        .onHover { inside in
+            if inside { hoveredSyncLabel = label } else if hoveredSyncLabel == label { hoveredSyncLabel = nil }
+        }
     }
 }
 

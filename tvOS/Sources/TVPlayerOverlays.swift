@@ -27,6 +27,7 @@ struct TVMinimalistPlayerHUDView: View {
     let showOSD: Bool
     let isInteractive: Bool
     let activeMenu: TVPlayerQuickMenu?
+    let showPlaybackStats: Bool
     var onUserInteraction: () -> Void
     var onOpenMenu: (TVPlayerQuickMenu) -> Void
 
@@ -80,7 +81,7 @@ struct TVMinimalistPlayerHUDView: View {
     var body: some View {
         ZStack {
             VStack {
-            if showOSD && (!specBadges.isEmpty || !sourceFileName.isEmpty) {
+            if showOSD && showPlaybackStats && (!specBadges.isEmpty || !sourceFileName.isEmpty) {
                 HStack {
                     Spacer()
                     TVTopRightPlaybackInfoCard(
@@ -366,14 +367,15 @@ struct TVMinimalistPlayerHUDView: View {
     @ViewBuilder
     private func staticActionCircle<Icon: View>(isHighlighted: Bool, @ViewBuilder icon: () -> Icon) -> some View {
         icon()
-            .foregroundStyle(isHighlighted ? Color.black : Color.white)
+            .foregroundStyle(Color.white.opacity(isHighlighted ? 1.0 : 0.72))
             .frame(width: Self.actionCircleDiameter, height: Self.actionCircleDiameter)
-            .background(
+            .background {
                 Circle()
-                    .fill(isHighlighted ? Color.white : Color.white.opacity(0.14))
-                    .shadow(color: isHighlighted ? Color.black.opacity(0.28) : .clear, radius: 10, y: 4)
-            )
-            .tvLiquidGlassCapsule(interactive: false)
+                    .fill(.ultraThinMaterial)
+                    .opacity(0.72)
+                    .overlay(Circle().fill(Color.white.opacity(isHighlighted ? 0.28 : 0.10)))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(isHighlighted ? 0.65 : 0.18), lineWidth: isHighlighted ? 1.5 : 1.0))
+            }
     }
 
     private var playbackStateIconName: String? {
@@ -736,55 +738,54 @@ struct TVAppleMenuRowButtonStyle: ButtonStyle {
 struct TVPlayerFloatingMenuCard: View {
     let menu: TVPlayerQuickMenu
     @Binding var subpage: TVPlayerMenuSubpage?
+    @Binding var showPlaybackStats: Bool
     @ObservedObject var mpv: TVMPVPlayerController
     let currentItem: EmbyItem
     let profileID: String?
     let episodeQueue: [EmbyItem]
     let chapters: [MPVChapterItem]
-    let useNativeAVKit: Bool
+    let availableSources: [EmbyMediaSource]
+    let selectedMediaSourceId: String?
     var onDismiss: () -> Void
     var onOpenOnlineSubtitles: () -> Void
     var onSelectEpisode: (EmbyItem) -> Void
     var onSelectChapter: (MPVChapterItem) -> Void
-    var onSwitchEngine: (Bool) -> Void
-    var onSwitchRenderBackend: (TVMPVRenderBackend) -> Void
+    var onSelectMediaSource: (String) -> Void
 
     @FocusState private var focusedKey: String?
     @State private var returnFocusKey: String?
 
     private let speeds: [Double] = [2.0, 1.75, 1.5, 1.25, 1.0]
-    private let subtitleSizes: [(label: String, scale: Double)] = [
-        ("紧凑", 0.82),
-        ("标准", 1.0),
-        ("大号", 1.22),
-        ("特大", 1.45)
-    ]
 
     private var cardWidth: CGFloat {
-        if subpage == .playbackEngine {
-            return 560
+        if subpage == .mediaSources {
+            return 580
+        }
+        if subpage == .subtitleSettings {
+            return 500
         }
         switch menu {
         case .speed: return 340
         case .episodes: return 560
-        case .subtitles: return 500
-        case .more: return 480
+        case .subtitles: return 520
+        case .more: return 460
         }
     }
 
-    private var currentSubtitleSummary: String {
-        if mpv.selectedSubtitleId == 0 {
-            return "关闭"
-        }
-        return mpv.subtitleTracks.first(where: { $0.id == mpv.selectedSubtitleId })?.displayLabel ?? "已开启"
-    }
-
-    private var currentSubtitleSizeLabel: String {
-        subtitleSizes.min(by: { abs($0.scale - mpv.subtitleScale) < abs($1.scale - mpv.subtitleScale) })?.label ?? "标准"
+    private var currentSubtitleSizePreset: SubtitleSizePreset {
+        SubtitleSizePreset.resolved(fromStoredScale: mpv.subtitleScale)
     }
 
     private var currentSubtitleDelayLabel: String {
         abs(mpv.subtitleDelay) < 0.01 ? "0.0s" : String(format: "%+.1fs", mpv.subtitleDelay)
+    }
+
+    private var currentSubtitleSettingsSummary: String {
+        var parts = [currentSubtitleSizePreset.label, mpv.assRenderMode.label]
+        if abs(mpv.subtitleDelay) >= 0.05 {
+            parts.append(currentSubtitleDelayLabel)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private var currentAudioSummary: String {
@@ -793,19 +794,20 @@ struct TVPlayerFloatingMenuCard: View {
             ?? "默认音轨"
     }
 
-    private var currentEngineSummary: String {
-        useNativeAVKit ? "AVPlayer" : "MPV · \(mpv.renderBackend.label)"
+    private var currentSourceSummary: String {
+        if let id = selectedMediaSourceId,
+           let src = availableSources.first(where: { $0.Id == id }) {
+            return src.displayLabel
+        }
+        return availableSources.first?.displayLabel ?? "默认版本"
     }
 
     private var subpageTitle: String {
         switch subpage {
-        case .subtitleTracks: return "字幕轨道"
-        case .subtitleSize: return "字号"
-        case .subtitleDelay: return "时间同步"
-        case .subtitleStyle: return "样式"
+        case .subtitleSettings: return "字幕设置"
         case .chapters: return "章节"
         case .audioTracks: return "音轨"
-        case .playbackEngine: return "播放与解码"
+        case .mediaSources: return "切换版本"
         case nil: return menu.rawValue
         }
     }
@@ -813,17 +815,8 @@ struct TVPlayerFloatingMenuCard: View {
     private func preferredFocusKey(for targetSubpage: TVPlayerMenuSubpage?) -> String {
         if let targetSubpage {
             switch targetSubpage {
-            case .subtitleTracks:
-                if mpv.selectedSubtitleId != 0, mpv.subtitleTracks.contains(where: { $0.id == mpv.selectedSubtitleId }) {
-                    return "sub-\(mpv.selectedSubtitleId)"
-                }
-                return "sub-off"
-            case .subtitleSize:
-                return "sub-size-\(currentSubtitleSizeLabel)"
-            case .subtitleDelay:
-                return "sub-delay-reset"
-            case .subtitleStyle:
-                return "sub-style-\(mpv.assRenderMode.id)"
+            case .subtitleSettings:
+                return "sub-size-\(currentSubtitleSizePreset.rawValue)"
             case .chapters:
                 if let first = chapters.first {
                     return "chapter-\(first.id)"
@@ -837,8 +830,14 @@ struct TVPlayerFloatingMenuCard: View {
                     return "audio-\(first.id)"
                 }
                 return "subpage-back"
-            case .playbackEngine:
-                return useNativeAVKit ? "engine-av" : "engine-mpv"
+            case .mediaSources:
+                if let activeId = selectedMediaSourceId {
+                    return "source-\(activeId)"
+                }
+                if let first = availableSources.first {
+                    return "source-\(first.Id)"
+                }
+                return "subpage-back"
             }
         }
 
@@ -855,10 +854,15 @@ struct TVPlayerFloatingMenuCard: View {
             }
             return "speed-1.0"
         case .subtitles:
-            return "root-sub-tracks"
+            if mpv.selectedSubtitleId != 0, mpv.subtitleTracks.contains(where: { $0.id == mpv.selectedSubtitleId }) {
+                return "sub-\(mpv.selectedSubtitleId)"
+            }
+            return "sub-off"
         case .more:
+            if mpv.audioTracks.count > 1 { return "root-more-audio" }
+            if availableSources.count > 1 { return "root-more-sources" }
             if !chapters.isEmpty { return "root-more-chapters" }
-            return "root-more-audio"
+            return "root-more-aspect"
         }
     }
 
@@ -937,20 +941,14 @@ struct TVPlayerFloatingMenuCard: View {
     private var activeMenuBody: some View {
         if let activeSubpage = subpage {
             switch activeSubpage {
-            case .subtitleTracks:
-                subtitleTracksSubpage
-            case .subtitleSize:
-                subtitleSizeSubpage
-            case .subtitleDelay:
-                subtitleDelaySubpage
-            case .subtitleStyle:
-                subtitleStyleSubpage
+            case .subtitleSettings:
+                subtitleSettingsSubpage
             case .chapters:
                 chaptersSubpage
             case .audioTracks:
                 audioTracksSubpage
-            case .playbackEngine:
-                playbackEngineSubpage
+            case .mediaSources:
+                mediaSourcesSubpage
             }
         } else {
             switch menu {
@@ -1007,19 +1005,37 @@ struct TVPlayerFloatingMenuCard: View {
         .focusSection()
     }
 
-    // MARK: Subtitle Menu (Level 1 Root -> Level 2 Subpages)
+    // MARK: Flattened Subtitle Menu (Level 1 = Direct Tracks + Online Search + Settings Subpage)
 
     private var subtitleRootMenuContent: some View {
-        VStack(spacing: 12) {
-            menuNavigationRow(
-                title: "字幕轨道",
-                value: currentSubtitleSummary,
-                systemImage: "captions.bubble"
-            ) {
-                returnFocusKey = "root-sub-tracks"
-                subpage = .subtitleTracks
+        VStack(spacing: 8) {
+            menuCheckRow(title: "关闭", isSelected: mpv.selectedSubtitleId == 0) {
+                mpv.selectSubtitleTrack(id: nil)
+                SeriesPlaybackMemoryStore.shared.update(for: currentItem.SeriesId, profileID: profileID) {
+                    $0.isSubDisabled = true
+                }
             }
-            .focused($focusedKey, equals: "root-sub-tracks")
+            .focused($focusedKey, equals: "sub-off")
+
+            ForEach(mpv.subtitleTracks) { track in
+                let isSelected = track.id == mpv.selectedSubtitleId
+                menuCheckRow(title: track.displayLabel, isSelected: isSelected) {
+                    mpv.selectSubtitleTrack(id: track.id)
+                    SeriesPlaybackMemoryStore.shared.update(for: currentItem.SeriesId, profileID: profileID) {
+                        $0.isSubDisabled = false
+                        if !track.lang.isEmpty {
+                            $0.preferredSubLang = track.lang
+                        }
+                    }
+                }
+                .focused($focusedKey, equals: "sub-\(track.id)")
+            }
+
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: 1)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
 
             menuNavigationRow(
                 title: "在线搜索字幕",
@@ -1031,175 +1047,118 @@ struct TVPlayerFloatingMenuCard: View {
             .focused($focusedKey, equals: "root-sub-online")
 
             menuNavigationRow(
-                title: "字号",
-                value: currentSubtitleSizeLabel,
-                systemImage: "textformat.size"
+                title: "字幕设置",
+                value: currentSubtitleSettingsSummary,
+                systemImage: "slider.horizontal.3"
             ) {
-                returnFocusKey = "root-sub-size"
-                subpage = .subtitleSize
+                returnFocusKey = "root-sub-settings"
+                subpage = .subtitleSettings
             }
-            .focused($focusedKey, equals: "root-sub-size")
-
-            menuNavigationRow(
-                title: "时间同步",
-                value: currentSubtitleDelayLabel,
-                systemImage: "clock.arrow.2.circlepath"
-            ) {
-                returnFocusKey = "root-sub-delay"
-                subpage = .subtitleDelay
-            }
-            .focused($focusedKey, equals: "root-sub-delay")
-
-            menuNavigationRow(
-                title: "样式",
-                value: mpv.assRenderMode.label,
-                systemImage: "sparkles"
-            ) {
-                returnFocusKey = "root-sub-style"
-                subpage = .subtitleStyle
-            }
-            .focused($focusedKey, equals: "root-sub-style")
+            .focused($focusedKey, equals: "root-sub-settings")
         }
         .focusSection()
     }
 
-    private var subtitleTracksSubpage: some View {
-        VStack(spacing: 10) {
-            menuCheckRow(title: "关闭", isSelected: mpv.selectedSubtitleId == 0) {
-                mpv.selectSubtitleTrack(id: nil)
-            }
-            .focused($focusedKey, equals: "sub-off")
-
-            ForEach(mpv.subtitleTracks) { track in
-                let isSelected = track.id == mpv.selectedSubtitleId
-                menuCheckRow(title: track.displayLabel, isSelected: isSelected) {
-                    mpv.selectSubtitleTrack(id: track.id)
-                }
-                .focused($focusedKey, equals: "sub-\(track.id)")
-            }
-        }
-        .focusSection()
-    }
-
-    private var subtitleSizeSubpage: some View {
-        VStack(spacing: 10) {
-            ForEach(subtitleSizes, id: \.label) { preset in
-                let selected = abs(mpv.subtitleScale - preset.scale) < 0.05
-                menuCheckRow(title: preset.label, isSelected: selected) {
-                    mpv.setSubtitleScale(preset.scale)
-                }
-                .focused($focusedKey, equals: "sub-size-\(preset.label)")
-            }
-        }
-        .focusSection()
-    }
-
-    private var subtitleDelaySubpage: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                Text("当前偏移")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(currentSubtitleDelayLabel)
-                    .font(.title3)
-                    .fontWeight(.bold)
-                    .monospacedDigit()
-                    .foregroundStyle(.white)
-            }
-
-            TVGlassContainer(spacing: 12) {
-                VStack(spacing: 12) {
-                    HStack(spacing: 12) {
+    private var subtitleSettingsSubpage: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            menuSection("字号") {
+                HStack(spacing: 12) {
+                    ForEach(SubtitleSizePreset.allCases) { preset in
+                        let selected = currentSubtitleSizePreset == preset
                         Button {
-                            adjustSubDelay(-0.1)
+                            mpv.setSubtitleScale(preset.scale)
                         } label: {
-                            Text("-0.1s")
+                            Text(preset.label)
                                 .font(.caption2)
-                                .fontWeight(.medium)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
                         }
-                        .tvGlassActionButtonStyle(prominent: false)
+                        .buttonStyle(TVFilterPillButtonStyle(selected: selected))
+                        .focused($focusedKey, equals: "sub-size-\(preset.rawValue)")
+                    }
+                }
+            }
 
+            menuSection("样式") {
+                HStack(spacing: 12) {
+                    ForEach(ASSRenderMode.allCases) { mode in
+                        let selected = mpv.assRenderMode == mode
                         Button {
-                            adjustSubDelay(0.1)
+                            mpv.setASSRenderMode(mode)
                         } label: {
-                            Text("+0.1s")
+                            Text(mode.label)
                                 .font(.caption2)
-                                .fontWeight(.medium)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
                         }
-                        .tvGlassActionButtonStyle(prominent: false)
+                        .buttonStyle(TVFilterPillButtonStyle(selected: selected))
+                        .focused($focusedKey, equals: "sub-style-\(mode.id)")
+                    }
+                }
+            }
+
+            menuSection("时间同步（\(currentSubtitleDelayLabel)）") {
+                VStack(spacing: 10) {
+                    HStack(spacing: 10) {
+                        Button { adjustSubDelay(-0.5) } label: {
+                            Text("-0.5s").font(.caption2).monospacedDigit().frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(TVFilterPillButtonStyle(selected: false))
+
+                        Button { adjustSubDelay(-0.1) } label: {
+                            Text("-0.1s").font(.caption2).monospacedDigit().frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(TVFilterPillButtonStyle(selected: false))
+
+                        Button { adjustSubDelay(-mpv.subtitleDelay) } label: {
+                            Text("重置").font(.caption2).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(TVFilterPillButtonStyle(selected: abs(mpv.subtitleDelay) < 0.05))
                     }
 
-                    HStack(spacing: 12) {
-                        Button {
-                            adjustSubDelay(-0.5)
-                        } label: {
-                            Text("-0.5s")
-                                .font(.caption2)
-                                .fontWeight(.medium)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .frame(maxWidth: .infinity)
+                    HStack(spacing: 10) {
+                        Button { adjustSubDelay(0.1) } label: {
+                            Text("+0.1s").font(.caption2).monospacedDigit().frame(maxWidth: .infinity)
                         }
-                        .tvGlassActionButtonStyle(prominent: false)
+                        .buttonStyle(TVFilterPillButtonStyle(selected: false))
 
-                        Button {
-                            adjustSubDelay(0.5)
-                        } label: {
-                            Text("+0.5s")
-                                .font(.caption2)
-                                .fontWeight(.medium)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .frame(maxWidth: .infinity)
+                        Button { adjustSubDelay(0.5) } label: {
+                            Text("+0.5s").font(.caption2).monospacedDigit().frame(maxWidth: .infinity)
                         }
-                        .tvGlassActionButtonStyle(prominent: false)
+                        .buttonStyle(TVFilterPillButtonStyle(selected: false))
                     }
-
-                    Button {
-                        adjustSubDelay(-mpv.subtitleDelay)
-                    } label: {
-                        Text("重置偏移")
-                            .font(.caption2)
-                            .fontWeight(.semibold)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .tvSelectablePillStyle(selected: abs(mpv.subtitleDelay) >= 0.01)
-                    .focused($focusedKey, equals: "sub-delay-reset")
                 }
             }
         }
         .focusSection()
     }
 
-    private var subtitleStyleSubpage: some View {
-        VStack(spacing: 10) {
-            ForEach(ASSRenderMode.allCases) { mode in
-                let selected = mpv.assRenderMode == mode
-                menuCheckRow(title: mode.label, isSelected: selected) {
-                    mpv.setASSRenderMode(mode)
-                }
-                .focused($focusedKey, equals: "sub-style-\(mode.id)")
-            }
-        }
-        .focusSection()
-    }
-
-    // MARK: More Menu (Level 1 Root -> Level 2 Subpages)
+    // MARK: Slimmed More Menu (Max 5 Clean Items)
 
     private var moreRootMenuContent: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
+            if mpv.audioTracks.count > 1 {
+                menuNavigationRow(
+                    title: "音轨",
+                    value: currentAudioSummary,
+                    systemImage: "waveform"
+                ) {
+                    returnFocusKey = "root-more-audio"
+                    subpage = .audioTracks
+                }
+                .focused($focusedKey, equals: "root-more-audio")
+            }
+
+            if availableSources.count > 1 {
+                menuNavigationRow(
+                    title: "切换版本",
+                    value: currentSourceSummary,
+                    systemImage: "film.stack"
+                ) {
+                    returnFocusKey = "root-more-sources"
+                    subpage = .mediaSources
+                }
+                .focused($focusedKey, equals: "root-more-sources")
+            }
+
             if !chapters.isEmpty {
                 menuNavigationRow(title: "章节", value: "\(chapters.count) 章", systemImage: "list.bullet") {
                     returnFocusKey = "root-more-chapters"
@@ -1207,16 +1166,6 @@ struct TVPlayerFloatingMenuCard: View {
                 }
                 .focused($focusedKey, equals: "root-more-chapters")
             }
-
-            menuNavigationRow(
-                title: "音轨",
-                value: currentAudioSummary,
-                systemImage: "waveform"
-            ) {
-                returnFocusKey = "root-more-audio"
-                subpage = .audioTracks
-            }
-            .focused($focusedKey, equals: "root-more-audio")
 
             menuValueToggleRow(
                 title: "画面比例",
@@ -1227,15 +1176,27 @@ struct TVPlayerFloatingMenuCard: View {
             }
             .focused($focusedKey, equals: "root-more-aspect")
 
-            menuNavigationRow(
-                title: "播放与解码",
-                value: currentEngineSummary,
-                systemImage: "cpu"
+            menuValueToggleRow(
+                title: "右上角播放信息",
+                value: showPlaybackStats ? "显示" : "隐藏",
+                systemImage: "info.circle"
             ) {
-                returnFocusKey = "root-more-engine"
-                subpage = .playbackEngine
+                showPlaybackStats.toggle()
             }
-            .focused($focusedKey, equals: "root-more-engine")
+            .focused($focusedKey, equals: "root-more-stats")
+        }
+        .focusSection()
+    }
+
+    private var mediaSourcesSubpage: some View {
+        VStack(spacing: 8) {
+            ForEach(availableSources) { src in
+                let isSelected = src.Id == selectedMediaSourceId
+                menuCheckRow(title: src.displayLabel, isSelected: isSelected) {
+                    onSelectMediaSource(src.Id)
+                }
+                .focused($focusedKey, equals: "source-\(src.Id)")
+            }
         }
         .focusSection()
     }
@@ -1284,87 +1245,6 @@ struct TVPlayerFloatingMenuCard: View {
             }
         }
         .focusSection()
-    }
-
-    private var playbackEngineSubpage: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            menuSection("播放引擎") {
-                TVGlassContainer(spacing: 12) {
-                    HStack(spacing: 12) {
-                        Button {
-                            onSwitchEngine(false)
-                        } label: {
-                            Text("MPV")
-                                .font(.caption2)
-                                .fontWeight(!useNativeAVKit ? .bold : .medium)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .tvSelectablePillStyle(selected: !useNativeAVKit)
-                        .focused($focusedKey, equals: "engine-mpv")
-
-                        Button {
-                            onSwitchEngine(true)
-                        } label: {
-                            Text("AVPlayer")
-                                .font(.caption2)
-                                .fontWeight(useNativeAVKit ? .bold : .medium)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .tvSelectablePillStyle(selected: useNativeAVKit)
-                        .focused($focusedKey, equals: "engine-av")
-                    }
-                }
-            }
-
-            if !useNativeAVKit {
-                menuSection("渲染管线") {
-                    TVGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                            ForEach(TVMPVRenderBackend.allCases) { backend in
-                                let selected = mpv.renderBackend == backend
-                                Button {
-                                    onSwitchRenderBackend(backend)
-                                } label: {
-                                    Text(backend.label)
-                                        .font(.caption2)
-                                        .fontWeight(selected ? .bold : .medium)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.8)
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .tvSelectablePillStyle(selected: selected)
-                            }
-                        }
-                    }
-                }
-
-                menuSection("缓冲大小") {
-                    TVGlassContainer(spacing: 12) {
-                        HStack(spacing: 12) {
-                            ForEach(PlaybackBufferProfile.allCases) { profile in
-                                let selected = mpv.bufferProfile == profile
-                                Button {
-                                    mpv.setBufferProfile(profile)
-                                } label: {
-                                    Text(profile.label)
-                                        .font(.caption2)
-                                        .fontWeight(selected ? .bold : .medium)
-                                        .monospacedDigit()
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.75)
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .tvSelectablePillStyle(selected: selected)
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     @ViewBuilder
@@ -1611,6 +1491,7 @@ struct TVOnlineSubtitleSheet: View {
                 }
             }
             .navigationTitle("在线字幕")
+            .tvCinemaBackdrop()
             .task {
                 await runSearch()
             }

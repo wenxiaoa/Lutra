@@ -65,6 +65,9 @@ struct LibraryGridView: View {
     @ViewState private var isLoadingMore = false
     @ViewState private var queryGeneration: UInt64 = 0
     @ViewState private var nextPageTask: Task<Void, Never>? = nil
+    @ViewState private var hoveredWatchedFilter: WatchedStatusFilter? = nil
+    @ViewState private var isGenreHovered: Bool = false
+    @ViewState private var isSortHovered: Bool = false
 
     private let pageSize = 36
 
@@ -106,17 +109,22 @@ struct LibraryGridView: View {
                         HStack(spacing: 4) {
                             ForEach(WatchedStatusFilter.allCases) { wf in
                                 let active = (watchedFilter == wf)
+                                let hovered = (hoveredWatchedFilter == wf)
                                 Button {
                                     watchedFilter = wf
                                 } label: {
                                     Text(wf.rawValue)
                                         .font(.system(size: 12, weight: active ? .bold : .medium))
-                                        .foregroundStyle(active ? .black : .white.opacity(0.84))
+                                        .foregroundStyle(active ? .black : .white.opacity(hovered ? 1.0 : 0.82))
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 6.5)
-                                        .background(active ? Color.white.opacity(0.95) : Color.clear, in: Capsule())
+                                        .background(active ? Color.white.opacity(0.95) : (hovered ? Color.white.opacity(0.10) : Color.clear), in: Capsule())
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
+                                .onHover { inside in
+                                    if inside { hoveredWatchedFilter = wf } else if hoveredWatchedFilter == wf { hoveredWatchedFilter = nil }
+                                }
                             }
                         }
                         .padding(3.5)
@@ -136,15 +144,15 @@ struct LibraryGridView: View {
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 9, weight: .bold))
                             }
-                            .foregroundStyle(.white.opacity(genres.isEmpty ? 0.45 : 0.92))
+                            .foregroundStyle(.white.opacity(genres.isEmpty ? 0.45 : (isGenreHovered ? 1.0 : 0.90)))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(
                                 Capsule()
-                                    .fill(Color.white.opacity(0.06))
-                                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                                    .fill(Color.white.opacity(!genres.isEmpty && isGenreHovered ? 0.12 : 0.06))
+                                    .overlay(Capsule().strokeBorder(Color.white.opacity(!genres.isEmpty && isGenreHovered ? 0.24 : 0.14), lineWidth: 0.8))
                             )
-                            .appKitPopUpMenu(direction: .below, isEnabled: !genres.isEmpty) { builder in
+                            .appKitPopUpMenu(direction: .below, isEnabled: !genres.isEmpty, onHoverChanged: { isGenreHovered = $0 }) { builder in
                                 builder.addItem(
                                     title: "全部类型",
                                     checked: selectedGenre.isEmpty
@@ -174,15 +182,15 @@ struct LibraryGridView: View {
                             Image(systemName: "chevron.down")
                                 .font(.system(size: 9, weight: .bold))
                         }
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(isSortHovered ? 1.0 : 0.90))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(
                             Capsule()
-                                .fill(Color.white.opacity(0.06))
-                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8))
+                                .fill(Color.white.opacity(isSortHovered ? 0.12 : 0.06))
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(isSortHovered ? 0.24 : 0.14), lineWidth: 0.8))
                         )
-                        .appKitPopUpMenu(direction: .below) { builder in
+                        .appKitPopUpMenu(direction: .below, onHoverChanged: { isSortHovered = $0 }) { builder in
                             for opt in LibrarySortOption.allCases {
                                 builder.addItem(
                                     title: opt.label,

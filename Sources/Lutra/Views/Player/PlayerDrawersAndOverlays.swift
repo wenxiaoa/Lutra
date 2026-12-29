@@ -107,6 +107,9 @@ struct EpisodeQuickDrawer: View {
     let onSelectEpisode: (EmbyItem) -> Void
     let onClose: () -> Void
 
+    @ViewState private var isCloseHovered: Bool = false
+    @ViewState private var hoveredEpisodeId: String? = nil
+
     private var isMovieCollection: Bool {
         episodes.first?.isMovie == true
     }
@@ -121,10 +124,12 @@ struct EpisodeQuickDrawer: View {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.white.opacity(isCloseHovered ? 1.0 : 0.65))
                         .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(isCloseHovered ? 0.16 : 0.08)))
                 }
                 .buttonStyle(.plain)
+                .onHover { isCloseHovered = $0 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
@@ -134,6 +139,7 @@ struct EpisodeQuickDrawer: View {
                     LazyVStack(spacing: 8) {
                         ForEach(episodes) { ep in
                             let isPlaying = (ep.Id == currentEpisodeId)
+                            let isHovered = (hoveredEpisodeId == ep.Id)
                             let effPlayed = emby.isEffectivelyPlayed(ep)
                             Button {
                                 onSelectEpisode(ep)
@@ -182,11 +188,14 @@ struct EpisodeQuickDrawer: View {
                                 .padding(8)
                                 .background(
                                     RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                        .fill(isPlaying ? Color.white.opacity(0.16) : Color.white.opacity(0.03))
+                                        .fill(isPlaying ? Color.white.opacity(0.16) : Color.white.opacity(isHovered ? 0.10 : 0.03))
                                 )
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .onHover { inside in
+                                if inside { hoveredEpisodeId = ep.Id } else if hoveredEpisodeId == ep.Id { hoveredEpisodeId = nil }
+                            }
                             .id(ep.Id)
                         }
                     }

@@ -29,11 +29,9 @@ enum TVMPVRenderBackend: String, CaseIterable, Identifiable {
     }
 
     static var current: TVMPVRenderBackend {
-        get {
-            TVMPVRenderBackend(rawValue: UserDefaults.standard.string(forKey: "lutra_tv_mpv_vo_v2") ?? "") ?? .gpu
-        }
+        get { .gpu }
         set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: "lutra_tv_mpv_vo_v2")
+            UserDefaults.standard.set(TVMPVRenderBackend.gpu.rawValue, forKey: "lutra_tv_mpv_vo_v2")
         }
     }
 }
@@ -801,7 +799,7 @@ final class TVMPVPlayerController: ObservableObject {
     @Published var isReady: Bool = false
     @Published var playbackSpeed: Double = 1.0
     @Published var subtitleDelay: Double = 0.0
-    @Published var subtitleScale: Double = 1.0
+    @Published var subtitleScale: Double = SubtitleSizePreset.defaultPreset.scale
     @Published var audioTracks: [MPVTrackItem] = []
     @Published var subtitleTracks: [MPVTrackItem] = []
     @Published var selectedSubtitleId: Int = 0
@@ -842,8 +840,7 @@ final class TVMPVPlayerController: ObservableObject {
     private var isTelemetryVisible: Bool = true
 
     init() {
-        let savedScale = UserDefaults.standard.object(forKey: "lutra_tv_sub_scale") as? Double ?? 1.0
-        self.subtitleScale = min(max(savedScale, 0.6), 2.0)
+        self.subtitleScale = SubtitleSizePreset.current.scale
 
         core.onEvent = { [weak self] generation, event in
             Task { @MainActor in
@@ -1127,9 +1124,11 @@ final class TVMPVPlayerController: ObservableObject {
     }
 
     func setSubtitleScale(_ scale: Double) {
-        let clamped = min(max(scale, 0.6), 2.0)
-        subtitleScale = clamped
-        UserDefaults.standard.set(clamped, forKey: "lutra_tv_sub_scale")
+        let resolved = SubtitleSizePreset.resolved(fromStoredScale: scale)
+        subtitleScale = resolved.scale
+        SubtitleSizePreset.current = resolved
+        core.setDoubleProperty("sub-scale", resolved.scale)
+        core.refreshSubtitleSnapshot()
     }
 
     func setASSRenderMode(_ mode: ASSRenderMode) {

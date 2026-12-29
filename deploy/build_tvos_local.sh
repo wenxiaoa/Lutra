@@ -8,7 +8,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TVOS_DIR="$REPO_ROOT/tvOS"
 OUT_DIR="$HOME/Downloads/LutraTV-IPA"
 FILE_VERSION="$(grep -E '^LUTRA_VERSION=' "$REPO_ROOT/VERSION" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
-VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.2}}"
+VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.3}}"
 IPA_NAME="LutraTV-${VERSION}-tvOS.ipa"
 IPA_PATH="$OUT_DIR/$IPA_NAME"
 CLEAN_BUILD=0

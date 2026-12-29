@@ -32,6 +32,8 @@ struct AppleTVFloatingControlPod: View {
     let onPickLocalSubtitle: () -> Void
     let onShowSubtitleToast: (String) -> Void
 
+    @ViewState private var hoveredControl: String? = nil
+
     private var uiScale: CGFloat {
         min(max(podWidth / 640.0, 0.78), 1.14)
     }
@@ -74,10 +76,14 @@ struct AppleTVFloatingControlPod: View {
                         } label: {
                             Image(systemName: speakerIconName)
                                 .font(.system(size: round(13.5 * uiScale), weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 20, height: 24)
+                                .foregroundStyle(.white.opacity(hoveredControl == "mute" ? 1.0 : 0.84))
+                                .frame(width: 24, height: 26)
+                                .background(Circle().fill(hoveredControl == "mute" ? Color.white.opacity(0.14) : Color.clear))
                         }
                         .buttonStyle(.plain)
+                        .onHover { inside in
+                            if inside { hoveredControl = "mute" } else if hoveredControl == "mute" { hoveredControl = nil }
+                        }
                         .help("静音切换 (M)")
 
                         if podWidth >= 470 {
@@ -99,17 +105,20 @@ struct AppleTVFloatingControlPod: View {
                     // Right Wing: Pure Native AppKit NSMenu Controls (Zero Submenu Flicker During Live Playback!)
                     HStack(spacing: podWidth < 470 ? 6 : 9) {
                         let isCustomSpeed = abs(activeSpeed - 1.0) > 0.01
+                        let isSpeedHovered = (hoveredControl == "speed")
                         Text(Self.formatSpeed(activeSpeed))
                             .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundStyle(isCustomSpeed ? .black : .white.opacity(0.88))
+                            .foregroundStyle(isCustomSpeed ? .black : .white.opacity(isSpeedHovered ? 1.0 : 0.88))
                             .padding(.horizontal, 8.5)
                             .padding(.vertical, 4)
                             .background(
-                                isCustomSpeed ? Color.white.opacity(0.95) : Color.white.opacity(0.10),
+                                isCustomSpeed ? Color.white.opacity(isSpeedHovered ? 1.0 : 0.95) : Color.white.opacity(isSpeedHovered ? 0.20 : 0.10),
                                 in: Capsule()
                             )
                             .overlay {
-                                NativeAppKitMenuHitTarget(tooltip: "播放倍速") { builder in
+                                NativeAppKitMenuHitTarget(tooltip: "播放倍速", onHoverChanged: { inside in
+                                    if inside { hoveredControl = "speed" } else if hoveredControl == "speed" { hoveredControl = nil }
+                                }) { builder in
                                     for spd in [2.0, 1.75, 1.5, 1.25, 1.0] {
                                         builder.addItem(
                                             title: Self.formatSpeed(spd),
@@ -127,16 +136,18 @@ struct AppleTVFloatingControlPod: View {
                                 }
                             }
 
+                        let isSubsHovered = (hoveredControl == "subtitles")
                         Image(systemName: controller.selectedSubtitleId > 0 ? "captions.bubble.fill" : "captions.bubble")
                             .font(.system(size: 15.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(controller.selectedSubtitleId > 0 ? 0.96 : 0.78))
+                            .foregroundStyle(.white.opacity(isSubsHovered ? 1.0 : (controller.selectedSubtitleId > 0 ? 0.96 : 0.78)))
                             .frame(width: 28, height: 28)
+                            .background(Circle().fill(isSubsHovered ? Color.white.opacity(0.14) : Color.clear))
                             .overlay {
-                                NativeAppKitMenuHitTarget(tooltip: "音轨与字幕 (C 切换字幕)") { builder in
-                                    builder.addHeader("音轨")
-                                    if controller.audioTracks.isEmpty {
-                                        builder.addDisabledItem("默认音轨")
-                                    } else {
+                                NativeAppKitMenuHitTarget(tooltip: "字幕与音轨 (C 切换字幕)", onHoverChanged: { inside in
+                                    if inside { hoveredControl = "subtitles" } else if hoveredControl == "subtitles" { hoveredControl = nil }
+                                }) { builder in
+                                    if controller.audioTracks.count > 1 {
+                                        builder.addHeader("音轨")
                                         for track in controller.audioTracks {
                                             builder.addItem(
                                                 title: track.displayLabel,
@@ -151,9 +162,9 @@ struct AppleTVFloatingControlPod: View {
                                                 }
                                             }
                                         }
+                                        builder.addSeparator()
                                     }
 
-                                    builder.addSeparator()
                                     builder.addHeader("字幕")
                                     builder.addItem(
                                         title: "关闭",
@@ -199,10 +210,49 @@ struct AppleTVFloatingControlPod: View {
                                         onUserInteract()
                                         onPickLocalSubtitle()
                                     }
+                                    builder.addSubmenu(title: "字幕设置", symbolName: "slider.horizontal.3") { sub in
+                                        sub.addHeader("字号")
+                                        let activePreset = SubtitleSizePreset.resolved(fromStoredScale: controller.subtitleScale)
+                                        for preset in SubtitleSizePreset.allCases {
+                                            sub.addItem(
+                                                title: preset.label,
+                                                checked: activePreset == preset
+                                            ) {
+                                                onUserInteract()
+                                                controller.setSubtitleScale(preset.scale)
+                                            }
+                                        }
+
+                                        sub.addSeparator()
+                                        sub.addHeader("ASS 样式")
+                                        for mode in ASSRenderMode.allCases {
+                                            sub.addItem(
+                                                title: mode.menuTitle,
+                                                checked: controller.assRenderMode == mode
+                                            ) {
+                                                onUserInteract()
+                                                controller.setASSRenderMode(mode)
+                                            }
+                                        }
+
+                                        sub.addSeparator()
+                                        sub.addHeader("时间同步 (\(String(format: "%+.1fs", controller.subtitleDelay)))")
+                                        sub.addItem(title: "提前 0.5 秒 (-0.5s)") { controller.adjustSubtitleDelay(by: -0.5) }
+                                        sub.addItem(title: "提前 0.1 秒 (-0.1s)") { controller.adjustSubtitleDelay(by: -0.1) }
+                                        sub.addItem(
+                                            title: "重置 (0.0s)",
+                                            checked: abs(controller.subtitleDelay) < 0.05
+                                        ) {
+                                            controller.adjustSubtitleDelay(by: 0)
+                                        }
+                                        sub.addItem(title: "延后 0.1 秒 (+0.1s)") { controller.adjustSubtitleDelay(by: 0.1) }
+                                        sub.addItem(title: "延后 0.5 秒 (+0.5s)") { controller.adjustSubtitleDelay(by: 0.5) }
+                                    }
                                 }
                             }
 
                         if hasEpisodeList {
+                            let isEpHovered = (hoveredControl == "episodes")
                             Button {
                                 onUserInteract()
                                 withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
@@ -211,33 +261,46 @@ struct AppleTVFloatingControlPod: View {
                             } label: {
                                 Image(systemName: showEpisodeDrawer ? "rectangle.stack.fill" : "rectangle.stack")
                                     .font(.system(size: 15, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(showEpisodeDrawer ? 1.0 : 0.80))
+                                    .foregroundStyle(.white.opacity(isEpHovered || showEpisodeDrawer ? 1.0 : 0.80))
                                     .frame(width: 28, height: 28)
+                                    .background(Circle().fill(isEpHovered ? Color.white.opacity(0.14) : Color.clear))
                             }
                             .buttonStyle(.plain)
+                            .onHover { inside in
+                                if inside { hoveredControl = "episodes" } else if hoveredControl == "episodes" { hoveredControl = nil }
+                            }
                             .help(isMovieCollectionQueue ? "系列合集" : "同季选集")
                         }
 
+                        let isPipHovered = (hoveredControl == "pip")
                         Button {
                             onUserInteract()
                             onToggleMiniPlayer()
                         } label: {
                             Image(systemName: isMiniPlayer ? "pip.exit" : "pip.enter")
                                 .font(.system(size: 14.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(isMiniPlayer ? 1.0 : 0.80))
-                                .frame(width: 26, height: 28)
+                                .foregroundStyle(.white.opacity(isPipHovered || isMiniPlayer ? 1.0 : 0.80))
+                                .frame(width: 28, height: 28)
+                                .background(Circle().fill(isPipHovered ? Color.white.opacity(0.14) : Color.clear))
                         }
                         .buttonStyle(.plain)
+                        .onHover { inside in
+                            if inside { hoveredControl = "pip" } else if hoveredControl == "pip" { hoveredControl = nil }
+                        }
                         .help(isMiniPlayer ? "退出置顶小窗 (P)" : "置顶悬浮小窗 (P)")
 
+                        let isMoreHovered = (hoveredControl == "more")
                         Image(systemName: "ellipsis.circle")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.84))
+                            .foregroundStyle(.white.opacity(isMoreHovered ? 1.0 : 0.84))
                             .frame(width: 28, height: 28)
+                            .background(Circle().fill(isMoreHovered ? Color.white.opacity(0.14) : Color.clear))
                             .overlay {
-                                NativeAppKitMenuHitTarget(tooltip: "更多选项") { builder in
-                                    if !availableSources.isEmpty {
-                                        builder.addSubmenu(title: "视频源", symbolName: "film.stack") { sub in
+                                NativeAppKitMenuHitTarget(tooltip: "更多选项", onHoverChanged: { inside in
+                                    if inside { hoveredControl = "more" } else if hoveredControl == "more" { hoveredControl = nil }
+                                }) { builder in
+                                    if availableSources.count > 1 {
+                                        builder.addSubmenu(title: "切换版本", symbolName: "film.stack") { sub in
                                             for src in availableSources {
                                                 sub.addItem(
                                                     title: src.displayLabel,
@@ -253,71 +316,37 @@ struct AppleTVFloatingControlPod: View {
                                                 }
                                             }
                                         }
-                                        builder.addSeparator()
                                     }
 
-                                    builder.addSubmenu(title: "字幕外观与同步", symbolName: "captions.bubble") { sub in
-                                        sub.addItem(
-                                            title: "在线搜索字幕...",
-                                            symbolName: "magnifyingglass"
-                                        ) {
-                                            onUserInteract()
-                                            onOpenOnlineSubtitleSearch()
-                                        }
-                                        sub.addSeparator()
-                                        sub.addHeader("ASS 样式")
-                                        for mode in ASSRenderMode.allCases {
-                                            sub.addItem(
-                                                title: mode.menuTitle,
-                                                checked: controller.assRenderMode == mode
-                                            ) {
-                                                onUserInteract()
-                                                controller.setASSRenderMode(mode)
+                                    if !controller.chapters.isEmpty {
+                                        builder.addSubmenu(title: "章节", symbolName: "list.bullet.indent") { sub in
+                                            for ch in controller.chapters {
+                                                sub.addItem(
+                                                    title: "\(CinemaPlayerView.formatTime(ch.timeSeconds)) · \(ch.title)"
+                                                ) {
+                                                    onUserInteract()
+                                                    controller.seekAbsolute(to: ch.timeSeconds)
+                                                }
                                             }
                                         }
+                                    }
 
-                                        sub.addSeparator()
-                                        sub.addHeader("字幕字号")
-                                        for (label, scale) in [("紧凑", 0.82), ("标准", 1.0), ("大号", 1.22), ("特大", 1.45)] {
-                                            sub.addItem(
-                                                title: label,
-                                                checked: abs(controller.subtitleScale - scale) < 0.05
-                                            ) {
-                                                onUserInteract()
-                                                controller.setSubtitleScale(scale)
-                                            }
-                                        }
-
-                                        sub.addSeparator()
-                                        sub.addHeader("平时贴底高度")
-                                        for (label, liftPt) in [("贴底默认", 0.0), ("微距抬升", 16.0), ("适中偏上", 34.0)] {
-                                            sub.addItem(
-                                                title: label,
-                                                checked: abs(controller.subtitleExtraLiftPt - liftPt) < 1.5
-                                            ) {
-                                                onUserInteract()
-                                                controller.setSubtitleIdleLift(liftPt)
-                                            }
-                                        }
-
-                                        sub.addSeparator()
-                                        sub.addHeader("时间轴微调 (\(String(format: "%+.1fs", controller.subtitleDelay)))")
-                                        sub.addItem(title: "提前 0.5 秒 (-0.5s)") { controller.adjustSubtitleDelay(by: -0.5) }
-                                        sub.addItem(title: "提前 0.1 秒 (-0.1s)") { controller.adjustSubtitleDelay(by: -0.1) }
-                                        sub.addItem(title: "重置同步 (0.0s)") { controller.adjustSubtitleDelay(by: 0) }
-                                        sub.addItem(title: "延后 0.1 秒 (+0.1s)") { controller.adjustSubtitleDelay(by: 0.1) }
-                                        sub.addItem(title: "延后 0.5 秒 (+0.5s)") { controller.adjustSubtitleDelay(by: 0.5) }
+                                    builder.addItem(
+                                        title: "画面铺满屏幕",
+                                        checked: controller.isCropToFill,
+                                        symbolName: "aspectratio"
+                                    ) {
+                                        onUserInteract()
+                                        controller.toggleCropToFill()
+                                        onShowSubtitleToast(controller.isCropToFill ? "画面比例：铺满屏幕" : "画面比例：原始比例")
                                     }
 
                                     if let seriesId {
                                         let curPos = controller.accuratePlaybackTime
-                                        let totalDur = timeline.duration > 0 ? timeline.duration : fallbackDuration
-                                        let remSec = max(totalDur - curPos, 0)
                                         let savedIntro = seriesProfile?.customIntroEndSeconds
-                                        let savedOutro = seriesProfile?.customOutroLeadSeconds
                                         let autoSkip = seriesProfile?.autoSkipIntro == true
 
-                                        builder.addSubmenu(title: "片头与片尾", symbolName: "forward.end") { sub in
+                                        builder.addSubmenu(title: "片头跳过", symbolName: "forward.end") { sub in
                                             sub.addItem(
                                                 title: "自动跳过本剧片头",
                                                 checked: autoSkip
@@ -329,17 +358,6 @@ struct AppleTVFloatingControlPod: View {
                                                 onShowSubtitleToast(!autoSkip ? "已开启本剧自动跳片头" : "已改为手动跳过片头")
                                             }
 
-                                            sub.addSeparator()
-                                            sub.addHeader("本剧片头时长")
-                                            sub.addItem(
-                                                title: "自动识别",
-                                                checked: savedIntro == nil
-                                            ) {
-                                                onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
-                                                    $0.customIntroEndSeconds = nil
-                                                }
-                                            }
                                             if curPos >= 10 && curPos <= 260 {
                                                 sub.addItem(
                                                     title: "设当前位置为片头结束 (\(CinemaPlayerView.formatTime(curPos)))",
@@ -353,118 +371,27 @@ struct AppleTVFloatingControlPod: View {
                                                     onShowSubtitleToast("已记下本剧片头结束：\(CinemaPlayerView.formatTime(pinned))")
                                                 }
                                             }
-                                            for sec in [60.0, 85.0, 90.0, 120.0] {
+
+                                            if savedIntro != nil {
                                                 sub.addItem(
-                                                    title: "固定 \(Int(sec)) 秒",
-                                                    checked: savedIntro.map { abs($0 - sec) < 1.5 } ?? false
+                                                    title: "恢复自动识别",
+                                                    symbolName: "arrow.counterclockwise"
                                                 ) {
                                                     onUserInteract()
                                                     SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
-                                                        $0.customIntroEndSeconds = sec
+                                                        $0.customIntroEndSeconds = nil
                                                     }
+                                                    onShowSubtitleToast("已恢复自动识别片头")
                                                 }
                                             }
-
-                                            sub.addSeparator()
-                                            sub.addHeader("片尾下一集提示")
-                                            sub.addItem(
-                                                title: "自动识别（默认 20 秒）",
-                                                checked: savedOutro == nil
-                                            ) {
-                                                onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
-                                                    $0.customOutroLeadSeconds = nil
-                                                }
-                                            }
-                                            if totalDur > 240 && remSec >= 15 && remSec <= 260 {
-                                                sub.addItem(
-                                                    title: "设当前位置为片尾起点 (剩余 \(CinemaPlayerView.formatTime(remSec)))",
-                                                    symbolName: "pin"
-                                                ) {
-                                                    onUserInteract()
-                                                    let pinnedLead = round(remSec)
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
-                                                        $0.customOutroLeadSeconds = pinnedLead
-                                                    }
-                                                    onShowSubtitleToast("已记下本剧片尾提前 \(Int(pinnedLead)) 秒切集")
-                                                }
-                                            }
-                                            for lead in [45.0, 60.0, 90.0, 120.0] {
-                                                sub.addItem(
-                                                    title: "剩余 \(Int(lead)) 秒",
-                                                    checked: savedOutro.map { abs($0 - lead) < 1.5 } ?? false
-                                                ) {
-                                                    onUserInteract()
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
-                                                        $0.customOutroLeadSeconds = lead
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if !controller.chapters.isEmpty {
-                                        builder.addSubmenu(title: "章节跳转", symbolName: "list.bullet.indent") { sub in
-                                            for ch in controller.chapters {
-                                                sub.addItem(
-                                                    title: "\(CinemaPlayerView.formatTime(ch.timeSeconds)) · \(ch.title)"
-                                                ) {
-                                                    onUserInteract()
-                                                    controller.seekAbsolute(to: ch.timeSeconds)
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    builder.addSubmenu(title: "网络缓冲档位", symbolName: "memorychip") { sub in
-                                        for profile in PlaybackBufferProfile.allCases {
-                                            sub.addItem(
-                                                title: profile.shortLabel,
-                                                checked: controller.bufferProfile == profile
-                                            ) {
-                                                onUserInteract()
-                                                controller.setBufferProfile(profile)
-                                                onShowSubtitleToast("已切换缓冲档位：\(profile.shortLabel)")
-                                            }
-                                        }
-                                    }
-
-                                    builder.addSubmenu(title: "音频同步", symbolName: "waveform") { sub in
-                                        sub.addHeader("当前偏移 \(String(format: "%+.2fs", controller.audioDelay))")
-                                        sub.addItem(title: "提前 0.25 秒 (-0.25s)") {
-                                            onUserInteract()
-                                            controller.adjustAudioDelay(by: -0.25)
-                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
-                                        }
-                                        sub.addItem(title: "提前 0.05 秒 (-0.05s)") {
-                                            onUserInteract()
-                                            controller.adjustAudioDelay(by: -0.05)
-                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
-                                        }
-                                        sub.addItem(
-                                            title: "重置为 0.00s",
-                                            checked: abs(controller.audioDelay) < 0.01
-                                        ) {
-                                            onUserInteract()
-                                            controller.adjustAudioDelay(by: 0)
-                                            onShowSubtitleToast("音频同步：+0.00s")
-                                        }
-                                        sub.addItem(title: "延后 0.05 秒 (+0.05s)") {
-                                            onUserInteract()
-                                            controller.adjustAudioDelay(by: 0.05)
-                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
-                                        }
-                                        sub.addItem(title: "延后 0.25 秒 (+0.25s)") {
-                                            onUserInteract()
-                                            controller.adjustAudioDelay(by: 0.25)
-                                            onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
                                         }
                                     }
 
                                     builder.addSeparator()
                                     builder.addItem(
-                                        title: showPlaybackStats ? "隐藏右上角播放信息" : "显示右上角播放信息",
-                                        checked: showPlaybackStats
+                                        title: "显示右上角播放信息",
+                                        checked: showPlaybackStats,
+                                        symbolName: "info.circle"
                                     ) {
                                         onUserInteract()
                                         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
@@ -477,16 +404,21 @@ struct AppleTVFloatingControlPod: View {
                 }
 
                 // Center Transport: Geometrically Locked at Dead-Center of Pod
-                HStack(spacing: round(26 * uiScale)) {
+                HStack(spacing: round(24 * uiScale)) {
                     Button {
                         onUserInteract()
                         controller.seekRelative(by: -10)
                     } label: {
                         Image(systemName: "gobackward.10")
                             .font(.system(size: round(18 * uiScale), weight: .medium))
-                            .foregroundStyle(.white.opacity(0.90))
+                            .foregroundStyle(.white.opacity(hoveredControl == "back10" ? 1.0 : 0.88))
+                            .frame(width: round(32 * uiScale), height: round(32 * uiScale))
+                            .background(Circle().fill(hoveredControl == "back10" ? Color.white.opacity(0.14) : Color.clear))
                     }
                     .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hoveredControl = "back10" } else if hoveredControl == "back10" { hoveredControl = nil }
+                    }
                     .help("快退 10 秒")
 
                     Button {
@@ -496,10 +428,14 @@ struct AppleTVFloatingControlPod: View {
                         Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: round(24 * uiScale), weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: round(34 * uiScale), height: round(30 * uiScale))
+                            .frame(width: round(38 * uiScale), height: round(34 * uiScale))
+                            .background(Circle().fill(hoveredControl == "playpause" ? Color.white.opacity(0.16) : Color.clear))
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hoveredControl = "playpause" } else if hoveredControl == "playpause" { hoveredControl = nil }
+                    }
                     .help(controller.isPlaying ? "暂停 (Space)" : "播放 (Space)")
 
                     Button {
@@ -508,9 +444,14 @@ struct AppleTVFloatingControlPod: View {
                     } label: {
                         Image(systemName: "goforward.10")
                             .font(.system(size: round(18 * uiScale), weight: .medium))
-                            .foregroundStyle(.white.opacity(0.90))
+                            .foregroundStyle(.white.opacity(hoveredControl == "fwd10" ? 1.0 : 0.88))
+                            .frame(width: round(32 * uiScale), height: round(32 * uiScale))
+                            .background(Circle().fill(hoveredControl == "fwd10" ? Color.white.opacity(0.14) : Color.clear))
                     }
                     .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside { hoveredControl = "fwd10" } else if hoveredControl == "fwd10" { hoveredControl = nil }
+                    }
                     .help("快进 10 秒")
                 }
             }

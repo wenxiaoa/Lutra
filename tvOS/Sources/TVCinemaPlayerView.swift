@@ -11,13 +11,10 @@ enum TVPlayerQuickMenu: String, Identifiable {
 }
 
 enum TVPlayerMenuSubpage: Equatable {
-    case subtitleTracks
-    case subtitleSize
-    case subtitleDelay
-    case subtitleStyle
+    case subtitleSettings
     case chapters
     case audioTracks
-    case playbackEngine
+    case mediaSources
 }
 
 struct TVCinemaPlayerView: View {
@@ -30,8 +27,10 @@ struct TVCinemaPlayerView: View {
     @StateObject private var subtitleService = OnlineSubtitleService.shared
 
     @State private var currentItem: EmbyItem
+    @State private var selectedMediaSourceId: String?
     @State private var activeStream: ResolvedPlaybackStream?
     @State private var useNativeAVKit: Bool
+    @State private var showPlaybackStats: Bool = UserDefaults.standard.object(forKey: "lutra_tv_show_playback_stats") as? Bool ?? true
     @State private var isResolvingStream = true
     @State private var resolveError: String?
     @State private var avError: String?
@@ -73,6 +72,7 @@ struct TVCinemaPlayerView: View {
         self.emby = emby
         self.onDismiss = onDismiss
         _currentItem = State(initialValue: request.item)
+        _selectedMediaSourceId = State(initialValue: request.mediaSourceId)
         _episodeQueue = State(initialValue: request.episodeQueue)
         _useNativeAVKit = State(initialValue: emby.enginePreference == .nativeAVKit)
     }
@@ -101,6 +101,13 @@ struct TVCinemaPlayerView: View {
             return raw
         }
         return currentItem.Name
+    }
+
+    private var availableSources: [EmbyMediaSource] {
+        if let pbSources = activeStream?.allMediaSources, !pbSources.isEmpty {
+            return pbSources
+        }
+        return currentItem.MediaSources ?? []
     }
 
     private var nextEpisode: EmbyItem? {
@@ -251,6 +258,7 @@ struct TVCinemaPlayerView: View {
                         showOSD: showOSD || activeMenu != nil,
                         isInteractive: isOSDInteractive && activeMenu == nil,
                         activeMenu: activeMenu,
+                        showPlaybackStats: showPlaybackStats,
                         onUserInteraction: {
                             revealOSDTemporarily(interactive: true)
                         },
@@ -273,12 +281,14 @@ struct TVCinemaPlayerView: View {
                             TVPlayerFloatingMenuCard(
                                 menu: menu,
                                 subpage: $activeMenuSubpage,
+                                showPlaybackStats: $showPlaybackStats,
                                 mpv: mpv,
                                 currentItem: currentItem,
                                 profileID: emby.activeProfileId,
                                 episodeQueue: episodeQueue,
                                 chapters: mpv.chapters,
-                                useNativeAVKit: useNativeAVKit,
+                                availableSources: availableSources,
+                                selectedMediaSourceId: selectedMediaSourceId ?? activeStream?.mediaSource?.Id,
                                 onDismiss: {
                                     activeMenuSubpage = nil
                                     activeMenu = nil
@@ -300,34 +310,18 @@ struct TVCinemaPlayerView: View {
                                     mpv.seek(to: ch.timeSeconds)
                                     revealOSDTemporarily(interactive: false)
                                 },
-                                onSwitchEngine: { targetNativeAVKit in
-                                    guard targetNativeAVKit != useNativeAVKit else { return }
+                                onSelectMediaSource: { sourceId in
                                     let preservedPos = PlayerSessionLifecycle.resolvedEngineSwitchPosition(
                                         capturedCurrentPosition: effectiveCurrentTime,
                                         fallbackResumeSeconds: currentItem.resumeSeconds,
-                                        startFromBeginning: currentItem.Id == request.item.Id && request.startFromBeginning
+                                        startFromBeginning: false
                                     )
                                     activeMenuSubpage = nil
                                     activeMenu = nil
                                     scheduleTransition(
                                         to: currentItem,
                                         startSeconds: preservedPos,
-                                        targetNativeAVKit: targetNativeAVKit
-                                    )
-                                },
-                                onSwitchRenderBackend: { backend in
-                                    guard backend != mpv.renderBackend else { return }
-                                    let preservedPos = PlayerSessionLifecycle.resolvedEngineSwitchPosition(
-                                        capturedCurrentPosition: effectiveCurrentTime,
-                                        fallbackResumeSeconds: currentItem.resumeSeconds,
-                                        startFromBeginning: currentItem.Id == request.item.Id && request.startFromBeginning
-                                    )
-                                    activeMenuSubpage = nil
-                                    activeMenu = nil
-                                    scheduleTransition(
-                                        to: currentItem,
-                                        startSeconds: preservedPos,
-                                        targetRenderBackend: backend
+                                        targetMediaSourceId: sourceId
                                     )
                                 }
                             )
@@ -456,6 +450,9 @@ struct TVCinemaPlayerView: View {
             }
         }
         .animation(.easeInOut(duration: 0.22), value: activeMenu)
+        .onChange(of: showPlaybackStats) { _, visible in
+            UserDefaults.standard.set(visible, forKey: "lutra_tv_show_playback_stats")
+        }
         .onChange(of: showOSD) { _, visible in
             mpv.setTelemetryVisible(visible)
             if !visible {
@@ -559,7 +556,8 @@ struct TVCinemaPlayerView: View {
         to targetItem: EmbyItem,
         startSeconds: Double,
         targetNativeAVKit: Bool? = nil,
-        targetRenderBackend: TVMPVRenderBackend? = nil
+        targetRenderBackend: TVMPVRenderBackend? = nil,
+        targetMediaSourceId: String? = nil
     ) {
         transitionTask?.cancel()
         transitionTask = Task {
@@ -567,7 +565,8 @@ struct TVCinemaPlayerView: View {
                 to: targetItem,
                 startSeconds: startSeconds,
                 targetNativeAVKit: targetNativeAVKit,
-                targetRenderBackend: targetRenderBackend
+                targetRenderBackend: targetRenderBackend,
+                targetMediaSourceId: targetMediaSourceId
             )
         }
     }
@@ -576,7 +575,8 @@ struct TVCinemaPlayerView: View {
         to targetItem: EmbyItem,
         startSeconds: Double,
         targetNativeAVKit: Bool? = nil,
-        targetRenderBackend: TVMPVRenderBackend? = nil
+        targetRenderBackend: TVMPVRenderBackend? = nil,
+        targetMediaSourceId: String? = nil
     ) async {
         countdownTask?.cancel()
         nextEpisodeCountdown = nil
@@ -608,6 +608,11 @@ struct TVCinemaPlayerView: View {
         resolveError = nil
         avError = nil
 
+        if let targetMediaSourceId {
+            selectedMediaSourceId = targetMediaSourceId
+        } else if targetItem.Id != currentItem.Id {
+            selectedMediaSourceId = nil
+        }
         if let targetNativeAVKit {
             useNativeAVKit = targetNativeAVKit
         }
@@ -660,7 +665,7 @@ struct TVCinemaPlayerView: View {
             }
         }
 
-        let preferredSource = targetItem.Id == request.item.Id ? request.mediaSourceId : nil
+        let preferredSource = selectedMediaSourceId ?? (targetItem.Id == request.item.Id ? request.mediaSourceId : nil)
         let useUniversal = !useNativeAVKit
         let resolved: ResolvedPlaybackStream?
         if !isReconnect,
