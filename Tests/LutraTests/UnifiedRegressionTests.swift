@@ -1,0 +1,519 @@
+import Compression
+import Foundation
+import XCTest
+@testable import Lutra
+
+@MainActor
+final class UnifiedRegressionTests: XCTestCase {
+    private var sandbox: IsolatedTestSandbox!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        sandbox = try IsolatedTestSandbox(name: "unified")
+        OrderedMockURLProtocol.reset()
+        DiagnosticsLogger.shared.resetForTesting()
+    }
+
+    override func tearDown() async throws {
+        OrderedMockURLProtocol.reset()
+        DiagnosticsLogger.shared.resetForTesting()
+        sandbox?.cleanup()
+        sandbox = nil
+        try await super.tearDown()
+    }
+
+    private func makeProfile(
+        id: String = "prof-1",
+        name: String = "Test Server",
+        host: String = "media.example.invalid",
+        userId: String = "u1"
+    ) -> SavedServerProfile {
+        let base = "https://\(host)"
+        return SavedServerProfile(
+            id: id,
+            name: name,
+            primaryURL: base,
+            backupURLs: [],
+            activeURL: base,
+            apiPrefix: "/emby",
+            userId: userId,
+            username: "tester",
+            accessToken: "",
+            lastConnectedAt: Date()
+        )
+    }
+
+    private func seedActiveService(profile: SavedServerProfile? = nil, token: String = "synthetic") throws -> EmbyService {
+        let p = profile ?? makeProfile()
+        sandbox.credentialStore.seedToken(token, for: p.id)
+        sandbox.defaults.set(try JSONEncoder().encode([p]), forKey: "emby_saved_profiles_v1")
+        sandbox.defaults.set(p.id, forKey: "emby_active_profile_id")
+        return sandbox.makeEmbyService(protocolClasses: [OrderedMockURLProtocol.self], autoRestore: true)
+    }
+
+    private func decodeItem(_ json: String) throws -> EmbyItem {
+        try JSONDecoder().decode(EmbyItem.self, from: Data(json.utf8))
+    }
+
+    private static func makeZip(entries: [(name: String, content: Data, method: UInt16, externalAttrs: UInt32, flags: UInt16)]) -> Data {
+        var localParts = Data()
+        var centralParts = Data()
+
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            d.append(UInt8(v & 0xFF))
+            d.append(UInt8((v >> 8) & 0xFF))
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            d.append(UInt8(v & 0xFF))
+            d.append(UInt8((v >> 8) & 0xFF))
+            d.append(UInt8((v >> 16) & 0xFF))
+            d.append(UInt8((v >> 24) & 0xFF))
+        }
+        func deflateRaw(_ input: Data) -> Data {
+            let src = [UInt8](input)
+            var dst = [UInt8](repeating: 0, count: max(src.count + 128, 256))
+            let encoded = dst.withUnsafeMutableBytes { dstRaw in
+                src.withUnsafeBytes { srcRaw in
+                    compression_encode_buffer(
+                        dstRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        dstRaw.count,
+                        srcRaw.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        srcRaw.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+            }
+            return Data(dst.prefix(encoded))
+        }
+
+        for entry in entries {
+            let nameData = Data(entry.name.utf8)
+            let payload = entry.method == 8 ? deflateRaw(entry.content) : entry.content
+            let localOffset = UInt32(localParts.count)
+
+            appendU32(&localParts, 0x04034B50)
+            appendU16(&localParts, 20)
+            appendU16(&localParts, entry.flags)
+            appendU16(&localParts, entry.method)
+            appendU16(&localParts, 0)
+            appendU16(&localParts, 0)
+            appendU32(&localParts, 0)
+            appendU32(&localParts, UInt32(payload.count))
+            appendU32(&localParts, UInt32(entry.content.count))
+            appendU16(&localParts, UInt16(nameData.count))
+            appendU16(&localParts, 0)
+            localParts.append(nameData)
+            localParts.append(payload)
+
+            appendU32(&centralParts, 0x02014B50)
+            appendU16(&centralParts, 0x031E)
+            appendU16(&centralParts, 20)
+            appendU16(&centralParts, entry.flags)
+            appendU16(&centralParts, entry.method)
+            appendU16(&centralParts, 0)
+            appendU16(&centralParts, 0)
+            appendU32(&centralParts, 0)
+            appendU32(&centralParts, UInt32(payload.count))
+            appendU32(&centralParts, UInt32(entry.content.count))
+            appendU16(&centralParts, UInt16(nameData.count))
+            appendU16(&centralParts, 0)
+            appendU16(&centralParts, 0)
+            appendU16(&centralParts, 0)
+            appendU16(&centralParts, 0)
+            appendU32(&centralParts, entry.externalAttrs)
+            appendU32(&centralParts, localOffset)
+            centralParts.append(nameData)
+        }
+
+        let cdOffset = UInt32(localParts.count)
+        let cdSize = UInt32(centralParts.count)
+        var out = localParts
+        out.append(centralParts)
+        appendU32(&out, 0x06054B50)
+        appendU16(&out, 0)
+        appendU16(&out, 0)
+        appendU16(&out, UInt16(entries.count))
+        appendU16(&out, UInt16(entries.count))
+        appendU32(&out, cdSize)
+        appendU32(&out, cdOffset)
+        appendU16(&out, 0)
+        return out
+    }
+
+    // MARK: - 5 Verbatim M-testAudit Scenarios
+
+    func testAuditFavoriteRollbackAfterProgress() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"e","Name":"Test","Type":"Movie","RunTimeTicks":60000000000}"#)
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            _ = gate.wait(timeout: .now() + 2)
+            return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let action = Task { await svc.setFavorite(itemId: "e", favorite: true, itemSnapshot: item) }
+        for _ in 0..<200 {
+            if svc.favoriteItemIds.contains("e") { break }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertTrue(svc.favoriteItemIds.contains("e"))
+        svc.recordLocalPlaybackProgress(item: item, seconds: 120, knownDuration: 6000)
+        gate.signal()
+        let success = await action.value
+        XCTAssertFalse(success)
+        XCTAssertFalse(svc.favoriteItemIds.contains("e"), "HTTP 500 must restore not-favorite despite progress update")
+    }
+
+    func testAuditEmptyEpisodeListRejectedSeason() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let result = await svc.setSeasonPlayedResult(seasonId: "s", episodeIds: [], played: true)
+        XCTAssertTrue(result.isTotalFailure)
+        XCTAssertFalse(svc.playedItemIds.contains("s"), "Rejected empty season must not stay played")
+    }
+
+    func testAuditRejectedWholeSeasonRestoresResumeCard() async throws {
+        let service = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"ep","Name":"Test","Type":"Episode","RunTimeTicks":60000000000}"#)
+        service.recordLocalPlaybackProgress(item: item, seconds: 120, knownDuration: 6000)
+        XCTAssertEqual(service.resumeItems.map(\.Id), ["ep"])
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let result = await service.setSeasonPlayedResult(seasonId: "s", episodeIds: ["ep"], played: true)
+        XCTAssertTrue(result.isTotalFailure)
+        XCTAssertEqual(service.localPlaybackSnapshots["ep"]?.seconds, 120)
+        XCTAssertEqual(service.resumeItems.map(\.Id), ["ep"], "Failed season update must also restore the resume card offline")
+    }
+
+    func testAuditAcceptedEmptySeasonDoesNotReportTotalFailure() async throws {
+        let service = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let result = await service.setSeasonPlayedResult(seasonId: "s", episodeIds: [], played: true)
+        XCTAssertFalse(result.isTotalFailure, "A successful season request must not be reported as a total failure")
+    }
+
+    func testAuditNoWriteToPreviousSeasonAfterFailedSeasonSwitch() async throws {
+        let service = try seedActiveService()
+        let series = try decodeItem(#"{"Id":"series","Type":"Series","Name":"Series"}"#)
+        let season = try decodeItem(#"{"Id":"s2","Type":"Season","Name":"Season 2"}"#)
+        let oldEpisode = try decodeItem(#"{"Id":"s1e1","Type":"Episode","Name":"S1E1","SeasonId":"s1","ParentIndexNumber":1}"#)
+        var view = MediaDetailView(item: series, emby: service, onPlay: { _ in }, onOpenItem: { _ in })
+        OrderedMockURLProtocol.reset { req in
+            let code = req.url!.path.hasSuffix("/PlayedItems/s1e1") ? 204 : 500
+            return (HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        await view.testAuditMarkSeasonWithStaleList(seriesId: series.Id, season: season, previousEpisodes: [oldEpisode])
+        let writes = OrderedMockURLProtocol.snapshotRecordedRequests().filter {
+            $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/PlayedItems/s1e1") == true
+        }
+        XCTAssertEqual(writes.compactMap { $0.url?.path }, [], "Season 2 fallback must never write to Season 1")
+        XCTAssertFalse(service.playedItemIds.contains(oldEpisode.Id), "Season 1 must remain unchanged")
+    }
+
+    // MARK: - Unique M 1.3.2 & Stage 1 Regressions
+
+    func testClientIdentitySendsCineTV() {
+        let header = ClientIdentity.embyAuthorizationHeader(deviceId: "dev-123", token: "tok-abc")
+        XCTAssertTrue(header.contains("Client=\"CineTV\""))
+        XCTAssertTrue(header.contains("DeviceId=\"dev-123\""))
+        XCTAssertTrue(header.contains("Token=\"tok-abc\""))
+        XCTAssertTrue(ClientIdentity.userAgent.hasPrefix("Lutra/"))
+    }
+
+    func testVersionFileMatchesClientIdentityAndTVOSProjectYml() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        let versionContents = try String(contentsOf: repoRoot.appendingPathComponent("VERSION"), encoding: .utf8)
+        var values: [String: String] = [:]
+        for line in versionContents.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                values[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                    String(parts[1]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        XCTAssertEqual(values["LUTRA_VERSION"], ClientIdentity.fallbackVersion)
+        XCTAssertEqual(values["LUTRA_BUILD"], ClientIdentity.fallbackBuild)
+
+        let yml = try String(contentsOf: repoRoot.appendingPathComponent("tvOS/project.yml"), encoding: .utf8)
+        XCTAssertTrue(yml.contains("MARKETING_VERSION: \"\(ClientIdentity.fallbackVersion)\""))
+        XCTAssertTrue(yml.contains("CURRENT_PROJECT_VERSION: \"\(ClientIdentity.fallbackBuild)\""))
+    }
+
+    func testDiagnosticsLoggerSanitizesRoutesAndRedactsSecretsAndCapsBuffer() {
+        let logger = DiagnosticsLogger.shared
+        logger.resetForTesting()
+
+        let sanitizedRoute = DiagnosticsLogger.sanitizeRouteTemplate(
+            "https://example.invalid/emby/Users/abc123def456/Items/99887766/PlaybackInfo?api_key=TOPSECRET&UserId=UID"
+        )
+        XCTAssertEqual(sanitizedRoute, "/emby/Users/{id}/Items/{id}/PlaybackInfo")
+        XCTAssertFalse(sanitizedRoute.contains("TOPSECRET"))
+        XCTAssertFalse(sanitizedRoute.contains("abc123def456"))
+        XCTAssertFalse(sanitizedRoute.contains("99887766"))
+
+        XCTAssertEqual(DiagnosticsLogger.sanitizeRouteTemplate("/Users/u1/PlayedItems/abc12"), "/Users/{id}/PlayedItems/{id}")
+        XCTAssertEqual(DiagnosticsLogger.sanitizeRouteTemplate("/Users/u1/FavoriteItems/xyz9"), "/Users/{id}/FavoriteItems/{id}")
+
+        let sanitizedOutcome = DiagnosticsLogger.sanitizeOutcome(
+            "failed https://secret.example/video.mkv?api_key=MYKEY123 token=ABC999"
+        )
+        XCTAssertFalse(sanitizedOutcome.contains("secret.example"))
+        XCTAssertFalse(sanitizedOutcome.contains("MYKEY123"))
+        XCTAssertFalse(sanitizedOutcome.contains("ABC999"))
+        XCTAssertTrue(sanitizedOutcome.contains("[url]"))
+        XCTAssertTrue(sanitizedOutcome.contains("[redacted]"))
+
+        for i in 0..<(DiagnosticsLogger.maxEvents + 15) {
+            logger.record(
+                category: "network",
+                route: "/Users/user\(i)abcdef/Items/\(100000 + i)/Resume?api_key=SECRETKEY",
+                statusCode: 200,
+                durationMs: i,
+                outcome: "ok"
+            )
+        }
+        let events = logger.recentEvents()
+        XCTAssertEqual(events.count, DiagnosticsLogger.maxEvents)
+        XCTAssertEqual(events.first?.durationMs, 15)
+        XCTAssertEqual(events.last?.durationMs, DiagnosticsLogger.maxEvents + 14)
+
+        let summary = logger.exportSanitizedSummary(engineName: "mpv", bufferProfile: "balanced")
+        XCTAssertFalse(summary.contains("SECRETKEY"))
+        XCTAssertFalse(summary.contains("user0abcdef"))
+        XCTAssertTrue(summary.contains("/Users/{id}/Items/{id}/Resume"))
+    }
+
+    func testZipExtractorPrefersASSAndDeflatesSafely() throws {
+        let srtBytes = Data("1\n00:00:01,000 --> 00:00:03,000\nHello\n".utf8)
+        let assBytes = Data("[Script Info]\nTitle: Test\n[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,你好世界\n".utf8)
+        let zip = Self.makeZip(entries: [
+            (name: "movie.srt", content: srtBytes, method: 0, externalAttrs: 0, flags: 0),
+            (name: "nested/movie.ass", content: assBytes, method: 8, externalAttrs: 0, flags: 0)
+        ])
+
+        let extracted = try ZipArchiveExtractor.extractBestSubtitle(from: zip)
+        XCTAssertEqual(extracted.ext, "ass")
+        XCTAssertEqual(String(data: extracted.data, encoding: .utf8), String(data: assBytes, encoding: .utf8))
+    }
+
+    func testZipExtractorRejectsUnsafeArchives() {
+        let payload = Data("hi".utf8)
+        XCTAssertThrowsError(try ZipArchiveExtractor.extractBestSubtitle(from: Self.makeZip(entries: [
+            (name: "../evil.srt", content: payload, method: 0, externalAttrs: 0, flags: 0)
+        ])))
+        XCTAssertThrowsError(try ZipArchiveExtractor.extractBestSubtitle(from: Self.makeZip(entries: [
+            (name: "/etc/evil.srt", content: payload, method: 0, externalAttrs: 0, flags: 0)
+        ])))
+        XCTAssertThrowsError(try ZipArchiveExtractor.extractBestSubtitle(from: Self.makeZip(entries: [
+            (name: "a\\b.srt", content: payload, method: 0, externalAttrs: 0, flags: 0)
+        ])))
+        XCTAssertThrowsError(try ZipArchiveExtractor.extractBestSubtitle(from: Self.makeZip(entries: [
+            (name: "link.srt", content: payload, method: 0, externalAttrs: (0o120777 << 16), flags: 0)
+        ])))
+        XCTAssertThrowsError(try ZipArchiveExtractor.extractBestSubtitle(from: Self.makeZip(entries: [
+            (name: "secret.srt", content: payload, method: 0, externalAttrs: 0, flags: 0x0001)
+        ])))
+    }
+
+    func testNextUp400FallsBackToMinimalQuery() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            let url = req.url!
+            if url.path.contains("/Shows/NextUp") {
+                if url.query?.contains("Fields=") == true {
+                    return (HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                let body = #"{"Items":[{"Id":"nu-1","Name":"Next Ep","Type":"Episode"}],"TotalRecordCount":1}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"Items":[]}"#.utf8))
+        }
+        let outcome = await svc.fetchNextUpResult()
+        XCTAssertTrue(outcome.didSucceed)
+        XCTAssertEqual(outcome.items.map(\.Id), ["nu-1"])
+        let nextUpQueries = OrderedMockURLProtocol.snapshotRecordedRequests().filter { $0.url?.path.contains("/Shows/NextUp") == true }
+        XCTAssertEqual(nextUpQueries.count, 2)
+    }
+
+    func testHomeFetchIgnoresOptionalNextUp400WhenCoreSucceeds() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            let url = req.url!
+            if url.path.contains("/Shows/NextUp") {
+                return (HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            if url.path.contains("/Views") {
+                let body = #"{"Items":[{"Id":"lib-1","Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            if url.path.contains("/Items/Latest") {
+                let body = #"{"Items":[{"Id":"m-1","Name":"Movie 1","Type":"Movie"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(#"{"Items":[]}"#.utf8))
+        }
+        await svc.fetchHomeContent(force: true)
+        XCTAssertNil(svc.errorMessage)
+        XCTAssertEqual(svc.latestMovies.map(\.Id), ["m-1"])
+    }
+
+    func testHomeFetchSurfacesErrorWhenCoreViewsFail() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        await svc.fetchHomeContent(force: true)
+        XCTAssertNotNil(svc.errorMessage)
+    }
+
+    func testHomeFetchSurfaces401EvenIfOtherShelvesSucceed() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            let url = req.url!
+            if url.path.contains("/Views") {
+                return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let body = #"{"Items":[{"Id":"m-1","Name":"Movie 1","Type":"Movie"}]}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        await svc.fetchHomeContent(force: true)
+        XCTAssertTrue(svc.errorMessage?.contains("401") == true)
+    }
+
+    func testModelsDeterministicFallbackAndNaNClamping() throws {
+        let itemA = try decodeItem(#"{"Name":"NoId","Type":"Movie","ProductionYear":2024,"RunTimeTicks":36000000000}"#)
+        let itemB = try decodeItem(#"{"Name":"NoId","Type":"Movie","ProductionYear":2024,"RunTimeTicks":36000000000}"#)
+        XCTAssertEqual(itemA.Id, itemB.Id)
+
+        let clampedNaN = itemA.withLocalPosition(seconds: .nan, knownDurationSeconds: 1000)
+        XCTAssertEqual(clampedNaN.resumeSeconds, 0)
+        let clampedInf = itemA.withLocalPosition(seconds: .infinity, knownDurationSeconds: 1000)
+        XCTAssertEqual(clampedInf.resumeSeconds, 0)
+
+        let s1080 = try JSONDecoder().decode(EmbyMediaSource.self, from: Data(#"{"Id":"s1","MediaStreams":[{"Index":0,"Type":"Video","Width":1920,"Height":1080}]}"#.utf8))
+        let s4kDV = try JSONDecoder().decode(EmbyMediaSource.self, from: Data(#"{"Id":"s2","MediaStreams":[{"Index":0,"Type":"Video","Width":3840,"Height":2160,"VideoRangeType":"DOVI"}]}"#.utf8))
+        XCTAssertEqual(EmbyMediaSource.preferredSource(in: [s1080, s4kDV], matchingSignature: "4K-DOVI")?.Id, "s2")
+    }
+
+    func testMediaVersionSwitchPolicyHandlesNormalAndMismatchedDurations() {
+        let normal = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 1800, oldDuration: 7200, newDuration: 7205)
+        XCTAssertEqual(normal.targetSeconds, 1800)
+        XCTAssertFalse(normal.wasAdjustedForDurationMismatch)
+        XCTAssertNil(normal.noticeMessage)
+
+        let directorsCut = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 1800, oldDuration: 7200, newDuration: 8400)
+        XCTAssertEqual(directorsCut.targetSeconds, 1800)
+        XCTAssertTrue(directorsCut.wasAdjustedForDurationMismatch)
+        XCTAssertNotNil(directorsCut.noticeMessage)
+
+        let clampedShort = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 7198, oldDuration: 7200, newDuration: 6800)
+        XCTAssertEqual(clampedShort.targetSeconds, 6790)
+        XCTAssertTrue(clampedShort.wasAdjustedForDurationMismatch)
+        XCTAssertNotNil(clampedShort.noticeMessage)
+
+        let unknownDur = MediaVersionSwitchPolicy.resolvePosition(currentSeconds: 600, oldDuration: 7200, newDuration: 0)
+        XCTAssertEqual(unknownDur.targetSeconds, 600)
+        XCTAssertFalse(unknownDur.wasAdjustedForDurationMismatch)
+        XCTAssertNil(unknownDur.noticeMessage)
+    }
+
+    func testCrossSeasonResolverSkipsSpecialsAndPicksNextRegularSeason() throws {
+        let specials = try decodeItem(#"{"Id":"s0","Name":"Specials","Type":"Season","IndexNumber":0}"#)
+        let s1 = try decodeItem(#"{"Id":"s1","Name":"Season 1","Type":"Season","IndexNumber":1}"#)
+        let s3 = try decodeItem(#"{"Id":"s3","Name":"Season 3","Type":"Season","IndexNumber":3}"#)
+        let s2 = try decodeItem(#"{"Id":"s2","Name":"Season 2","Type":"Season","IndexNumber":2}"#)
+
+        let list = [s3, specials, s1, s2]
+        XCTAssertEqual(CrossSeasonResolver.nextRegularSeason(after: 1, in: list)?.Id, "s2")
+        XCTAssertEqual(CrossSeasonResolver.nextRegularSeason(after: 2, in: list)?.Id, "s3")
+        XCTAssertNil(CrossSeasonResolver.nextRegularSeason(after: 3, in: list))
+        XCTAssertEqual(CrossSeasonResolver.nextRegularSeason(after: 0, in: list)?.Id, "s1")
+    }
+
+    func testUnknownDurationRemainingTimeLabelAndScreenshotFilename() {
+        XCTAssertEqual(PodTimelineScrubberRow.remainingTimeLabel(currentTime: 42, duration: 0), "--:--")
+        XCTAssertEqual(PodTimelineScrubberRow.remainingTimeLabel(currentTime: 42, duration: .nan), "--:--")
+        XCTAssertEqual(PodTimelineScrubberRow.remainingTimeLabel(currentTime: 42, duration: 100), "-00:58")
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let fname = MPVPlayerController.sanitizedScreenshotFilename(title: "Foo/Bar:Baz\\Test*?", date: fixedDate)
+        XCTAssertTrue(fname.hasPrefix("Lutra_Foo_Bar_Baz_Test_"))
+        XCTAssertTrue(fname.hasSuffix(".png"))
+        XCTAssertFalse(fname.contains("/"))
+        XCTAssertFalse(fname.contains(":"))
+        XCTAssertFalse(fname.contains("\\"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lutra-tests-shots-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let firstURL = MPVPlayerController.uniqueScreenshotURL(in: tempDir, title: "Demo", date: fixedDate)
+        XCTAssertTrue(FileManager.default.createFile(atPath: firstURL.path, contents: Data([1])))
+        let secondURL = MPVPlayerController.uniqueScreenshotURL(in: tempDir, title: "Demo", date: fixedDate)
+        XCTAssertNotEqual(firstURL.lastPathComponent, secondURL.lastPathComponent)
+        XCTAssertTrue(secondURL.lastPathComponent.hasSuffix("_2.png"))
+    }
+
+    func testApplyProfileMissingCredentialPreservesActiveSession() throws {
+        let a = makeProfile(id: "a", name: "Account A", host: "a.example.invalid", userId: "uA")
+        let b = makeProfile(id: "b", name: "Account B", host: "b.example.invalid", userId: "uB")
+        let svc = try seedActiveService(profile: a, token: "token-A")
+        let stampBefore = svc.currentStamp()
+
+        XCTAssertFalse(svc.applyProfile(b))
+        XCTAssertEqual(svc.activeProfileId, "a")
+        XCTAssertEqual(svc.currentStamp(), stampBefore)
+        XCTAssertEqual(svc.accessToken, "token-A")
+        XCTAssertTrue(svc.isLoggedIn)
+    }
+
+    // MARK: - Stage 4 Playback Event Ordering & Hardening
+
+    func testPlaybackSessionEventsReturnBoolAndLogSanitizedDiagnostics() async throws {
+        let svc = try seedActiveService(token: "SUPER_SECRET_TOKEN")
+        OrderedMockURLProtocol.reset { req in
+            let code = req.url!.path.hasSuffix("/Stopped") ? 500 : 204
+            return (HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let startOK = await svc.reportPlaybackStart(itemId: "m1", mediaSourceId: "ms1", playSessionId: "ps1", positionTicks: 0)
+        XCTAssertTrue(startOK)
+
+        let stopOK = await svc.reportPlaybackStopped(itemId: "m1", mediaSourceId: "ms1", playSessionId: "ps1", positionTicks: 1000)
+        XCTAssertFalse(stopOK)
+
+        let summary = DiagnosticsLogger.shared.exportSanitizedSummary(engineName: "mpv", bufferProfile: "balanced")
+        XCTAssertTrue(summary.contains("/Sessions/Playing/Stopped"))
+        XCTAssertTrue(summary.contains("HTTP 500"))
+        XCTAssertFalse(summary.contains("SUPER_SECRET_TOKEN"))
+        XCTAssertFalse(summary.contains("media.example.invalid"))
+    }
+
+    func testPlaybackStartConfirmedOnlyOnSuccessWhileInFlightStillAllowsStop() async throws {
+        let svc = try seedActiveService()
+        let lifecycle = PlayerSessionLifecycle()
+        _ = lifecycle.beginSession(stamp: svc.currentStamp())
+        lifecycle.markStartInFlight()
+
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let failedStart = await svc.reportPlaybackStart(itemId: "m1", mediaSourceId: "ms1", playSessionId: "ps1", positionTicks: 0)
+        XCTAssertFalse(failedStart)
+        if failedStart { lifecycle.markStartConfirmed() }
+        XCTAssertFalse(lifecycle.hasReportedStart)
+        XCTAssertTrue(lifecycle.startPendingOrSent)
+        XCTAssertTrue(lifecycle.consumeStopEligibility())
+        XCTAssertFalse(lifecycle.consumeStopEligibility())
+    }
+}

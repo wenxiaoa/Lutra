@@ -4,7 +4,7 @@ import AppKit
 // MARK: - Native SwiftUI Cinema Subtitle Renderers (Top Annotation Slot + Bilingual Bottom Dialogue)
 
 struct AppleTVTopAnnotationSubtitleOverlay: View {
-    @ObservedObject var subtitleState: MPVSubtitleState
+    let subtitleState: MPVSubtitleState
     let scale: Double
     let viewportHeight: CGFloat
 
@@ -33,7 +33,7 @@ struct AppleTVTopAnnotationSubtitleOverlay: View {
 }
 
 struct AppleTVSubtitleOverlay: View {
-    @ObservedObject var subtitleState: MPVSubtitleState
+    let subtitleState: MPVSubtitleState
     let avFallbackText: String?
     let scale: Double
     let viewportHeight: CGFloat
@@ -209,15 +209,11 @@ struct EpisodeQuickDrawer: View {
 
 struct TopRightPlaybackInfoCard: View {
     let sourceFileName: String
-    var playMethod: EmbyPlayMethod? = nil
     let modeDescription: String
     let specBadges: [String]
-    @ObservedObject var timeline: MPVTimelineState
+    let timeline: MPVTimelineState
 
     private var cleanConnectionLabel: String {
-        if let playMethod {
-            return playMethod.badgeLabel
-        }
         if modeDescription.localizedCaseInsensitiveContains("HLS") {
             return "HLS"
         }
@@ -297,7 +293,7 @@ struct StartupPreRollCurtain: View {
     @ObservedObject var emby: EmbyService
     let viewportSize: CGSize
     let isResolvingStream: Bool
-    @ObservedObject var timeline: MPVTimelineState
+    let timeline: MPVTimelineState
 
     var body: some View {
         ZStack {
@@ -359,7 +355,7 @@ struct StartupPreRollCurtain: View {
 }
 
 struct MidPlaybackBufferBadge: View {
-    @ObservedObject var timeline: MPVTimelineState
+    let timeline: MPVTimelineState
 
     var body: some View {
         VStack(spacing: 10) {

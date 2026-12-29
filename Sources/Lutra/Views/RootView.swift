@@ -1,24 +1,6 @@
 import SwiftUI
 import AppKit
 
-private final class HostWindowRef {
-    weak var window: NSWindow?
-}
-
-private struct HostWindowCapture: NSViewRepresentable {
-    let ref: HostWindowRef
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        DispatchQueue.main.async { ref.window = v.window }
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if let win = nsView.window, ref.window !== win {
-            ref.window = win
-        }
-    }
-}
-
 struct RootView: View {
     @ObservedObject var emby: EmbyService
 
@@ -32,7 +14,6 @@ struct RootView: View {
     @ViewState private var isWindowFullscreen: Bool = false
     @ViewState private var didPerformColdLaunchSync: Bool = false
     @ViewState private var mouseBackMonitor: Any? = nil
-    private let hostWindowRef = HostWindowRef()
     private let maxDetailStackDepth = 8
 
     private var canNavigateBack: Bool {
@@ -52,6 +33,7 @@ struct RootView: View {
                 // WatchNowView, LibraryGridView, FavoritesView, SearchView & MediaDetailView survive 100% intact!
                 ZStack(alignment: .top) {
                     layeredBrowseCanvas
+                        .id(emby.activeProfileId ?? "logged-out")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     // Top subtle vignette so Liquid Glass nav bar stays legible over bright backdrops
@@ -139,12 +121,7 @@ struct RootView: View {
                             }
                         },
                         onSwitchEpisode: { nextReq in
-                            guard emby.isCurrentSession(nextReq.sessionStamp) || nextReq.sessionStamp == nil else { return }
-                            var stamped = nextReq
-                            if stamped.sessionStamp == nil {
-                                stamped.sessionStamp = emby.currentSessionStamp
-                            }
-                            activePlayback = stamped
+                            activePlayback = nextReq
                         }
                     )
                     .id(request.id)
@@ -159,31 +136,8 @@ struct RootView: View {
         )
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
-        .background(HostWindowCapture(ref: hostWindowRef).frame(width: 0, height: 0))
-        .onChange(of: emby.activeProfileId) { _, newProfile in
-            detailStack.removeAll()
-            openedLibrary = nil
-            searchText = ""
-            activePlayback = nil
-            isMiniPlayerActive = false
-            selectedTab = .home
-            if newProfile == nil {
-                didPerformColdLaunchSync = false
-            }
-        }
-        .onChange(of: emby.isLoggedIn) { _, loggedIn in
-            if !loggedIn {
-                detailStack.removeAll()
-                openedLibrary = nil
-                searchText = ""
-                activePlayback = nil
-                isMiniPlayerActive = false
-                selectedTab = .home
-                didPerformColdLaunchSync = false
-            }
-        }
         .onAppear {
-            isWindowFullscreen = (hostWindowRef.window ?? NSApplication.shared.keyWindow)?.styleMask.contains(.fullScreen) == true
+            isWindowFullscreen = NSApplication.shared.keyWindow?.styleMask.contains(.fullScreen) == true
             installMouseBackMonitorIfNeeded()
         }
         .onDisappear {
@@ -192,11 +146,15 @@ struct RootView: View {
                 mouseBackMonitor = nil
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { _ in
-            isWindowFullscreen = true
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
+            if let win = note.object as? NSWindow, win === NSApplication.shared.windows.first {
+                isWindowFullscreen = true
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { _ in
-            isWindowFullscreen = false
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
+            if let win = note.object as? NSWindow, win === NSApplication.shared.windows.first {
+                isWindowFullscreen = false
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .embyOpenSearch)) { _ in
             if activePlayback == nil && emby.isLoggedIn {
@@ -230,6 +188,13 @@ struct RootView: View {
                 .padding(20)
             }
             .frame(minWidth: 680, minHeight: 620)
+        }
+        .onChange(of: emby.activeProfileId) { _, _ in
+            detailStack.removeAll()
+            openedLibrary = nil
+            searchText = ""
+            activePlayback = nil
+            isMiniPlayerActive = false
         }
         .task {
             // Stale-While-Revalidate: cached home shelves render in <15ms on launch,
@@ -369,10 +334,8 @@ struct RootView: View {
                             }
                         }
                     } else {
-                        let stamp = emby.currentSessionStamp
                         Task {
-                            if let series = await emby.fetchItemDetail(itemId: seriesId, stamp: stamp),
-                               emby.isCurrentSession(stamp) {
+                            if let series = await emby.fetchItemDetail(itemId: seriesId) {
                                 withAnimation(.easeInOut(duration: 0.22)) {
                                     appendRouteWithDepthCap(.item(series))
                                 }
@@ -417,10 +380,8 @@ struct RootView: View {
     }
 
     private func startPlayback(_ req: PlaybackLaunchRequest) {
-        var stamped = req
-        stamped.sessionStamp = emby.currentSessionStamp
         withAnimation(.easeInOut(duration: 0.2)) {
-            activePlayback = stamped
+            activePlayback = req
         }
     }
 
@@ -437,11 +398,7 @@ struct RootView: View {
     private func installMouseBackMonitorIfNeeded() {
         guard mouseBackMonitor == nil else { return }
         mouseBackMonitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { event in
-            // Button 3 = standard hardware Mouse Back side button on macOS; strictly scoped to Lutra's host window.
-            guard let hostWin = hostWindowRef.window,
-                  event.window === hostWin else {
-                return event
-            }
+            // Button 3 = standard hardware Mouse Back side button on macOS
             if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn && canNavigateBack {
                 navigateBackOneLevel()
                 return nil

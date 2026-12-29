@@ -32,8 +32,16 @@ if [[ "${VERSION_OVERRIDDEN}" == "0" ]]; then
         echo "❌ Version mismatch: VERSION has ${FILE_VERSION} (${FILE_BUILD}), ClientIdentity.swift has ${SWIFT_VER} (${SWIFT_BUILD})." >&2
         exit 1
     fi
+    if [[ -f "tvOS/project.yml" ]]; then
+        TV_VER="$(grep -E 'MARKETING_VERSION:' tvOS/project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+        TV_BUILD="$(grep -E 'CURRENT_PROJECT_VERSION:' tvOS/project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+        if [[ "${TV_VER}" != "${FILE_VERSION}" || "${TV_BUILD}" != "${FILE_BUILD}" ]]; then
+            echo "❌ Version mismatch: VERSION has ${FILE_VERSION} (${FILE_BUILD}), tvOS/project.yml has ${TV_VER} (${TV_BUILD})." >&2
+            exit 1
+        fi
+    fi
 fi
-INSTALL_APP="${INSTALL_APP:-1}"
+INSTALL_APP="${INSTALL_APP:-0}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 BUILD_DMG="${BUILD_DMG:-0}"
 BUNDLE_DIR="dist/${APP_NAME}.app"
@@ -129,15 +137,39 @@ codesign --verify --deep --strict "${BUNDLE_DIR}"
 
 if [[ "${INSTALL_APP}" == "1" ]]; then
     TARGET_APP="${INSTALL_DIR}/${APP_NAME}.app"
-    echo "==> Installing ${APP_NAME}.app to ${TARGET_APP}..."
+    STAGING_APP="${INSTALL_DIR}/.${APP_NAME}.staging.$$.app"
+    BACKUP_APP="${INSTALL_DIR}/.${APP_NAME}.backup.$(date +%Y%m%d-%H%M%S).app"
+    echo "==> Staging ${APP_NAME}.app before replacing ${TARGET_APP}..."
     if pgrep -x "${APP_NAME}" >/dev/null 2>&1; then
         echo "⚠️  ${APP_NAME} is currently running; please restart it after installation completes."
     fi
-    rm -rf "${TARGET_APP}"
-    ditto "${BUNDLE_DIR}" "${TARGET_APP}"
-    xattr -dr com.apple.quarantine "${TARGET_APP}" 2>/dev/null || true
-    codesign --verify --deep --strict "${TARGET_APP}"
-    echo "✅ Installed directly to: ${TARGET_APP}"
+    rm -rf "${STAGING_APP}"
+    ditto "${BUNDLE_DIR}" "${STAGING_APP}"
+    xattr -dr com.apple.quarantine "${STAGING_APP}" 2>/dev/null || true
+    codesign --verify --deep --strict "${STAGING_APP}"
+
+    if [[ -d "${TARGET_APP}" ]]; then
+        mv "${TARGET_APP}" "${BACKUP_APP}"
+    fi
+    if ! mv "${STAGING_APP}" "${TARGET_APP}"; then
+        echo "❌ Install swap failed; restoring previous app from ${BACKUP_APP}..." >&2
+        if [[ -d "${BACKUP_APP}" ]]; then
+            mv "${BACKUP_APP}" "${TARGET_APP}"
+        fi
+        exit 1
+    fi
+    if ! codesign --verify --deep --strict "${TARGET_APP}"; then
+        echo "❌ Installed app failed signature verification; rolling back to ${BACKUP_APP}..." >&2
+        rm -rf "${TARGET_APP}"
+        if [[ -d "${BACKUP_APP}" ]]; then
+            mv "${BACKUP_APP}" "${TARGET_APP}"
+        fi
+        exit 1
+    fi
+    echo "✅ Installed safely to: ${TARGET_APP}"
+    if [[ -d "${BACKUP_APP}" ]]; then
+        echo "ℹ️  Previous app backed up at: ${BACKUP_APP}"
+    fi
 fi
 
 if [[ "${BUILD_DMG}" == "1" ]]; then
@@ -161,5 +193,6 @@ if [[ "${BUILD_DMG}" == "1" ]]; then
     shasum -a 256 "${DMG_PATH}"
     echo "✅ Packaged DMG successfully: $(pwd)/${DMG_PATH}"
 elif [[ "${INSTALL_APP}" != "1" ]]; then
-    echo "✅ Packaged App successfully: $(pwd)/${BUNDLE_DIR}"
+    echo "✅ Candidate App ready (not installed): $(pwd)/${BUNDLE_DIR}"
+    echo "ℹ️  To install safely with backup: INSTALL_APP=1 ./bundle.sh"
 fi

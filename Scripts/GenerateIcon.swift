@@ -37,7 +37,10 @@ func renderIcon(pixelSize: Int) -> Data? {
     ) else { return nil }
 
     NSGraphicsContext.saveGraphicsState()
-    guard let nsCtx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    guard let nsCtx = NSGraphicsContext(bitmapImageRep: rep) else {
+        NSGraphicsContext.restoreGraphicsState()
+        return nil
+    }
     NSGraphicsContext.current = nsCtx
     let ctx = nsCtx.cgContext
     ctx.interpolationQuality = .high

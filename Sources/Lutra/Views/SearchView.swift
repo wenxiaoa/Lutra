@@ -7,52 +7,6 @@ import AppKit
 // 2. Search input capsule is locked at dead-center (width = 620pt, exact top offset) — 0px movement across empty, loading & results states!
 // 3. Results cleanly categorized into 电影 · 剧集 · 匹配单集 sections.
 
-// MARK: - Profile-Scoped Search History Store
-
-enum SearchHistoryStore {
-    static func storageKey(for profileId: String) -> String {
-        let encoded = Data(profileId.utf8).base64EncodedString()
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "=", with: "")
-        return "lutra_recent_searches_v2_\(encoded)"
-    }
-
-    static func load(for profileId: String?, defaults: UserDefaults = .standard) -> [String] {
-        guard let profileId, !profileId.isEmpty else { return [] }
-        return defaults.stringArray(forKey: storageKey(for: profileId)) ?? []
-    }
-
-    @discardableResult
-    static func record(_ raw: String, for profileId: String?, defaults: UserDefaults = .standard) -> [String] {
-        guard let profileId, !profileId.isEmpty else { return [] }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return load(for: profileId, defaults: defaults) }
-        var list = load(for: profileId, defaults: defaults)
-        list.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
-        list.insert(trimmed, at: 0)
-        if list.count > 12 {
-            list = Array(list.prefix(12))
-        }
-        defaults.set(list, forKey: storageKey(for: profileId))
-        return list
-    }
-
-    @discardableResult
-    static func remove(_ term: String, for profileId: String?, defaults: UserDefaults = .standard) -> [String] {
-        guard let profileId, !profileId.isEmpty else { return [] }
-        var list = load(for: profileId, defaults: defaults)
-        list.removeAll { $0 == term }
-        defaults.set(list, forKey: storageKey(for: profileId))
-        return list
-    }
-
-    static func clear(for profileId: String?, defaults: UserDefaults = .standard) {
-        guard let profileId, !profileId.isEmpty else { return }
-        defaults.removeObject(forKey: storageKey(for: profileId))
-    }
-}
-
 struct SearchView: View {
     @ObservedObject var emby: EmbyService
     @Binding var searchText: String
@@ -62,11 +16,13 @@ struct SearchView: View {
 
     @ViewState private var results: [EmbyItem] = []
     @ViewState private var isSearching = false
-    @ViewState private var searchError: NetworkFailure? = nil
-    @ViewState private var retryToken: Int = 0
-    @ViewState private var searchGeneration: UInt64 = 0
     @ViewState private var recentSearches: [String] = []
     @ViewState private var focusTriggerToken: Int = 0
+
+    private var scopedRecentStorageKey: String? {
+        guard let pid = emby.activeProfileId, !pid.isEmpty else { return nil }
+        return "lutra_recent_searches_v2_\(pid)"
+    }
 
     private var movieResults: [EmbyItem] {
         results.filter { $0.isMovie }
@@ -103,7 +59,6 @@ struct SearchView: View {
                         onEscapeClear: {
                             searchText = ""
                             results = []
-                            searchError = nil
                         }
                     )
                     .frame(height: 22)
@@ -118,7 +73,6 @@ struct SearchView: View {
                         Button {
                             searchText = ""
                             results = []
-                            searchError = nil
                             focusTriggerToken &+= 1
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -154,7 +108,9 @@ struct SearchView: View {
                                     Button {
                                         withAnimation(.easeOut(duration: 0.18)) {
                                             recentSearches.removeAll()
-                                            SearchHistoryStore.clear(for: emby.activeProfileId)
+                                            if let key = scopedRecentStorageKey {
+                                                UserDefaults.standard.removeObject(forKey: key)
+                                            }
                                         }
                                     } label: {
                                         Text("清空")
@@ -206,30 +162,6 @@ struct SearchView: View {
                         Text("正在检索媒体库...")
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.58))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 100)
-                } else if let failure = searchError, results.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.white.opacity(0.45))
-                        Text(failure.userMessage.isEmpty ? "搜索请求失败" : failure.userMessage)
-                            .font(.headline)
-                            .foregroundStyle(.white.opacity(0.82))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 40)
-                        Button {
-                            retryToken &+= 1
-                        } label: {
-                            Text("重试")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.95), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 100)
@@ -289,43 +221,31 @@ struct SearchView: View {
             focusTriggerToken &+= 1
         }
         .onChange(of: emby.activeProfileId) { _, _ in
-            searchGeneration &+= 1
             results = []
-            searchError = nil
             isSearching = false
             loadRecentSearches()
         }
         .onReceive(NotificationCenter.default.publisher(for: .embyOpenSearch)) { _ in
             focusTriggerToken &+= 1
         }
-        .task(id: "\(emby.activeProfileId ?? "")|\(searchText)|\(retryToken)") {
+        .task(id: searchText) {
             let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            searchGeneration &+= 1
-            let gen = searchGeneration
             guard !trimmed.isEmpty else {
                 results = []
-                searchError = nil
                 isSearching = false
                 return
             }
-            guard let stamp = emby.currentSessionStamp else { return }
             isSearching = true
-            searchError = nil
             try? await Task.sleep(nanoseconds: 420_000_000)
-            guard !Task.isCancelled, gen == searchGeneration, emby.isCurrentSession(stamp) else { return }
-            let outcome = await emby.searchResult(query: trimmed, stamp: stamp)
-            guard !Task.isCancelled, gen == searchGeneration, emby.isCurrentSession(stamp) else { return }
-            if let failure = outcome.failure, !failure.isCancellation {
-                results = []
-                searchError = failure
-            } else {
-                searchError = nil
-                results = outcome.items
-                if !outcome.items.isEmpty && trimmed.count >= 2 {
+            guard !Task.isCancelled else { return }
+            let fetched = await emby.search(query: trimmed)
+            if !Task.isCancelled {
+                results = fetched
+                isSearching = false
+                if !fetched.isEmpty && trimmed.count >= 2 {
                     recordRecentSearchIfValid(trimmed)
                 }
             }
-            isSearching = false
         }
     }
 
@@ -380,16 +300,32 @@ struct SearchView: View {
     }
 
     private func loadRecentSearches() {
-        recentSearches = SearchHistoryStore.load(for: emby.activeProfileId)
+        guard let key = scopedRecentStorageKey else {
+            recentSearches = []
+            return
+        }
+        recentSearches = UserDefaults.standard.stringArray(forKey: key) ?? []
     }
 
     private func recordRecentSearchIfValid(_ raw: String) {
-        recentSearches = SearchHistoryStore.record(raw, for: emby.activeProfileId)
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let key = scopedRecentStorageKey else { return }
+        var list = UserDefaults.standard.stringArray(forKey: key) ?? []
+        list.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        list.insert(trimmed, at: 0)
+        if list.count > 12 {
+            list = Array(list.prefix(12))
+        }
+        recentSearches = list
+        UserDefaults.standard.set(list, forKey: key)
     }
 
     private func removeRecentSearch(_ term: String) {
         withAnimation(.easeOut(duration: 0.16)) {
-            recentSearches = SearchHistoryStore.remove(term, for: emby.activeProfileId)
+            recentSearches.removeAll { $0 == term }
+            if let key = scopedRecentStorageKey {
+                UserDefaults.standard.set(recentSearches, forKey: key)
+            }
         }
     }
 }

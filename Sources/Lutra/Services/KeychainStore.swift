@@ -1,8 +1,7 @@
 import Foundation
 import Security
 
-// MARK: - Hardware-Backed macOS Keychain Credential Store
-// Preserves real OSStatus codes instead of flattening failures or falling back to plaintext UserDefaults.
+// MARK: - Hardware-Backed Keychain Credential Store & Testable Protocol
 
 enum KeychainReadResult: Equatable, Sendable {
     case found(String)
@@ -10,48 +9,49 @@ enum KeychainReadResult: Equatable, Sendable {
     case failure(OSStatus)
 }
 
-enum KeychainWriteResult: Equatable, Sendable {
-    case success
-    case invalidInput
-    case failure(OSStatus)
+protocol CredentialStoring: Sendable {
+    @discardableResult
+    func saveToken(_ token: String, for profileId: String) -> OSStatus
+    func readTokenResult(for profileId: String) -> KeychainReadResult
+    @discardableResult
+    func deleteToken(for profileId: String) -> OSStatus
+}
 
-    var isSuccess: Bool {
-        if case .success = self { return true }
-        return false
+extension CredentialStoring {
+    func readToken(for profileId: String) -> String? {
+        if case .found(let token) = readTokenResult(for: profileId) {
+            return token
+        }
+        return nil
+    }
+}
+
+struct SystemCredentialStore: CredentialStoring {
+    init() {}
+
+    @discardableResult
+    func saveToken(_ token: String, for profileId: String) -> OSStatus {
+        KeychainStore.saveToken(token, for: profileId)
     }
 
-    var errorDescription: String? {
-        switch self {
-        case .success: return nil
-        case .invalidInput: return "凭据内容或账号标识无效"
-        case .failure(let status): return KeychainStore.describeStatus(status)
-        }
+    func readTokenResult(for profileId: String) -> KeychainReadResult {
+        KeychainStore.readTokenResult(for: profileId)
+    }
+
+    @discardableResult
+    func deleteToken(for profileId: String) -> OSStatus {
+        KeychainStore.deleteToken(for: profileId)
     }
 }
 
 enum KeychainStore {
+    // Preserve exact serviceName so existing credentials remain readable across upgrades.
     private static let serviceName = "com.local.lutra.mac.credentials"
 
-    static func describeStatus(_ status: OSStatus) -> String {
-        switch status {
-        case errSecItemNotFound:
-            return "钥匙串中未找到对应凭据（OSStatus \(status)）"
-        case errSecAuthFailed:
-            return "钥匙串认证失败（OSStatus \(status)）"
-        case errSecInteractionNotAllowed:
-            return "当前环境不允许访问钥匙串（OSStatus \(status)）"
-        case errSecDuplicateItem:
-            return "钥匙串凭据项冲突（OSStatus \(status)）"
-        case -34018:
-            return "钥匙串权限/Entitlement 缺失（OSStatus -34018）"
-        default:
-            return "钥匙串操作失败（OSStatus \(status)）"
-        }
-    }
-
-    static func saveTokenResult(_ token: String, for profileId: String) -> KeychainWriteResult {
+    @discardableResult
+    static func saveToken(_ token: String, for profileId: String) -> OSStatus {
         guard !token.isEmpty, !profileId.isEmpty, let data = token.data(using: .utf8) else {
-            return .invalidInput
+            return errSecParam
         }
 
         let query: [CFString: Any] = [
@@ -62,23 +62,36 @@ enum KeychainStore {
 
         let attributesToUpdate: [CFString: Any] = [
             kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
 
         let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
         if updateStatus == errSecSuccess {
-            return .success
+            return errSecSuccess
         }
 
         if updateStatus == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData] = data
-            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+            addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-            return addStatus == errSecSuccess ? .success : .failure(addStatus)
+            if addStatus == errSecSuccess {
+                return errSecSuccess
+            }
+            if addStatus == errSecDuplicateItem {
+                // Concurrent insert won the race; retry update once.
+                let retryStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+                if retryStatus != errSecSuccess {
+                    logError("SecItemUpdate retry failed", status: retryStatus)
+                }
+                return retryStatus
+            }
+            logError("SecItemAdd failed", status: addStatus)
+            return addStatus
         }
 
-        return .failure(updateStatus)
+        logError("SecItemUpdate failed", status: updateStatus)
+        return updateStatus
     }
 
     static func readTokenResult(for profileId: String) -> KeychainReadResult {
@@ -97,30 +110,16 @@ enum KeychainStore {
             return .notFound
         }
         guard status == errSecSuccess else {
+            logError("SecItemCopyMatching failed", status: status)
             return .failure(status)
         }
         guard let data = result as? Data,
               let str = String(data: data, encoding: .utf8),
               !str.isEmpty else {
-            return .notFound
+            logError("SecItemCopyMatching returned invalid payload", status: errSecDecode)
+            return .failure(errSecDecode)
         }
         return .found(str)
-    }
-
-    @discardableResult
-    static func deleteTokenResult(for profileId: String) -> OSStatus {
-        guard !profileId.isEmpty else { return errSecParam }
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: serviceName,
-            kSecAttrAccount: profileId
-        ]
-        return SecItemDelete(query as CFDictionary)
-    }
-
-    @discardableResult
-    static func saveToken(_ token: String, for profileId: String) -> Bool {
-        saveTokenResult(token, for: profileId).isSuccess
     }
 
     static func readToken(for profileId: String) -> String? {
@@ -130,7 +129,48 @@ enum KeychainStore {
         return nil
     }
 
-    static func deleteToken(for profileId: String) {
-        _ = deleteTokenResult(for: profileId)
+    @discardableResult
+    static func deleteToken(for profileId: String) -> OSStatus {
+        guard !profileId.isEmpty else { return errSecParam }
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: serviceName,
+            kSecAttrAccount: profileId
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        if status != errSecSuccess && status != errSecItemNotFound {
+            logError("SecItemDelete failed", status: status)
+        }
+        return status
+    }
+
+    static func userFacingWarning(action: String, status: OSStatus) -> String {
+        let desc = statusMessage(status)
+        if status == errSecMissingEntitlement {
+            return "\(action)失败（OSStatus \(status)：\(desc)）。当前重签名包缺少钥匙串访问权限，本次会话仍可继续使用，但重启后需要重新登录；请检查签名证书的 Keychain Entitlement。"
+        }
+        return "\(action)失败（OSStatus \(status)：\(desc)）。本次会话仍可继续使用，但重启后可能需要重新登录；请检查系统钥匙串解锁与访问权限。"
+    }
+
+    static func statusMessage(_ status: OSStatus) -> String {
+        #if os(macOS)
+        return (SecCopyErrorMessageString(status, nil) as String?) ?? "Keychain error \(status)"
+        #else
+        switch status {
+        case errSecSuccess: return "noErr"
+        case errSecItemNotFound: return "errSecItemNotFound"
+        case errSecMissingEntitlement: return "errSecMissingEntitlement"
+        case errSecInteractionNotAllowed: return "errSecInteractionNotAllowed"
+        case errSecAuthFailed: return "errSecAuthFailed"
+        case errSecDuplicateItem: return "errSecDuplicateItem"
+        case errSecParam: return "errSecParam"
+        default: return "OSStatus \(status)"
+        }
+        #endif
+    }
+
+    private static func logError(_ context: String, status: OSStatus) {
+        let message = statusMessage(status)
+        fputs("[KeychainStore] \(context): OSStatus \(status) (\(message))\n", stderr)
     }
 }

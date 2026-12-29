@@ -33,6 +33,7 @@ struct UpNextWideCard: View {
     let item: EmbyItem
     @ObservedObject var emby: EmbyService
     let onPlay: () -> Void
+    var onPlayFromStart: (() -> Void)? = nil
     let onOpenDetail: () -> Void
     var onRemoveFromContinueWatching: (() -> Void)? = nil
     var onRefreshRequested: (() -> Void)? = nil
@@ -131,16 +132,15 @@ struct UpNextWideCard: View {
             .offset(y: isHovered ? -2 : 0)
             .animation(.spring(response: 0.26, dampingFraction: 0.8), value: isHovered)
             .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            // Clicking anywhere on the card (outside the Play button) opens the Detail Page!
-            .onTapGesture(perform: onOpenDetail)
+            // Continue Watching primary click resumes playback directly (Series falls back to Detail).
+            .onTapGesture(perform: item.isSeries ? onOpenDetail : onPlay)
             .onAppear { emby.enqueueViewportUserDataCalibration(itemId: item.Id) }
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
-                let stamp = emby.currentSessionStamp
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
-                await emby.probeItemUserDataIfNeeded(itemId: item.Id, stamp: stamp)
+                guard !Task.isCancelled else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
             }
 
             VStack(alignment: .leading, spacing: 2.5) {
@@ -156,18 +156,14 @@ struct UpNextWideCard: View {
             }
             .frame(width: 308, height: 36, alignment: .topLeading)
             .contentShape(Rectangle())
-            .onTapGesture(perform: onOpenDetail)
+            .onTapGesture(perform: item.isSeries ? onOpenDetail : onPlay)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.displayTitle)，\(item.upNextSubtitle)")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(named: Text("查看详情"), onOpenDetail)
-        .accessibilityAction(named: Text(!effectivePlayed && liveItem.resumeSeconds > 15 ? "继续播放" : "立即播放"), onPlay)
         .contextMenu {
             MediaItemContextMenu(
                 item: item,
                 emby: emby,
                 onPlay: onPlay,
+                onPlayFromStart: onPlayFromStart,
                 onOpenDetail: onOpenDetail,
                 onRemoveFromContinueWatching: onRemoveFromContinueWatching,
                 onRefreshRequested: onRefreshRequested
@@ -333,17 +329,11 @@ struct LandscapeShowcaseCard: View {
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
-                let stamp = emby.currentSessionStamp
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
-                await emby.probeItemUserDataIfNeeded(itemId: item.Id, stamp: stamp)
+                guard !Task.isCancelled else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.Name)，\(secondaryMetaLine)")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(named: Text("查看详情"), onSelect)
-        .accessibilityAction(named: Text("立即播放"), onPlayDirect)
         .contextMenu {
             MediaItemContextMenu(
                 item: item,
@@ -554,10 +544,9 @@ struct PosterCardView: View {
             .onHover { isHovered = $0 }
             .task(id: isHovered) {
                 guard isHovered, !emby.hasVerifiedUserData(for: item.Id) else { return }
-                let stamp = emby.currentSessionStamp
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
-                await emby.probeItemUserDataIfNeeded(itemId: item.Id, stamp: stamp)
+                guard !Task.isCancelled else { return }
+                await emby.probeItemUserDataIfNeeded(itemId: item.Id)
             }
 
             // Fixed-Height Crisp Typography Footer (Guaranteed Baseline Alignment Across Row!)
@@ -574,11 +563,6 @@ struct PosterCardView: View {
             }
             .frame(width: width, height: 35, alignment: .topLeading)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(item.Name)，\(posterSubtitle)")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(named: Text("查看详情"), onSelect)
-        .accessibilityAction(named: Text("立即播放"), onPlayDirect)
         .contextMenu {
             MediaItemContextMenu(
                 item: item,
@@ -610,6 +594,7 @@ struct MediaItemContextMenu: View {
     let item: EmbyItem
     @ObservedObject var emby: EmbyService
     let onPlay: () -> Void
+    var onPlayFromStart: (() -> Void)? = nil
     let onOpenDetail: () -> Void
     var onRemoveFromContinueWatching: (() -> Void)? = nil
     var onRefreshRequested: (() -> Void)?
@@ -622,6 +607,11 @@ struct MediaItemContextMenu: View {
         if !liveItem.isSeries {
             Button(action: onPlay) {
                 Label(!effectivePlayed && liveItem.resumeSeconds > 15 ? "继续播放" : "立即播放", systemImage: "play.fill")
+            }
+            if let onPlayFromStart, !effectivePlayed && liveItem.resumeSeconds > 15 {
+                Button(action: onPlayFromStart) {
+                    Label("从头播放", systemImage: "arrow.counterclockwise")
+                }
             }
         }
 

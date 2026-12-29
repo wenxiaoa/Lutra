@@ -13,6 +13,7 @@ struct AppleTVFloatingControlPod: View {
     let availableSources: [EmbyMediaSource]
     let selectedMediaSourceId: String?
     let fallbackDuration: Double
+    let profileID: String?
     let seriesId: String?
     let seriesProfile: SeriesPlaybackProfile?
     let hasEpisodeList: Bool
@@ -29,7 +30,6 @@ struct AppleTVFloatingControlPod: View {
     let onSelectMediaSource: (String) -> Void
     let onOpenOnlineSubtitleSearch: () -> Void
     let onPickLocalSubtitle: () -> Void
-    let onCaptureScreenshot: () -> Void
     let onShowSubtitleToast: (String) -> Void
 
     private var uiScale: CGFloat {
@@ -118,7 +118,7 @@ struct AppleTVFloatingControlPod: View {
                                             onUserInteract()
                                             controller.setSpeed(spd)
                                             if let seriesId {
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                     $0.preferredSpeed = spd
                                                 }
                                             }
@@ -145,7 +145,7 @@ struct AppleTVFloatingControlPod: View {
                                                 onUserInteract()
                                                 controller.selectAudioTrack(id: track.id)
                                                 if let seriesId, !track.lang.isEmpty {
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                         $0.preferredAudioLang = track.lang
                                                     }
                                                 }
@@ -162,7 +162,7 @@ struct AppleTVFloatingControlPod: View {
                                         onUserInteract()
                                         controller.selectSubtitleTrack(id: 0)
                                         if let seriesId {
-                                            SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                            SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                 $0.isSubDisabled = true
                                             }
                                         }
@@ -175,7 +175,7 @@ struct AppleTVFloatingControlPod: View {
                                             onUserInteract()
                                             controller.selectSubtitleTrack(id: sub.id)
                                             if let seriesId {
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                     $0.isSubDisabled = false
                                                     if !sub.lang.isEmpty {
                                                         $0.preferredSubLang = sub.lang
@@ -245,7 +245,7 @@ struct AppleTVFloatingControlPod: View {
                                                 ) {
                                                     onUserInteract()
                                                     if let seriesId {
-                                                        SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                        SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                             $0.preferredVideoSpecSignature = src.qualitySpecSignature
                                                         }
                                                     }
@@ -323,7 +323,7 @@ struct AppleTVFloatingControlPod: View {
                                                 checked: autoSkip
                                             ) {
                                                 onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                     $0.autoSkipIntro = !autoSkip
                                                 }
                                                 onShowSubtitleToast(!autoSkip ? "已开启本剧自动跳片头" : "已改为手动跳过片头")
@@ -336,7 +336,7 @@ struct AppleTVFloatingControlPod: View {
                                                 checked: savedIntro == nil
                                             ) {
                                                 onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                     $0.customIntroEndSeconds = nil
                                                 }
                                             }
@@ -347,7 +347,7 @@ struct AppleTVFloatingControlPod: View {
                                                 ) {
                                                     onUserInteract()
                                                     let pinned = round(curPos)
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                         $0.customIntroEndSeconds = pinned
                                                     }
                                                     onShowSubtitleToast("已记下本剧片头结束：\(CinemaPlayerView.formatTime(pinned))")
@@ -359,7 +359,7 @@ struct AppleTVFloatingControlPod: View {
                                                     checked: savedIntro.map { abs($0 - sec) < 1.5 } ?? false
                                                 ) {
                                                     onUserInteract()
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                         $0.customIntroEndSeconds = sec
                                                     }
                                                 }
@@ -372,7 +372,7 @@ struct AppleTVFloatingControlPod: View {
                                                 checked: savedOutro == nil
                                             ) {
                                                 onUserInteract()
-                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                     $0.customOutroLeadSeconds = nil
                                                 }
                                             }
@@ -383,7 +383,7 @@ struct AppleTVFloatingControlPod: View {
                                                 ) {
                                                     onUserInteract()
                                                     let pinnedLead = round(remSec)
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                         $0.customOutroLeadSeconds = pinnedLead
                                                     }
                                                     onShowSubtitleToast("已记下本剧片尾提前 \(Int(pinnedLead)) 秒切集")
@@ -395,7 +395,7 @@ struct AppleTVFloatingControlPod: View {
                                                     checked: savedOutro.map { abs($0 - lead) < 1.5 } ?? false
                                                 ) {
                                                     onUserInteract()
-                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId) {
+                                                    SeriesPlaybackMemoryStore.shared.update(for: seriesId, profileID: profileID) {
                                                         $0.customOutroLeadSeconds = lead
                                                     }
                                                 }
@@ -459,24 +459,6 @@ struct AppleTVFloatingControlPod: View {
                                             controller.adjustAudioDelay(by: 0.25)
                                             onShowSubtitleToast(String(format: "音频同步：%+.2fs", controller.audioDelay))
                                         }
-                                    }
-
-                                    builder.addItem(
-                                        title: "画面铺满裁切 (A)",
-                                        checked: controller.isCropToFill,
-                                        symbolName: "arrow.up.left.and.arrow.down.right"
-                                    ) {
-                                        onUserInteract()
-                                        controller.toggleCropToFill()
-                                        onShowSubtitleToast(controller.isCropToFill ? "画面：铺满裁切" : "画面：原始比例")
-                                    }
-
-                                    builder.addItem(
-                                        title: "保存原画截屏 (⇧S)",
-                                        symbolName: "camera"
-                                    ) {
-                                        onUserInteract()
-                                        onCaptureScreenshot()
                                     }
 
                                     builder.addSeparator()
@@ -565,7 +547,7 @@ struct AppleTVFloatingControlPod: View {
 struct PodTimelineScrubberRow: View {
     let uiScale: CGFloat
     let isMiniPlayer: Bool
-    @ObservedObject var timeline: MPVTimelineState
+    let timeline: MPVTimelineState
     @ObservedObject var trickplay: TrickplayController
     let fallbackDuration: Double
     let onScrubberDragActiveChanged: (Bool) -> Void
@@ -676,13 +658,6 @@ struct AppleTVMiniVolumeSlider: View {
                     }
             )
         }
-        .accessibilityElement()
-        .accessibilityLabel("音量")
-        .accessibilityValue("\(Int(round(volume)))%")
-        .accessibilityAdjustableAction { dir in
-            let delta: Double = (dir == .increment) ? 10 : -10
-            onChange(min(max(volume + delta, 0), 100))
-        }
     }
 }
 
@@ -702,39 +677,33 @@ struct AppleTVTimelineScrubber: View {
     @ViewState private var isHovered = false
     @ViewState private var hoverX: CGFloat = 0
 
-    private var hasKnownDuration: Bool {
-        duration.isFinite && duration > 0.5
-    }
-
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
             let safeDur = max(duration, 1)
-            let progressRatio = hasKnownDuration ? min(max(currentTime / safeDur, 0), 1) : 0
-            let bufferedRatio = hasKnownDuration ? min(max(bufferedTime / safeDur, 0), 1) : 0
+            let progressRatio = min(max(currentTime / safeDur, 0), 1)
+            let bufferedRatio = min(max(bufferedTime / safeDur, 0), 1)
             let hoverRatio = min(max(hoverX / width, 0), 1)
             let hoverTime = hoverRatio * safeDur
-            let barHeight: CGFloat = (hasKnownDuration && (isHovered || isDragging)) ? 6.0 : 4.0
+            let barHeight: CGFloat = (isHovered || isDragging) ? 6.0 : 4.0
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.22))
                     .frame(height: barHeight)
 
-                if hasKnownDuration && bufferedRatio > progressRatio {
+                if bufferedRatio > progressRatio {
                     Capsule()
                         .fill(Color.white.opacity(0.38))
                         .frame(width: width * bufferedRatio, height: barHeight)
                 }
 
-                if hasKnownDuration {
-                    Capsule()
-                        .fill(Color.white.opacity(0.95))
-                        .frame(width: max(width * progressRatio, barHeight), height: barHeight)
-                }
+                Capsule()
+                    .fill(Color.white.opacity(0.95))
+                    .frame(width: max(width * progressRatio, barHeight), height: barHeight)
 
                 // Chapter tick markers along the timeline bar
-                if hasKnownDuration && safeDur > 60 && width > 180 {
+                if safeDur > 60 && width > 180 {
                     ForEach(trickplay.chapterMarkers) { ch in
                         let r = ch.startSeconds / safeDur
                         if r > 0.015 && r < 0.985 {
@@ -747,7 +716,7 @@ struct AppleTVTimelineScrubber: View {
                     }
                 }
 
-                if hasKnownDuration && (isHovered || isDragging) {
+                if isHovered || isDragging {
                     Circle()
                         .fill(Color.white)
                         .frame(width: 12, height: 12)
@@ -757,7 +726,7 @@ struct AppleTVTimelineScrubber: View {
             }
             .frame(height: 16)
             .overlay(alignment: .topLeading) {
-                if hasKnownDuration && (isHovered || isDragging) {
+                if isHovered || isDragging {
                     let targetSec = isDragging ? currentTime : hoverTime
                     let rawX = isDragging ? (width * progressRatio) : hoverX
                     let activeCh = trickplay.activeChapter(at: targetSec)
@@ -859,21 +828,34 @@ struct AppleTVTimelineScrubber: View {
                 switch phase {
                 case .active(let loc):
                     if !isHovered { isHovered = true }
-                    if abs(hoverX - loc.x) > 1.5 { hoverX = loc.x }
+                    if abs(hoverX - loc.x) > 1.5 {
+                        hoverX = loc.x
+                        if !isMiniPlayer && !isDragging {
+                            let target = min(max(loc.x / width, 0), 1) * safeDur
+                            trickplay.requestThumbnail(at: target)
+                        }
+                    }
                 case .ended:
                     isHovered = false
+                }
+            }
+            .onChange(of: trickplay.hasBIF) { _, ready in
+                if ready && !isMiniPlayer && (isHovered || isDragging) {
+                    trickplay.requestThumbnail(at: isDragging ? currentTime : hoverTime)
                 }
             }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { val in
-                        guard hasKnownDuration else { return }
                         let ratio = min(max(val.location.x / width, 0), 1)
+                        let target = ratio * safeDur
                         if !isDragging { isDragging = true }
-                        onDragChanged(ratio * safeDur)
+                        if !isMiniPlayer {
+                            trickplay.requestThumbnail(at: target)
+                        }
+                        onDragChanged(target)
                     }
                     .onEnded { val in
-                        guard hasKnownDuration else { return }
                         let ratio = min(max(val.location.x / width, 0), 1)
                         isDragging = false
                         onSeekCommitted(ratio * safeDur)
@@ -881,14 +863,5 @@ struct AppleTVTimelineScrubber: View {
             )
         }
         .frame(height: 16)
-        .accessibilityElement()
-        .accessibilityLabel("播放进度")
-        .accessibilityValue(hasKnownDuration ? "\(CinemaPlayerView.formatTime(currentTime))，总时长 \(CinemaPlayerView.formatTime(duration))" : "时长未知")
-        .accessibilityAdjustableAction { dir in
-            guard hasKnownDuration else { return }
-            let step = max(min(duration * 0.02, 30), 5)
-            let next = (dir == .increment) ? min(currentTime + step, duration) : max(currentTime - step, 0)
-            onSeekCommitted(next)
-        }
     }
 }

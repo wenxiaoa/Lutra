@@ -63,8 +63,8 @@ struct LibraryGridView: View {
     @ViewState private var sortOption: LibrarySortOption = .latest
     @ViewState private var isLoading = false
     @ViewState private var isLoadingMore = false
-    @ViewState private var loadError: NetworkFailure? = nil
-    @ViewState private var loadGeneration: UInt64 = 0
+    @ViewState private var queryGeneration: UInt64 = 0
+    @ViewState private var nextPageTask: Task<Void, Never>? = nil
 
     private let pageSize = 36
 
@@ -73,16 +73,10 @@ struct LibraryGridView: View {
             if isLoading && items.isEmpty {
                 return "\(subtitle)  ·  正在同步..."
             }
-            if loadError != nil && items.isEmpty {
-                return "\(subtitle)  ·  加载失败"
-            }
             return totalCount > 0 ? "\(subtitle)  ·  共 \(totalCount) 部作品" : subtitle
         }
         if isLoading && items.isEmpty {
             return "正在统计作品..."
-        }
-        if loadError != nil && items.isEmpty {
-            return "加载失败，请重试"
         }
         return totalCount > 0 ? "共 \(totalCount) 部作品" : "暂无匹配作品"
     }
@@ -214,30 +208,6 @@ struct LibraryGridView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 120)
-                } else if let failure = loadError, items.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 38))
-                            .foregroundStyle(.white.opacity(0.45))
-                        Text(failure.userMessage.isEmpty ? "加载片库失败" : failure.userMessage)
-                            .font(.headline)
-                            .foregroundStyle(.white.opacity(0.82))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 40)
-                        Button {
-                            Task { await reloadFromScratch() }
-                        } label: {
-                            Text("重试")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 8)
-                                .background(Color.white.opacity(0.95), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 120)
                 } else if items.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: isFavoriteOnly ? "heart.slash" : "film.stack")
@@ -275,7 +245,7 @@ struct LibraryGridView: View {
                             )
                             .onAppear {
                                 if item.Id == items.last?.Id {
-                                    Task { await loadNextPageIfNeeded() }
+                                    scheduleLoadNextPageIfNeeded()
                                 }
                             }
                         }
@@ -290,71 +260,38 @@ struct LibraryGridView: View {
                             Spacer()
                         }
                         .padding(.vertical, 20)
-                    } else if let failure = loadError {
-                        HStack(spacing: 10) {
-                            Spacer()
-                            Text(failure.userMessage.isEmpty ? "加载更多失败" : failure.userMessage)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.68))
-                            Button("重试") {
-                                Task { await loadNextPageIfNeeded() }
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            Spacer()
-                        }
-                        .padding(.vertical, 16)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom, 56)
         }
-        .onChange(of: emby.activeProfileId) { _, _ in
-            loadGeneration &+= 1
-            items = []
-            totalCount = 0
-            genres = []
-            loadError = nil
-            isLoading = false
-            isLoadingMore = false
+        .onDisappear {
+            nextPageTask?.cancel()
+            nextPageTask = nil
+            queryGeneration &+= 1
         }
-        .task(id: "\(emby.activeProfileId ?? "")|\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")") {
+        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")") {
             selectedGenre = ""
-            guard let stamp = emby.currentSessionStamp else {
-                genres = []
-                return
-            }
             if personId == nil {
-                let fetched = await emby.fetchGenres(parentId: parentId, includeItemTypes: includeItemTypes, stamp: stamp)
-                if !Task.isCancelled && emby.isCurrentSession(stamp) {
-                    genres = fetched
-                }
+                genres = await emby.fetchGenres(parentId: parentId, includeItemTypes: includeItemTypes)
             } else {
                 genres = []
             }
         }
-        .task(id: "\(emby.activeProfileId ?? "")|\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")|\(isFavoriteOnly)|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(selectedGenre)") {
+        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")|\(isFavoriteOnly)|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(selectedGenre)") {
             await reloadFromScratch()
         }
     }
 
     private func reloadFromScratch() async {
-        loadGeneration &+= 1
-        let gen = loadGeneration
-        guard let stamp = emby.currentSessionStamp else {
-            items = []
-            totalCount = 0
-            loadError = nil
-            isLoading = false
-            isLoadingMore = false
-            return
-        }
-        isLoading = true
+        nextPageTask?.cancel()
+        nextPageTask = nil
+        queryGeneration &+= 1
+        let gen = queryGeneration
         isLoadingMore = false
-        loadError = nil
-        let result = await emby.fetchLibraryPageResult(
+        isLoading = true
+        let result = await emby.fetchLibraryPage(
             parentId: parentId,
             includeItemTypes: includeItemTypes,
             personId: personId,
@@ -364,45 +301,39 @@ struct LibraryGridView: View {
             watchedFilter: watchedFilter.boolValue,
             genre: selectedGenre.isEmpty ? nil : selectedGenre,
             startIndex: 0,
-            limit: pageSize,
-            stamp: stamp
+            limit: pageSize
         )
-        guard !Task.isCancelled, gen == loadGeneration, emby.isCurrentSession(stamp) else { return }
-        if let failure = result.failure, !failure.isCancellation {
-            self.items = []
-            self.totalCount = 0
-            self.loadError = failure
-        } else {
-            self.loadError = nil
-            self.items = result.items
-            self.totalCount = result.total
-        }
+        guard !Task.isCancelled, queryGeneration == gen else { return }
+        self.items = result.items
+        self.totalCount = result.total
         isLoading = false
     }
 
-    private func loadNextPageIfNeeded() async {
-        guard !isLoading && !isLoadingMore && items.count < totalCount,
-              let stamp = emby.currentSessionStamp else { return }
-        let gen = loadGeneration
+    private func scheduleLoadNextPageIfNeeded() {
+        guard !isLoading && !isLoadingMore && items.count < totalCount else { return }
+        let gen = queryGeneration
+        let startIdx = items.count
         isLoadingMore = true
-        loadError = nil
-        let next = await emby.fetchLibraryPageResult(
-            parentId: parentId,
-            includeItemTypes: includeItemTypes,
-            personId: personId,
-            sortBy: sortOption.sortBy,
-            sortOrder: sortOption.sortOrder,
-            isFavorite: isFavoriteOnly,
-            watchedFilter: watchedFilter.boolValue,
-            genre: selectedGenre.isEmpty ? nil : selectedGenre,
-            startIndex: items.count,
-            limit: pageSize,
-            stamp: stamp
-        )
-        guard !Task.isCancelled, gen == loadGeneration, emby.isCurrentSession(stamp) else { return }
-        if let failure = next.failure, !failure.isCancellation {
-            loadError = failure
-        } else {
+        nextPageTask?.cancel()
+        nextPageTask = Task {
+            let next = await emby.fetchLibraryPage(
+                parentId: parentId,
+                includeItemTypes: includeItemTypes,
+                personId: personId,
+                sortBy: sortOption.sortBy,
+                sortOrder: sortOption.sortOrder,
+                isFavorite: isFavoriteOnly,
+                watchedFilter: watchedFilter.boolValue,
+                genre: selectedGenre.isEmpty ? nil : selectedGenre,
+                startIndex: startIdx,
+                limit: pageSize
+            )
+            guard !Task.isCancelled, queryGeneration == gen else {
+                if queryGeneration == gen {
+                    isLoadingMore = false
+                }
+                return
+            }
             let existing = Set(items.map(\.Id))
             for newItem in next.items where !existing.contains(newItem.Id) {
                 items.append(newItem)
@@ -410,7 +341,8 @@ struct LibraryGridView: View {
             if next.total > 0 {
                 totalCount = next.total
             }
+            isLoadingMore = false
+            nextPageTask = nil
         }
-        isLoadingMore = false
     }
 }

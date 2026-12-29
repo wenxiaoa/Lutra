@@ -16,7 +16,14 @@ final class DiagnosticsLogger: @unchecked Sendable {
     static let shared = DiagnosticsLogger()
 
     static let maxEvents = 80
-    private static let subsystem = "com.local.lutra.mac"
+    private static var subsystem: String { ClientIdentity.bundleIdentifier }
+    private static var platformLabel: String {
+        #if os(tvOS)
+        return "tvOS"
+        #else
+        return "macOS"
+        #endif
+    }
 
     private let networkLogger = Logger(subsystem: subsystem, category: "network")
     private let playbackLogger = Logger(subsystem: subsystem, category: "playback")
@@ -96,7 +103,7 @@ final class DiagnosticsLogger: @unchecked Sendable {
         iso.formatOptions = [.withInternetDateTime]
 
         var lines: [String] = [
-            "Lutra Sanitized Diagnostics",
+            "Lutra Sanitized Diagnostics (\(Self.platformLabel))",
             "Version: \(ClientIdentity.appVersion) (Build \(ClientIdentity.buildNumber))",
             "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
             "Arch: arm64",

@@ -1,149 +1,12 @@
 import SwiftUI
 import AppKit
+import Observation
 import QuartzCore
+import os
 import CMPV
 
-// MARK: - Persistent ASS Render Mode, Compliant Readahead Buffer Profile & Discovered Track Models
-
-enum PlaybackBufferProfile: String, CaseIterable, Identifiable {
-    case standard = "standard"       // 256 MB (日常均衡)
-    case peakEvening = "evening"     // 1 GB (周末晚高峰抗抖动)
-    case ultraCinema = "ultra"       // 2 GB (重度单流预读)
-
-    static let storageKey = "lutra_buffer_profile_v1"
-
-    var id: String { rawValue }
-
-    var shortLabel: String {
-        switch self {
-        case .standard: return "标准缓冲 · 256 MB"
-        case .peakEvening: return "晚高峰抗卡顿 · 1 GB"
-        case .ultraCinema: return "重度单流预读 · 2 GB"
-        }
-    }
-
-    var settingsSubtitle: String {
-        switch self {
-        case .standard: return "适合网络顺畅时段，内存占用低（前向缓存 256 MB）"
-        case .peakEvening: return "推荐周末晚间开启：通过合法单流顺序预读 1 GB（约 25 分钟 1080p）熨平代理瞬时掉速"
-        case .ultraCinema: return "大内存 Mac 专享：单连接顺序预读最高 2 GB，开场暂停片刻即可缓冲大半部电影，零封号风险"
-        }
-    }
-
-    var demuxerMaxBytesOption: String {
-        switch self {
-        case .standard: return "256MiB"
-        case .peakEvening: return "1024MiB"
-        case .ultraCinema: return "2048MiB"
-        }
-    }
-
-    var demuxerMaxBackBytesOption: String {
-        switch self {
-        case .standard: return "64MiB"
-        case .peakEvening: return "160MiB"
-        case .ultraCinema: return "256MiB"
-        }
-    }
-
-    var cacheSecsOption: String {
-        switch self {
-        case .standard: return "120"
-        case .peakEvening: return "900"
-        case .ultraCinema: return "1800"
-        }
-    }
-
-    var readaheadSecsOption: String {
-        switch self {
-        case .standard: return "40"
-        case .peakEvening: return "180"
-        case .ultraCinema: return "360"
-        }
-    }
-}
-
-enum ASSRenderMode: String, CaseIterable, Identifiable {
-    case nativeEffects = "native"   // 默认：原版特效 (libass)
-    case minimalRestyle = "restyle" // 可选：极简重排 (SwiftUI)
-
-    static let storageKey = "lutra_ass_render_mode"
-
-    var id: String { rawValue }
-
-    var menuTitle: String {
-        switch self {
-        case .nativeEffects: return "原版特效"
-        case .minimalRestyle: return "极简重排"
-        }
-    }
-}
-
-struct MPVTrackItem: Identifiable, Hashable {
-    let id: Int          // mpv track id (aid / sid)
-    let type: String     // "audio" or "sub"
-    let title: String
-    let lang: String
-    let codec: String
-    let externalFilename: String
-    let isSelected: Bool
-
-    var isGraphicalBitmap: Bool {
-        let c = codec.lowercased()
-        return c.contains("pgs") || c.contains("dvd") || c.contains("dvb") || c.contains("vobsub") || c.contains("xsub")
-    }
-
-    var isASSTrack: Bool {
-        let c = codec.lowercased()
-        if c == "ass" || c == "ssa" { return true }
-        let ext = (externalFilename as NSString).pathExtension.lowercased()
-        if ext == "ass" || ext == "ssa" { return true }
-        let upperTitle = title.uppercased()
-        return upperTitle.contains("(ASS)") || upperTitle.contains("(SSA)")
-    }
-
-    var displayLabel: String {
-        var parts: [String] = []
-        if !title.isEmpty { parts.append(title) }
-        if !lang.isEmpty && !title.localizedCaseInsensitiveContains(lang) {
-            parts.append(lang)
-        }
-        if !codec.isEmpty && !title.localizedCaseInsensitiveContains(codec) {
-            parts.append(codec.uppercased())
-        }
-        return parts.isEmpty ? "#\(id)" : parts.joined(separator: " · ")
-    }
-}
-
-struct MPVChapterItem: Identifiable, Hashable {
-    let id: Int
-    let title: String
-    let timeSeconds: Double
-}
-
-struct ExternalServerSubtitle: Hashable {
-    let url: String
-    let title: String
-    let lang: String
-    let autoSelect: Bool
-}
-
-// MARK: - Isolated High-Frequency Timeline & Subtitle States (Zero Parent View Re-renders!)
-
-@MainActor
-final class MPVTimelineState: ObservableObject {
-    @Published var currentTime: Double = 0
-    @Published var duration: Double = 0
-    @Published var cachedUntilTime: Double = 0
-    @Published var cacheSpeedBytesPerSec: Double = 0
-}
-
-@MainActor
-final class MPVSubtitleState: ObservableObject {
-    @Published var bottomLines: [String] = []
-    @Published var topLines: [String] = []
-    @Published var usesNativeRenderer: Bool = false
-}
+// Shared PlaybackBufferProfile, MPVTrackItem, MPVChapterItem, ExternalServerSubtitle,
+// ASSRenderMode, MPVTimelineState & MPVSubtitleState are defined in Sources/Lutra/Models/PlayerSharedModels.swift.
 
 // MARK: - SwiftUI Representable Wrapper
 
@@ -246,22 +109,44 @@ final class MPVHostView: NSView {
 
 // MARK: - Background MPV Engine Worker
 
-private final class MPVAsyncEngine {
-    /// Dedicated retained callback box so `mpv_set_wakeup_callback` can NEVER dereference a freed engine.
-    private final class WakeupContext {
-        weak var engine: MPVAsyncEngine?
-        init(engine: MPVAsyncEngine) { self.engine = engine }
+/// Retained C-callback trampoline for `mpv_set_wakeup_callback` so libmpv can never dereference
+/// a deallocating `MPVAsyncEngine`. Invalidated under lock before `mpv_terminate_destroy`.
+private final class MPVWakeupBox {
+    private var lock = os_unfair_lock()
+    private weak var engine: MPVAsyncEngine?
+    private var invalidated = false
+
+    init(engine: MPVAsyncEngine) {
+        self.engine = engine
     }
 
+    func trigger() {
+        os_unfair_lock_lock(&lock)
+        let target = invalidated ? nil : engine
+        os_unfair_lock_unlock(&lock)
+        target?.scheduleDrainEvents()
+    }
+
+    func invalidate() {
+        os_unfair_lock_lock(&lock)
+        invalidated = true
+        engine = nil
+        os_unfair_lock_unlock(&lock)
+    }
+}
+
+private final class MPVAsyncEngine {
     private let queue = DispatchQueue(label: "com.embytv.mpv.engine", qos: .userInitiated)
     private var mpv: OpaquePointer?
-    private var wakeupContextPtr: UnsafeMutableRawPointer?
+    private var wakeupBox: MPVWakeupBox?
+    private var wakeupBoxPtr: UnsafeMutableRawPointer?
     private var retainedBridge: CMPVRenderBridge?
     private var isShuttingDown = false
+    private var activeGeneration: UInt64 = 0
     private var lastTimePublish: CFAbsoluteTime = 0
 
     var onReadyForRenderContext: ((OpaquePointer) -> Void)?
-    var onStateEvent: ((MPVEngineSnapshotUpdate) -> Void)?
+    var onStateEvent: ((UInt64, MPVEngineSnapshotUpdate) -> Void)?
 
     enum MPVEngineSnapshotUpdate {
         case pause(Bool)
@@ -276,7 +161,7 @@ private final class MPVAsyncEngine {
         case chapters([MPVChapterItem])
         case subtitlePayload(plain: String, ass: String)
         case fileLoaded
-        case eofReached(Bool)
+        case eofReached
         case error(String)
     }
 
@@ -321,16 +206,20 @@ private final class MPVAsyncEngine {
         self.mpv = handle
 
         if useMetalVulkan && metalWid != 0 {
-            // Native Apple Metal (CAMetalLayer + MoltenVK + libplacebo vo=gpu-next via embedded 'moltenvk' --wid context):
-            // Unlocks zero-copy VK_EXT_metal_objects, VK_EXT_hdr_metadata, and full Dolby Vision Profile 5/8 dynamic RPU reshaping
-            // strictly inside our own CAMetalLayer (never 'macvk', which spawns a standalone mpv NSWindow!).
+            // Native Apple Metal (CAMetalLayer + MoltenVK + libplacebo vo=gpu-next):
+            // Unlocks zero-copy VK_EXT_metal_objects, VK_EXT_hdr_metadata, and full Dolby Vision Profile 5/8 dynamic RPU reshaping!
             var widVal = metalWid
-            mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
-            setOption(handle, "vo", "gpu-next")
-            setOption(handle, "gpu-api", "vulkan")
-            setOption(handle, "gpu-context", "moltenvk")
-            setOption(handle, "tone-mapping", "spline")
-            setOption(handle, "hdr-compute-peak", "yes")
+            let widStatus = mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &widVal)
+            if widStatus < 0 {
+                fputs("[MPVAsyncEngine] wid option rejected (\(widStatus)); falling back to vo=libmpv\n", stderr)
+                setOption(handle, "vo", "libmpv")
+            } else {
+                setOption(handle, "vo", "gpu-next")
+                setOption(handle, "gpu-api", "vulkan")
+                setOption(handle, "gpu-context", "macvk")
+                setOption(handle, "tone-mapping", "spline")
+                setOption(handle, "hdr-compute-peak", "yes")
+            }
         } else {
             setOption(handle, "vo", "libmpv")
         }
@@ -351,10 +240,10 @@ private final class MPVAsyncEngine {
 
         // Compliant Single-Connection Sequential Readahead Cache + Automatic Transient Reconnect
         setOption(handle, "cache", "yes")
-        setOption(handle, "cache-secs", bufferProfile.cacheSecsOption)
-        setOption(handle, "demuxer-readahead-secs", bufferProfile.readaheadSecsOption)
-        setOption(handle, "demuxer-max-bytes", bufferProfile.demuxerMaxBytesOption)
-        setOption(handle, "demuxer-max-back-bytes", bufferProfile.demuxerMaxBackBytesOption)
+        setOption(handle, "cache-secs", bufferProfile.cacheSecs)
+        setOption(handle, "demuxer-readahead-secs", bufferProfile.readaheadSecs)
+        setOption(handle, "demuxer-max-bytes", bufferProfile.demuxerMaxBytes)
+        setOption(handle, "demuxer-max-back-bytes", bufferProfile.demuxerBackBytes)
         setOption(handle, "network-timeout", "25")
         setOption(handle, "stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
 
@@ -369,7 +258,6 @@ private final class MPVAsyncEngine {
         if status < 0 {
             mpv_terminate_destroy(handle)
             self.mpv = nil
-            DiagnosticsLogger.shared.record(category: "playback", route: "/player/mpv/init", outcome: "init-error:\(status)", isError: true)
             emit(.error("初始化播放引擎失败（\(status)）"))
             return
         }
@@ -393,14 +281,15 @@ private final class MPVAsyncEngine {
         mpv_observe_property(handle, 18, "sub-text-ass", MPV_FORMAT_STRING)
         mpv_observe_property(handle, 19, "vo-configured", MPV_FORMAT_FLAG)
 
-        let box = WakeupContext(engine: self)
-        let boxPtr = Unmanaged.passRetained(box).toOpaque()
-        self.wakeupContextPtr = boxPtr
+        let box = MPVWakeupBox(engine: self)
+        let retainedBoxPtr = Unmanaged.passRetained(box).toOpaque()
+        self.wakeupBox = box
+        self.wakeupBoxPtr = retainedBoxPtr
         mpv_set_wakeup_callback(handle, { ctx in
             guard let ctx else { return }
-            let wakeupBox = Unmanaged<WakeupContext>.fromOpaque(ctx).takeUnretainedValue()
-            wakeupBox.engine?.scheduleDrainEvents()
-        }, boxPtr)
+            let box = Unmanaged<MPVWakeupBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.trigger()
+        }, retainedBoxPtr)
 
         let readyCB = onReadyForRenderContext
         DispatchQueue.main.async {
@@ -409,6 +298,7 @@ private final class MPVAsyncEngine {
     }
 
     func loadStream(
+        generation: UInt64,
         url: URL,
         headers: [String: String],
         proxyURL: String?,
@@ -419,6 +309,7 @@ private final class MPVAsyncEngine {
     ) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isShuttingDown else { return }
+            self.activeGeneration = generation
             self.hasFileLoaded = false
             self.pendingExternalSubtitles = externalSubtitles
             self.pendingAudioOrdinal = preferredAudioOrdinal
@@ -459,6 +350,13 @@ private final class MPVAsyncEngine {
         }
     }
 
+    func refreshSubtitleSnapshot() {
+        queue.async { [weak self] in
+            guard let self, let handle = self.mpv, !self.isShuttingDown else { return }
+            self.queryAndEmitCurrentSubtitleOnQueue(handle)
+        }
+    }
+
     func screenshotToFile(path: String, completion: @escaping @Sendable (Bool) -> Void) {
         queue.async { [weak self] in
             guard let self, let handle = self.mpv, !self.isShuttingDown else {
@@ -486,13 +384,6 @@ private final class MPVAsyncEngine {
         }
     }
 
-    func refreshSubtitleSnapshot() {
-        queue.async { [weak self] in
-            guard let self, let handle = self.mpv, !self.isShuttingDown else { return }
-            self.queryAndEmitCurrentSubtitleOnQueue(handle)
-        }
-    }
-
     private func queryAndEmitCurrentSubtitleOnQueue(_ handle: OpaquePointer) {
         var plain = ""
         if let cStr = mpv_get_property_string(handle, "sub-text") {
@@ -509,27 +400,42 @@ private final class MPVAsyncEngine {
         emit(.subtitlePayload(plain: plain, ass: ass))
     }
 
-    func shutdown() {
-        // Strongly retain `self` until wakeup callback deregistration, mpv_terminate_destroy,
-        // WakeupContext release, and CAMetalLayer bridge release ALL complete in exact order.
+    deinit {
+        destroyHandleLocked()
+    }
+
+    private func destroyHandleLocked() {
+        wakeupBox?.invalidate()
+        if let handle = mpv {
+            mpv_set_wakeup_callback(handle, nil, nil)
+            mpv = nil
+            mpv_terminate_destroy(handle)
+        }
+        if let ptr = wakeupBoxPtr {
+            wakeupBoxPtr = nil
+            Unmanaged<MPVWakeupBox>.fromOpaque(ptr).release()
+        }
+        wakeupBox = nil
+    }
+
+    func shutdown(waitTimeout: TimeInterval = 0) {
+        let group = DispatchGroup()
+        if waitTimeout > 0 { group.enter() }
         queue.async { [self] in
+            defer { if waitTimeout > 0 { group.leave() } }
             guard !self.isShuttingDown else { return }
             self.isShuttingDown = true
-            if let handle = self.mpv {
-                mpv_set_wakeup_callback(handle, nil, nil)
-                mpv_terminate_destroy(handle)
-                self.mpv = nil
-            }
-            if let ptr = self.wakeupContextPtr {
-                self.wakeupContextPtr = nil
-                let box = Unmanaged<WakeupContext>.fromOpaque(ptr).takeRetainedValue()
-                box.engine = nil
-            }
+            self.activeGeneration &+= 1
+            self.destroyHandleLocked()
+            // Release CAMetalLayer bridge AFTER mpv_terminate_destroy finishes tearing down MoltenVK swapchain!
             self.retainedBridge = nil
+        }
+        if waitTimeout > 0 {
+            _ = group.wait(timeout: .now() + waitTimeout)
         }
     }
 
-    private func scheduleDrainEvents() {
+    fileprivate func scheduleDrainEvents() {
         queue.async { [weak self] in
             self?.drainEventsOnQueue()
         }
@@ -580,11 +486,10 @@ private final class MPVAsyncEngine {
             if let endPtr = ev.data?.assumingMemoryBound(to: mpv_event_end_file.self) {
                 let endInfo = endPtr.pointee
                 if endInfo.reason == MPV_END_FILE_REASON_ERROR {
-                    DiagnosticsLogger.shared.record(category: "playback", route: "/player/mpv/stream", outcome: "end-file-error:\(endInfo.error)", isError: true)
                     let errStr = EmbyService.redactSensitiveTokens(in: String(cString: mpv_error_string(endInfo.error)))
-                    emit(.error("视频流加载失败：\(errStr)（请检查代理连接或切换备用线路）"))
+                    emit(.error("视频流加载失败：\(errStr)（请检查网络连接或服务器状态）"))
                 } else if endInfo.reason == MPV_END_FILE_REASON_EOF {
-                    emit(.eofReached(true))
+                    emit(.eofReached)
                 }
             }
 
@@ -615,8 +520,8 @@ private final class MPVAsyncEngine {
             }
 
         case "eof-reached":
-            if prop.format == MPV_FORMAT_FLAG, let ptr = prop.data?.assumingMemoryBound(to: CInt.self) {
-                emit(.eofReached(ptr.pointee != 0))
+            if prop.format == MPV_FORMAT_FLAG, let ptr = prop.data?.assumingMemoryBound(to: CInt.self), ptr.pointee != 0 {
+                emit(.eofReached)
             }
 
         case "time-pos":
@@ -782,9 +687,11 @@ private final class MPVAsyncEngine {
     }
 
     private func emit(_ update: MPVEngineSnapshotUpdate) {
+        guard !isShuttingDown else { return }
+        let gen = activeGeneration
         let cb = onStateEvent
         DispatchQueue.main.async {
-            cb?(update)
+            cb?(gen, update)
         }
     }
 
@@ -884,8 +791,8 @@ final class MPVPlayerController: ObservableObject {
     @Published var subtitleScale: Double = 1.0
     @Published var subtitleDelay: Double = 0.0
     @Published var audioDelay: Double = 0.0
-    @Published var assRenderMode: ASSRenderMode = .nativeEffects
-    @Published var bufferProfile: PlaybackBufferProfile = .standard
+    @Published var assRenderMode: ASSRenderMode = .current
+    @Published var bufferProfile: PlaybackBufferProfile = .current
     /// Optional extra upward offset (in points) when controls are hidden (0 = crisp Apple TV bottom 24pt default)
     @Published var subtitleExtraLiftPt: Double = 0.0
     @Published var isCropToFill: Bool = false
@@ -911,8 +818,8 @@ final class MPVPlayerController: ObservableObject {
     private var latestSilentCacheSpeed: Double = 0
     private var latestRawSubPlain: String = ""
     private var latestRawSubAss: String = ""
+    private var activeGeneration: UInt64 = 0
     private var isShutDown = false
-    private var scheduledRefreshTasks: [UUID: Task<Void, Never>] = [:]
 
     /// Always returns the real-time playback position even while HUD telemetry updates are suspended (`showHUD == false`).
     var accuratePlaybackTime: Double {
@@ -923,13 +830,11 @@ final class MPVPlayerController: ObservableObject {
         let savedVol = UserDefaults.standard.object(forKey: "emby_player_volume") as? Double ?? 100.0
         let savedScale = UserDefaults.standard.object(forKey: "emby_sub_scale") as? Double ?? 1.0
         let savedIdleLift = UserDefaults.standard.object(forKey: "emby_sub_idle_lift_pt") as? Double ?? 0.0
-        let savedASSModeRaw = UserDefaults.standard.string(forKey: ASSRenderMode.storageKey) ?? ASSRenderMode.nativeEffects.rawValue
-        let savedBufRaw = UserDefaults.standard.string(forKey: PlaybackBufferProfile.storageKey) ?? PlaybackBufferProfile.peakEvening.rawValue
         self.volume = min(max(savedVol, 0), 130)
         self.subtitleScale = min(max(savedScale, 0.5), 2.5)
         self.subtitleExtraLiftPt = min(max(savedIdleLift, 0), 60)
-        self.assRenderMode = ASSRenderMode(rawValue: savedASSModeRaw) ?? .nativeEffects
-        self.bufferProfile = PlaybackBufferProfile(rawValue: savedBufRaw) ?? .peakEvening
+        self.assRenderMode = .current
+        self.bufferProfile = .current
         self.attachedBridge = renderBridge
 
         engine.onReadyForRenderContext = { [weak self] handle in
@@ -944,9 +849,9 @@ final class MPVPlayerController: ObservableObject {
             }
         }
 
-        engine.onStateEvent = { [weak self] event in
+        engine.onStateEvent = { [weak self] generation, event in
             Task { @MainActor in
-                self?.applyEngineUpdate(event)
+                self?.applyEngineUpdate(event, generation: generation)
             }
         }
 
@@ -955,11 +860,11 @@ final class MPVPlayerController: ObservableObject {
 
     func setBufferProfile(_ profile: PlaybackBufferProfile) {
         bufferProfile = profile
-        UserDefaults.standard.set(profile.rawValue, forKey: PlaybackBufferProfile.storageKey)
-        engine.setProperty("cache-secs", profile.cacheSecsOption)
-        engine.setProperty("demuxer-readahead-secs", profile.readaheadSecsOption)
-        engine.setProperty("demuxer-max-bytes", profile.demuxerMaxBytesOption)
-        engine.setProperty("demuxer-max-back-bytes", profile.demuxerMaxBackBytesOption)
+        PlaybackBufferProfile.current = profile
+        engine.setProperty("cache-secs", profile.cacheSecs)
+        engine.setProperty("demuxer-readahead-secs", profile.readaheadSecs)
+        engine.setProperty("demuxer-max-bytes", profile.demuxerMaxBytes)
+        engine.setProperty("demuxer-max-back-bytes", profile.demuxerBackBytes)
     }
 
     func attachBridge(_ bridge: CMPVRenderBridge) {
@@ -986,6 +891,8 @@ final class MPVPlayerController: ObservableObject {
         preferredEmbeddedSubOrdinal: Int?
     ) {
         guard !isShutDown else { return }
+        activeGeneration &+= 1
+        let loadGen = activeGeneration
         isBuffering = true
         hasFirstFrame = false
         didReachEOF = false
@@ -1003,11 +910,12 @@ final class MPVPlayerController: ObservableObject {
         subtitleState.topLines = []
 
         let action = { [weak self] in
-            guard let self, !self.isShutDown else { return }
+            guard let self, !self.isShutDown, self.activeGeneration == loadGen else { return }
             if let bridge = self.attachedBridge, let handle = self.readyHandle, !bridge.hasRenderContext {
                 bridge.attachMPVHandle(handle)
             }
             self.engine.loadStream(
+                generation: loadGen,
                 url: url,
                 headers: headers,
                 proxyURL: proxyURL,
@@ -1026,9 +934,6 @@ final class MPVPlayerController: ObservableObject {
             }
             if abs(self.audioDelay) >= 0.01 {
                 self.engine.setProperty("audio-delay", String(format: "%.2f", self.audioDelay))
-            }
-            if self.isCropToFill {
-                self.engine.setProperty("panscan", "1.0")
             }
         }
 
@@ -1078,7 +983,6 @@ final class MPVPlayerController: ObservableObject {
 
     func seekAbsolute(to seconds: Double) {
         let clamped = max(seconds, 0)
-        if didReachEOF { didReachEOF = false }
         latestSilentTimePos = clamped
         timeline.currentTime = clamped
         engine.command(["seek", String(format: "%.2f", clamped), "absolute"])
@@ -1086,7 +990,6 @@ final class MPVPlayerController: ObservableObject {
 
     func seekRelative(by delta: Double) {
         let target = max(accuratePlaybackTime + delta, 0)
-        if didReachEOF { didReachEOF = false }
         latestSilentTimePos = target
         timeline.currentTime = target
         engine.command(["seek", String(format: "%.2f", delta), "relative"])
@@ -1097,7 +1000,10 @@ final class MPVPlayerController: ObservableObject {
             isPlaying = false
         }
         engine.command([forward ? "frame-step" : "frame-back-step"])
-        scheduleDelayedRefresh(delays: [0.04], refreshSubtitles: false, forceRedraw: true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            self?.attachedBridge?.markForceRedraw()
+        }
     }
 
     /// Cycles through `关闭 -> Track 1 -> Track 2 -> ... -> 关闭` and returns the active track label for HUD feedback.
@@ -1142,7 +1048,10 @@ final class MPVPlayerController: ObservableObject {
         UserDefaults.standard.set(scale, forKey: "emby_sub_scale")
         engine.setProperty("sub-scale", String(format: "%.2f", scale))
         if !isPlaying {
-            scheduleDelayedRefresh(delays: [0.03], refreshSubtitles: false, forceRedraw: true)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 30_000_000)
+                self?.attachedBridge?.markForceRedraw()
+            }
         }
     }
 
@@ -1150,14 +1059,6 @@ final class MPVPlayerController: ObservableObject {
         let clamped = round(exactSeconds * 100.0) / 100.0
         subtitleDelay = clamped
         engine.setProperty("sub-delay", String(format: "%.2f", clamped))
-    }
-
-    func adjustSubtitleDelay(by delta: Double) {
-        let next = (delta == 0) ? 0.0 : round((subtitleDelay + delta) * 100.0) / 100.0
-        subtitleDelay = next
-        engine.setProperty("sub-delay", String(format: "%.2f", next))
-        engine.refreshSubtitleSnapshot()
-        scheduleDelayedRefresh(delays: [0.04], refreshSubtitles: true, forceRedraw: true)
     }
 
     func setAudioDelay(_ exactSeconds: Double) {
@@ -1231,19 +1132,37 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
+    func adjustSubtitleDelay(by delta: Double) {
+        let next = (delta == 0) ? 0.0 : round((subtitleDelay + delta) * 100.0) / 100.0
+        subtitleDelay = next
+        engine.setProperty("sub-delay", String(format: "%.2f", next))
+        engine.refreshSubtitleSnapshot()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            self?.engine.refreshSubtitleSnapshot()
+            self?.attachedBridge?.markForceRedraw()
+        }
+    }
+
     func setASSRenderMode(_ mode: ASSRenderMode) {
         guard assRenderMode != mode else { return }
         assRenderMode = mode
         UserDefaults.standard.set(mode.rawValue, forKey: ASSRenderMode.storageKey)
         syncSubtitleRenderPipeline()
         engine.refreshSubtitleSnapshot()
-        scheduleDelayedRefresh(delays: [0.03], refreshSubtitles: false, forceRedraw: true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            self?.attachedBridge?.markForceRedraw()
+        }
     }
 
     func toggleCropToFill() {
         isCropToFill.toggle()
         engine.setProperty("panscan", isCropToFill ? "1.0" : "0.0")
-        scheduleDelayedRefresh(delays: [0.03], refreshSubtitles: false, forceRedraw: true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            self?.attachedBridge?.markForceRedraw()
+        }
     }
 
     func selectAudioTrack(id: Int) {
@@ -1267,7 +1186,11 @@ final class MPVPlayerController: ObservableObject {
             syncSubtitleRenderPipeline()
             engine.refreshSubtitleSnapshot()
         }
-        scheduleDelayedRefresh(delays: [0.04], refreshSubtitles: true, forceRedraw: true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            self?.engine.refreshSubtitleSnapshot()
+            self?.attachedBridge?.markForceRedraw()
+        }
     }
 
     func addExternalSubtitle(fileOrURL: String, title: String? = nil, lang: String? = nil) {
@@ -1289,26 +1212,13 @@ final class MPVPlayerController: ObservableObject {
         }
 
         // Force paused-frame refresh once libmpv finishes indexing the newly added subtitle file
-        scheduleDelayedRefresh(delays: [0.06, 0.18], refreshSubtitles: true, forceRedraw: true)
-    }
-
-    private func scheduleDelayedRefresh(delays: [Double], refreshSubtitles: Bool, forceRedraw: Bool) {
-        for delay in delays {
-            let token = UUID()
-            let nanos = UInt64(max(delay, 0) * 1_000_000_000)
-            let task = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: nanos)
-                guard let self else { return }
-                defer { self.scheduledRefreshTasks.removeValue(forKey: token) }
-                guard !Task.isCancelled, !self.isShutDown else { return }
-                if refreshSubtitles {
-                    self.engine.refreshSubtitleSnapshot()
-                }
-                if forceRedraw {
-                    self.attachedBridge?.markForceRedraw()
-                }
+        for delayNs in [UInt64(60_000_000), UInt64(180_000_000)] {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, !self.isShutDown else { return }
+                self.engine.refreshSubtitleSnapshot()
+                self.attachedBridge?.markForceRedraw()
             }
-            scheduledRefreshTasks[token] = task
         }
     }
 
@@ -1357,18 +1267,20 @@ final class MPVPlayerController: ObservableObject {
     func shutdown() {
         guard !isShutDown else { return }
         isShutDown = true
-        for task in scheduledRefreshTasks.values {
-            task.cancel()
-        }
-        scheduledRefreshTasks.removeAll()
+        activeGeneration &+= 1
+        onPeriodicProgressTick = nil
         pendingLoadAction = nil
+        attachedBridge?.onFirstFrameRendered = nil
         attachedBridge?.destroyRenderContext()
         readyHandle = nil
-        engine.shutdown()
+        engine.shutdown(waitTimeout: 1.5)
     }
 
-    private func applyEngineUpdate(_ update: MPVAsyncEngine.MPVEngineSnapshotUpdate) {
+    private func applyEngineUpdate(_ update: MPVAsyncEngine.MPVEngineSnapshotUpdate, generation: UInt64) {
         guard !isShutDown else { return }
+        if generation != 0 && generation != activeGeneration {
+            return
+        }
         switch update {
         case .pause(let paused):
             if self.isPlaying == paused { self.isPlaying = !paused }
@@ -1443,11 +1355,8 @@ final class MPVPlayerController: ObservableObject {
             if abs(self.audioDelay) >= 0.01 {
                 self.engine.setProperty("audio-delay", String(format: "%.2f", self.audioDelay))
             }
-            if self.isCropToFill {
-                self.engine.setProperty("panscan", "1.0")
-            }
-        case .eofReached(let reached):
-            if self.didReachEOF != reached { self.didReachEOF = reached }
+        case .eofReached:
+            self.didReachEOF = true
         case .error(let msg):
             self.playerError = msg
             self.isBuffering = false

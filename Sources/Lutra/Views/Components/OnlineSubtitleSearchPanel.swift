@@ -25,8 +25,6 @@ struct OnlineSubtitleSearchPanel: View {
     @ViewState private var activeDownloadedId: String? = nil
     @ViewState private var errorBanner: String? = nil
     @ViewState private var warningBanner: String? = nil
-    @ViewState private var showAssrtTokenBar: Bool = false
-    @ViewState private var assrtTokenDraft: String = ""
 
     private var filteredResults: [OnlineSubtitleCandidate] {
         results.filter { $0.matches(filter: selectedFilter) }
@@ -55,28 +53,6 @@ struct OnlineSubtitleSearchPanel: View {
 
                 Spacer(minLength: 4)
 
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        assrtTokenDraft = subtitleService.assrtToken
-                        showAssrtTokenBar.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 3.5) {
-                        Image(systemName: subtitleService.assrtToken.isEmpty ? "key" : "key.fill")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text("射手源")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(.white.opacity(showAssrtTokenBar || !subtitleService.assrtToken.isEmpty ? 0.92 : 0.58))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule().fill(Color.white.opacity(showAssrtTokenBar ? 0.18 : 0.08))
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("配置可选的伪射手网 (assrt.net) API Token 扩展源")
-
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .bold))
@@ -88,47 +64,6 @@ struct OnlineSubtitleSearchPanel: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 14)
-
-            // Optional Inline Assrt Token Input Bar
-            if showAssrtTokenBar {
-                HStack(spacing: 8) {
-                    SecureField("可选：输入 assrt.net API Token 扩展片源", text: $assrtTokenDraft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white)
-
-                    Button {
-                        let res = subtitleService.updateAssrtToken(assrtTokenDraft)
-                        if res.isSuccess {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                showAssrtTokenBar = false
-                            }
-                            Task { await performSearch(useCustomText: false) }
-                        } else {
-                            errorBanner = res.errorDescription ?? "无法将射手网 API Token 写入钥匙串"
-                        }
-                    } label: {
-                        Text("保存")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.white.opacity(0.94), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
-                        )
-                )
-                .padding(.horizontal, 14)
-            }
 
             // 2. Editable Keyword Search Bar
             HStack(spacing: 8) {
@@ -291,15 +226,14 @@ struct OnlineSubtitleSearchPanel: View {
         .frame(maxHeight: maxPanelHeight)
         .liquidGlassRounded(cornerRadius: 22)
         .shadow(color: .black.opacity(0.56), radius: 24, y: 10)
-        .task(id: "\(emby.activeProfileId ?? "")|\(item.Id)") {
+        .task(id: item.Id) {
             queryText = OnlineSubtitleService.defaultQuery(for: item)
-            activeDownloadedId = subtitleService.savedSubtitles(for: item.Id, profileId: emby.activeProfileId).first(where: \.isSelectedDefault)?.id
+            activeDownloadedId = subtitleService.savedSubtitles(for: item.Id, profileID: emby.activeProfileId).first(where: \.isSelectedDefault)?.id
             await performSearch(useCustomText: false)
         }
     }
 
     private func performSearch(useCustomText: Bool) async {
-        let stamp = emby.currentSessionStamp
         errorBanner = nil
         warningBanner = nil
         isSearching = true
@@ -310,13 +244,11 @@ struct OnlineSubtitleSearchPanel: View {
             customQuery: useCustomText ? queryText : nil,
             emby: emby
         )
-        guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
         results = fetched
         isSearching = false
     }
 
     private func selectAndDownload(_ candidate: OnlineSubtitleCandidate) async {
-        let stamp = emby.currentSessionStamp
         errorBanner = nil
         warningBanner = nil
         downloadingId = candidate.id
@@ -329,14 +261,10 @@ struct OnlineSubtitleSearchPanel: View {
                 targetDurationSeconds: targetDurationSeconds,
                 emby: emby
             )
-            guard !Task.isCancelled, emby.isCurrentSession(stamp) else { return }
             activeDownloadedId = candidate.id
             warningBanner = result.qualityWarning
             onSubtitleDownloaded(result.saved, result.localURL, result.utf8Content)
-        } catch is CancellationError {
-            return
         } catch {
-            guard emby.isCurrentSession(stamp) else { return }
             errorBanner = error.localizedDescription
         }
     }

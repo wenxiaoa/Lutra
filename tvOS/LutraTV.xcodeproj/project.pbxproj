@@ -1,0 +1,589 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		02E07B45E141C051FB3AE54C /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 59BA3F8422D01D3FF7B31273 /* AVFoundation.framework */; };
+		09A6DFC192A944CACC2EC275 /* TVRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D59DB28DC49A971F9846A955 /* TVRootView.swift */; };
+		0ADEEA007D0C70F6FD142960 /* EmbyService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1B42786CCE09A31E394764B /* EmbyService.swift */; };
+		0CB9E8BD2CC5F1804DCEF299 /* EmbyService+LibraryPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 705C9F099C47BB20AA946991 /* EmbyService+LibraryPreferences.swift */; };
+		17E4FB3C80727D530A84E584 /* VTTParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF43620148F610C44C4B918D /* VTTParser.swift */; };
+		1940489E812ACA91154A54B1 /* EmbyService+Playback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 714FDBEAC13C00FE7D668E32 /* EmbyService+Playback.swift */; };
+		1A48D62FF9550FB7470C6890 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4099F8E9C880D1FD9B22E768 /* Assets.xcassets */; };
+		1B01716556AF82258EB44D8C /* TVSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AAE0D9FFD7154C8B70C47ED8 /* TVSettingsView.swift */; };
+		1C089F8FEF572F29F7BFFBC9 /* OnlineSubtitleService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 535D6332964EBC0F3AB1A2C8 /* OnlineSubtitleService.swift */; };
+		1E30460D9A272D5C4B168CA5 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 29C9A2F4A3B39328ACDAE2D3 /* Security.framework */; };
+		2226DD8957A79EC7DD5884EF /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BC32D2D92E1181AB653F22C8 /* Metal.framework */; };
+		23756B40E0AD787D4DA80E37 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAA857F74435FDA9EE64CB0E /* KeychainStore.swift */; };
+		29F8A1CBAB916CA081F7769A /* SeriesPlaybackMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71AD55523CDD56BDC41348D0 /* SeriesPlaybackMemory.swift */; };
+		2ACB8AA65BF9997F9008094F /* TVLiquidGlass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A4D1F64166606BB86844F6E /* TVLiquidGlass.swift */; };
+		309F453A9E717A198C40E048 /* EmbyService+UserDataSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5437D8D289351633A750703B /* EmbyService+UserDataSync.swift */; };
+		325D5104ECDD87143B345F68 /* CryptoKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7D6454B6A1FBDE768AFB6BA7 /* CryptoKit.framework */; };
+		34149844A0D5F2B109014C99 /* TVPlayerOverlays.swift in Sources */ = {isa = PBXBuildFile; fileRef = C815A957F65764DDF735C841 /* TVPlayerOverlays.swift */; };
+		391743FE587D7DC449E9D22B /* TVMediaDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F864A5AF1428E15F16419A57 /* TVMediaDetailView.swift */; };
+		435376850F769C2073B582B3 /* HomeSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = DEB49A3095BFF3C3C9B9F417 /* HomeSnapshotStore.swift */; };
+		43714406D7AD2BC99495EDE7 /* TVLoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B8512350C238C405FF60FE2 /* TVLoginView.swift */; };
+		4989C676415E870C62B493BC /* ClientIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 137B2A3A0AE0B7D6E73DDF88 /* ClientIdentity.swift */; };
+		52325C84DF1CA564C93952DE /* TVWatchNowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F5DB42E2A84D3721B3A9F1F /* TVWatchNowView.swift */; };
+		5ABA27FE3D8B51B8ADA6ABDC /* MPVKit in Frameworks */ = {isa = PBXBuildFile; productRef = C4313F9AE295AC1DDA0B289A /* MPVKit */; };
+		5C393F0A34CD1693441AF8DD /* OnlineSubtitleService+EncodingAndZip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6118927EFDFD7F665E012EEE /* OnlineSubtitleService+EncodingAndZip.swift */; };
+		5F92F6A2D333AC070DA6F155 /* LutraTVApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C9C312CA5CF194D3E1781D5 /* LutraTVApp.swift */; };
+		61F3BB87146D98E643ED9BA4 /* TVCinemaPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 009CF0B4C15C4E664D378291 /* TVCinemaPlayerView.swift */; };
+		62DCFE754654237655D3E9F9 /* EmbyService+ArtworkAndBrowsing.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBA4CE6C7F2CEA9A41BE31BE /* EmbyService+ArtworkAndBrowsing.swift */; };
+		68A4C4FC41360E48FB4F6BDC /* ZipArchiveExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85AAA437455282449B924498 /* ZipArchiveExtractor.swift */; };
+		729052F071DD620337561DA1 /* PlayerSessionLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BE9EA5BC4D033957A1468FB /* PlayerSessionLifecycle.swift */; };
+		72FB0557741CA5D4346CD857 /* PlayerSharedModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9328606D437EBC454CB03C0 /* PlayerSharedModels.swift */; };
+		75322C2BBE7D95D6D6C631F1 /* ImageIO.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F3E9F67C0D012A8B395BC9B8 /* ImageIO.framework */; };
+		813B42FCDE4DF8EAEB119A37 /* DiagnosticsLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 007258A9DC8315979E3ECB4C /* DiagnosticsLogger.swift */; };
+		89FA62B99697D625813D3649 /* TVMPVPlayerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 543F6A5186F4F54F9B4D3231 /* TVMPVPlayerEngine.swift */; };
+		8F068327CAA550D441B4007B /* NetworkSessionFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AA64A1DBBA1F00A13741E13 /* NetworkSessionFactory.swift */; };
+		91A965E26752873A0C9EBC04 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A240509B6651D95F128357A1 /* QuartzCore.framework */; };
+		94F3122F40D4F25352200423 /* TVBrowseViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39F01A2E612A56C662820EF2 /* TVBrowseViews.swift */; };
+		9B408149227B4F7B22F726D0 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 3905FC2E104899B871A29132 /* ZIPFoundation */; };
+		9FCC6AF5DEBA314FDB1C6A63 /* EmbyModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96E15EB5ED440826152F2FDB /* EmbyModels.swift */; };
+		B1FAF6B88DB38DA6E157634C /* StateAlias.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD7897951DF93C68AB6236D3 /* StateAlias.swift */; };
+		BA066CE1B69FAD5FDDF5B87F /* ImageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04F39C8343129E44E2E4CFB0 /* ImageCache.swift */; };
+		BB04F5A5F730A1E0B835449C /* MediaPlayer.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7251508B2E0E2F0C6C1BD998 /* MediaPlayer.framework */; };
+		C9F51521C86615D83D7C76FE /* EmbyService+FranchiseDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = B23A20145F7AFF8AB9BC8422 /* EmbyService+FranchiseDiscovery.swift */; };
+		D67F80BAC63A4632625DE731 /* NowPlayingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E78FB0F63FB4B06A0FDC2E5 /* NowPlayingManager.swift */; };
+		EA3C0FCF95DF4DD560A91C32 /* AVKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8EFA0C7AD1E84E6A80F6B8E1 /* AVKit.framework */; };
+		F5A6387A7ECCAC284ACD4129 /* TrickplayService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 785830696399B9E22C701D1E /* TrickplayService.swift */; };
+		FB16A736C71F9E2BC5DA24CE /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1E2CEC06E1487CE94201FA81 /* Network.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		007258A9DC8315979E3ECB4C /* DiagnosticsLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsLogger.swift; sourceTree = "<group>"; };
+		009CF0B4C15C4E664D378291 /* TVCinemaPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVCinemaPlayerView.swift; sourceTree = "<group>"; };
+		04F39C8343129E44E2E4CFB0 /* ImageCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageCache.swift; sourceTree = "<group>"; };
+		0C9C312CA5CF194D3E1781D5 /* LutraTVApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LutraTVApp.swift; sourceTree = "<group>"; };
+		137B2A3A0AE0B7D6E73DDF88 /* ClientIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientIdentity.swift; sourceTree = "<group>"; };
+		1B8512350C238C405FF60FE2 /* TVLoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVLoginView.swift; sourceTree = "<group>"; };
+		1E2CEC06E1487CE94201FA81 /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		29C9A2F4A3B39328ACDAE2D3 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		39F01A2E612A56C662820EF2 /* TVBrowseViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVBrowseViews.swift; sourceTree = "<group>"; };
+		4099F8E9C880D1FD9B22E768 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		535D6332964EBC0F3AB1A2C8 /* OnlineSubtitleService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnlineSubtitleService.swift; sourceTree = "<group>"; };
+		5437D8D289351633A750703B /* EmbyService+UserDataSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EmbyService+UserDataSync.swift"; sourceTree = "<group>"; };
+		543F6A5186F4F54F9B4D3231 /* TVMPVPlayerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVMPVPlayerEngine.swift; sourceTree = "<group>"; };
+		59BA3F8422D01D3FF7B31273 /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
+		6118927EFDFD7F665E012EEE /* OnlineSubtitleService+EncodingAndZip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OnlineSubtitleService+EncodingAndZip.swift"; sourceTree = "<group>"; };
+		705C9F099C47BB20AA946991 /* EmbyService+LibraryPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EmbyService+LibraryPreferences.swift"; sourceTree = "<group>"; };
+		714FDBEAC13C00FE7D668E32 /* EmbyService+Playback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EmbyService+Playback.swift"; sourceTree = "<group>"; };
+		71AD55523CDD56BDC41348D0 /* SeriesPlaybackMemory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeriesPlaybackMemory.swift; sourceTree = "<group>"; };
+		7251508B2E0E2F0C6C1BD998 /* MediaPlayer.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MediaPlayer.framework; path = System/Library/Frameworks/MediaPlayer.framework; sourceTree = SDKROOT; };
+		785830696399B9E22C701D1E /* TrickplayService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrickplayService.swift; sourceTree = "<group>"; };
+		7D6454B6A1FBDE768AFB6BA7 /* CryptoKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CryptoKit.framework; path = System/Library/Frameworks/CryptoKit.framework; sourceTree = SDKROOT; };
+		7E78FB0F63FB4B06A0FDC2E5 /* NowPlayingManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NowPlayingManager.swift; sourceTree = "<group>"; };
+		85AAA437455282449B924498 /* ZipArchiveExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZipArchiveExtractor.swift; sourceTree = "<group>"; };
+		8AA64A1DBBA1F00A13741E13 /* NetworkSessionFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkSessionFactory.swift; sourceTree = "<group>"; };
+		8B4A6F1F003A7B16C766224F /* LutraTV.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = LutraTV.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		8BE9EA5BC4D033957A1468FB /* PlayerSessionLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSessionLifecycle.swift; sourceTree = "<group>"; };
+		8EFA0C7AD1E84E6A80F6B8E1 /* AVKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVKit.framework; path = System/Library/Frameworks/AVKit.framework; sourceTree = SDKROOT; };
+		8F5DB42E2A84D3721B3A9F1F /* TVWatchNowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVWatchNowView.swift; sourceTree = "<group>"; };
+		96E15EB5ED440826152F2FDB /* EmbyModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbyModels.swift; sourceTree = "<group>"; };
+		9A4D1F64166606BB86844F6E /* TVLiquidGlass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVLiquidGlass.swift; sourceTree = "<group>"; };
+		A240509B6651D95F128357A1 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		AAE0D9FFD7154C8B70C47ED8 /* TVSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVSettingsView.swift; sourceTree = "<group>"; };
+		B23A20145F7AFF8AB9BC8422 /* EmbyService+FranchiseDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EmbyService+FranchiseDiscovery.swift"; sourceTree = "<group>"; };
+		BC32D2D92E1181AB653F22C8 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		C815A957F65764DDF735C841 /* TVPlayerOverlays.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVPlayerOverlays.swift; sourceTree = "<group>"; };
+		C9328606D437EBC454CB03C0 /* PlayerSharedModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSharedModels.swift; sourceTree = "<group>"; };
+		D59DB28DC49A971F9846A955 /* TVRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVRootView.swift; sourceTree = "<group>"; };
+		DAA857F74435FDA9EE64CB0E /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		DEB49A3095BFF3C3C9B9F417 /* HomeSnapshotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeSnapshotStore.swift; sourceTree = "<group>"; };
+		DF43620148F610C44C4B918D /* VTTParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VTTParser.swift; sourceTree = "<group>"; };
+		E1B42786CCE09A31E394764B /* EmbyService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbyService.swift; sourceTree = "<group>"; };
+		EBA4CE6C7F2CEA9A41BE31BE /* EmbyService+ArtworkAndBrowsing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EmbyService+ArtworkAndBrowsing.swift"; sourceTree = "<group>"; };
+		F3E9F67C0D012A8B395BC9B8 /* ImageIO.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ImageIO.framework; path = System/Library/Frameworks/ImageIO.framework; sourceTree = SDKROOT; };
+		F864A5AF1428E15F16419A57 /* TVMediaDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVMediaDetailView.swift; sourceTree = "<group>"; };
+		FD7897951DF93C68AB6236D3 /* StateAlias.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StateAlias.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		8E514FBE6AE999249D28C3B9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5ABA27FE3D8B51B8ADA6ABDC /* MPVKit in Frameworks */,
+				9B408149227B4F7B22F726D0 /* ZIPFoundation in Frameworks */,
+				02E07B45E141C051FB3AE54C /* AVFoundation.framework in Frameworks */,
+				EA3C0FCF95DF4DD560A91C32 /* AVKit.framework in Frameworks */,
+				BB04F5A5F730A1E0B835449C /* MediaPlayer.framework in Frameworks */,
+				2226DD8957A79EC7DD5884EF /* Metal.framework in Frameworks */,
+				FB16A736C71F9E2BC5DA24CE /* Network.framework in Frameworks */,
+				91A965E26752873A0C9EBC04 /* QuartzCore.framework in Frameworks */,
+				1E30460D9A272D5C4B168CA5 /* Security.framework in Frameworks */,
+				325D5104ECDD87143B345F68 /* CryptoKit.framework in Frameworks */,
+				75322C2BBE7D95D6D6C631F1 /* ImageIO.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		2ECDA519740A1B4111CE7D00 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				8B4A6F1F003A7B16C766224F /* LutraTV.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		7140C94FEC09B630F3889E78 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				0C9C312CA5CF194D3E1781D5 /* LutraTVApp.swift */,
+				39F01A2E612A56C662820EF2 /* TVBrowseViews.swift */,
+				009CF0B4C15C4E664D378291 /* TVCinemaPlayerView.swift */,
+				9A4D1F64166606BB86844F6E /* TVLiquidGlass.swift */,
+				1B8512350C238C405FF60FE2 /* TVLoginView.swift */,
+				F864A5AF1428E15F16419A57 /* TVMediaDetailView.swift */,
+				543F6A5186F4F54F9B4D3231 /* TVMPVPlayerEngine.swift */,
+				C815A957F65764DDF735C841 /* TVPlayerOverlays.swift */,
+				D59DB28DC49A971F9846A955 /* TVRootView.swift */,
+				AAE0D9FFD7154C8B70C47ED8 /* TVSettingsView.swift */,
+				8F5DB42E2A84D3721B3A9F1F /* TVWatchNowView.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		8868F7A58A31A55B224873E3 /* Lutra */ = {
+			isa = PBXGroup;
+			children = (
+				FD7897951DF93C68AB6236D3 /* StateAlias.swift */,
+			);
+			name = Lutra;
+			path = ../Sources/Lutra;
+			sourceTree = "<group>";
+		};
+		B0C0609B50485AECE597F4DA /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				137B2A3A0AE0B7D6E73DDF88 /* ClientIdentity.swift */,
+				007258A9DC8315979E3ECB4C /* DiagnosticsLogger.swift */,
+				E1B42786CCE09A31E394764B /* EmbyService.swift */,
+				EBA4CE6C7F2CEA9A41BE31BE /* EmbyService+ArtworkAndBrowsing.swift */,
+				B23A20145F7AFF8AB9BC8422 /* EmbyService+FranchiseDiscovery.swift */,
+				705C9F099C47BB20AA946991 /* EmbyService+LibraryPreferences.swift */,
+				714FDBEAC13C00FE7D668E32 /* EmbyService+Playback.swift */,
+				5437D8D289351633A750703B /* EmbyService+UserDataSync.swift */,
+				DEB49A3095BFF3C3C9B9F417 /* HomeSnapshotStore.swift */,
+				04F39C8343129E44E2E4CFB0 /* ImageCache.swift */,
+				DAA857F74435FDA9EE64CB0E /* KeychainStore.swift */,
+				8AA64A1DBBA1F00A13741E13 /* NetworkSessionFactory.swift */,
+				7E78FB0F63FB4B06A0FDC2E5 /* NowPlayingManager.swift */,
+				535D6332964EBC0F3AB1A2C8 /* OnlineSubtitleService.swift */,
+				6118927EFDFD7F665E012EEE /* OnlineSubtitleService+EncodingAndZip.swift */,
+				8BE9EA5BC4D033957A1468FB /* PlayerSessionLifecycle.swift */,
+				71AD55523CDD56BDC41348D0 /* SeriesPlaybackMemory.swift */,
+				785830696399B9E22C701D1E /* TrickplayService.swift */,
+				85AAA437455282449B924498 /* ZipArchiveExtractor.swift */,
+			);
+			name = Services;
+			path = ../Sources/Lutra/Services;
+			sourceTree = "<group>";
+		};
+		BF76CD995F2CEB76E551E6DD /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				4099F8E9C880D1FD9B22E768 /* Assets.xcassets */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		D94D6557A8DA34711E06D946 /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				96E15EB5ED440826152F2FDB /* EmbyModels.swift */,
+				C9328606D437EBC454CB03C0 /* PlayerSharedModels.swift */,
+			);
+			name = Models;
+			path = ../Sources/Lutra/Models;
+			sourceTree = "<group>";
+		};
+		DC84114623B92DA7AF77999E /* Player */ = {
+			isa = PBXGroup;
+			children = (
+				DF43620148F610C44C4B918D /* VTTParser.swift */,
+			);
+			name = Player;
+			path = ../Sources/Lutra/Views/Player;
+			sourceTree = "<group>";
+		};
+		FA06963388CF32BD21210E66 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				59BA3F8422D01D3FF7B31273 /* AVFoundation.framework */,
+				8EFA0C7AD1E84E6A80F6B8E1 /* AVKit.framework */,
+				7D6454B6A1FBDE768AFB6BA7 /* CryptoKit.framework */,
+				F3E9F67C0D012A8B395BC9B8 /* ImageIO.framework */,
+				7251508B2E0E2F0C6C1BD998 /* MediaPlayer.framework */,
+				BC32D2D92E1181AB653F22C8 /* Metal.framework */,
+				1E2CEC06E1487CE94201FA81 /* Network.framework */,
+				A240509B6651D95F128357A1 /* QuartzCore.framework */,
+				29C9A2F4A3B39328ACDAE2D3 /* Security.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		FD56A73A2FBDA5D774D9EC31 = {
+			isa = PBXGroup;
+			children = (
+				8868F7A58A31A55B224873E3 /* Lutra */,
+				D94D6557A8DA34711E06D946 /* Models */,
+				DC84114623B92DA7AF77999E /* Player */,
+				BF76CD995F2CEB76E551E6DD /* Resources */,
+				B0C0609B50485AECE597F4DA /* Services */,
+				7140C94FEC09B630F3889E78 /* Sources */,
+				FA06963388CF32BD21210E66 /* Frameworks */,
+				2ECDA519740A1B4111CE7D00 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA25F0CB49ABCEEF93EFF8AF /* LutraTV */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = CC3539351DF71176B11832E6 /* Build configuration list for PBXNativeTarget "LutraTV" */;
+			buildPhases = (
+				6BAEDD635B075FBBABC85D12 /* Sources */,
+				F736F254046C2891DEEC17F2 /* Resources */,
+				8E514FBE6AE999249D28C3B9 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LutraTV;
+			packageProductDependencies = (
+				C4313F9AE295AC1DDA0B289A /* MPVKit */,
+				3905FC2E104899B871A29132 /* ZIPFoundation */,
+			);
+			productName = LutraTV;
+			productReference = 8B4A6F1F003A7B16C766224F /* LutraTV.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BD2220C2E51AF19A0C73D910 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					AA25F0CB49ABCEEF93EFF8AF = {
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 31936F9909085CCE9CB75F72 /* Build configuration list for PBXProject "LutraTV" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = FD56A73A2FBDA5D774D9EC31;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				C31860B965195A804DD29005 /* XCRemoteSwiftPackageReference "MPVKit" */,
+				F8BC7FC52ACA9B89B20540B5 /* XCRemoteSwiftPackageReference "ZIPFoundation" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 2ECDA519740A1B4111CE7D00 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA25F0CB49ABCEEF93EFF8AF /* LutraTV */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F736F254046C2891DEEC17F2 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1A48D62FF9550FB7470C6890 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6BAEDD635B075FBBABC85D12 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				4989C676415E870C62B493BC /* ClientIdentity.swift in Sources */,
+				813B42FCDE4DF8EAEB119A37 /* DiagnosticsLogger.swift in Sources */,
+				9FCC6AF5DEBA314FDB1C6A63 /* EmbyModels.swift in Sources */,
+				62DCFE754654237655D3E9F9 /* EmbyService+ArtworkAndBrowsing.swift in Sources */,
+				C9F51521C86615D83D7C76FE /* EmbyService+FranchiseDiscovery.swift in Sources */,
+				0CB9E8BD2CC5F1804DCEF299 /* EmbyService+LibraryPreferences.swift in Sources */,
+				1940489E812ACA91154A54B1 /* EmbyService+Playback.swift in Sources */,
+				309F453A9E717A198C40E048 /* EmbyService+UserDataSync.swift in Sources */,
+				0ADEEA007D0C70F6FD142960 /* EmbyService.swift in Sources */,
+				435376850F769C2073B582B3 /* HomeSnapshotStore.swift in Sources */,
+				BA066CE1B69FAD5FDDF5B87F /* ImageCache.swift in Sources */,
+				23756B40E0AD787D4DA80E37 /* KeychainStore.swift in Sources */,
+				5F92F6A2D333AC070DA6F155 /* LutraTVApp.swift in Sources */,
+				8F068327CAA550D441B4007B /* NetworkSessionFactory.swift in Sources */,
+				D67F80BAC63A4632625DE731 /* NowPlayingManager.swift in Sources */,
+				5C393F0A34CD1693441AF8DD /* OnlineSubtitleService+EncodingAndZip.swift in Sources */,
+				1C089F8FEF572F29F7BFFBC9 /* OnlineSubtitleService.swift in Sources */,
+				729052F071DD620337561DA1 /* PlayerSessionLifecycle.swift in Sources */,
+				72FB0557741CA5D4346CD857 /* PlayerSharedModels.swift in Sources */,
+				29F8A1CBAB916CA081F7769A /* SeriesPlaybackMemory.swift in Sources */,
+				B1FAF6B88DB38DA6E157634C /* StateAlias.swift in Sources */,
+				94F3122F40D4F25352200423 /* TVBrowseViews.swift in Sources */,
+				61F3BB87146D98E643ED9BA4 /* TVCinemaPlayerView.swift in Sources */,
+				2ACB8AA65BF9997F9008094F /* TVLiquidGlass.swift in Sources */,
+				43714406D7AD2BC99495EDE7 /* TVLoginView.swift in Sources */,
+				89FA62B99697D625813D3649 /* TVMPVPlayerEngine.swift in Sources */,
+				391743FE587D7DC449E9D22B /* TVMediaDetailView.swift in Sources */,
+				34149844A0D5F2B109014C99 /* TVPlayerOverlays.swift in Sources */,
+				09A6DFC192A944CACC2EC275 /* TVRootView.swift in Sources */,
+				1B01716556AF82258EB44D8C /* TVSettingsView.swift in Sources */,
+				52325C84DF1CA564C93952DE /* TVWatchNowView.swift in Sources */,
+				F5A6387A7ECCAC284ACD4129 /* TrickplayService.swift in Sources */,
+				17E4FB3C80727D530A84E584 /* VTTParser.swift in Sources */,
+				68A4C4FC41360E48FB4F6BDC /* ZipArchiveExtractor.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		2D53C41BA0E74F791B6215CE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
+				CODE_SIGN_ENTITLEMENTS = LutraTV.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				ENABLE_BITCODE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.lutra.tv;
+				PRODUCT_NAME = LutraTV;
+				SDKROOT = appletvos;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Release;
+		};
+		58F77104A69BE8CE84178850 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TVOS_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Debug;
+		};
+		594A6C1958CB5B6F8F9EB1FA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = appletvos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TVOS_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Release;
+		};
+		62AC7925BDD0E68FE005929E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = "App Icon & Top Shelf Image";
+				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
+				CODE_SIGN_ENTITLEMENTS = LutraTV.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 16;
+				ENABLE_BITCODE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3.2;
+				PRODUCT_BUNDLE_IDENTIFIER = com.local.lutra.tv;
+				PRODUCT_NAME = LutraTV;
+				SDKROOT = appletvos;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 3;
+				TVOS_DEPLOYMENT_TARGET = 26.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		31936F9909085CCE9CB75F72 /* Build configuration list for PBXProject "LutraTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				58F77104A69BE8CE84178850 /* Debug */,
+				594A6C1958CB5B6F8F9EB1FA /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CC3539351DF71176B11832E6 /* Build configuration list for PBXNativeTarget "LutraTV" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				62AC7925BDD0E68FE005929E /* Debug */,
+				2D53C41BA0E74F791B6215CE /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		C31860B965195A804DD29005 /* XCRemoteSwiftPackageReference "MPVKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mpvkit/MPVKit.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.40.0;
+			};
+		};
+		F8BC7FC52ACA9B89B20540B5 /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/weichsel/ZIPFoundation.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.9.19;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		3905FC2E104899B871A29132 /* ZIPFoundation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F8BC7FC52ACA9B89B20540B5 /* XCRemoteSwiftPackageReference "ZIPFoundation" */;
+			productName = ZIPFoundation;
+		};
+		C4313F9AE295AC1DDA0B289A /* MPVKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = C31860B965195A804DD29005 /* XCRemoteSwiftPackageReference "MPVKit" */;
+			productName = MPVKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = BD2220C2E51AF19A0C73D910 /* Project object */;
+}

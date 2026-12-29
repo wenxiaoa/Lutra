@@ -3,7 +3,27 @@ import SwiftUI
 
 // MARK: - EmbyService + Authoritative Cross-View UserData Overlay & Continue-Watching Sync
 
+struct SeasonPlayedResult: Equatable, Sendable {
+    let totalRequested: Int
+    let succeededCount: Int
+    let failedEpisodeIds: [String]
+    let seasonEndpointSucceeded: Bool
+
+    var isFullSuccess: Bool {
+        failedEpisodeIds.isEmpty && (succeededCount > 0 || seasonEndpointSucceeded)
+    }
+
+    var isTotalFailure: Bool {
+        !seasonEndpointSucceeded && succeededCount == 0
+    }
+}
+
 extension EmbyService {
+    func nextPlayedActionSequence(for itemId: String) -> UInt64 {
+        let next = (playedActionSequence[itemId] ?? 0) &+ 1
+        playedActionSequence[itemId] = next
+        return next
+    }
     static func favoriteIdsStorageKey(for profileId: String) -> String {
         "emby_known_fav_ids_v1_\(profileId)"
     }
@@ -30,21 +50,9 @@ extension EmbyService {
         defaults.removeObject(forKey: Self.playedIdsStorageKey(for: profileId))
     }
 
-    private func nextMutationSequence(for itemId: String) -> UInt64 {
-        let next = (itemUserDataMutationSeq[itemId] ?? 0) &+ 1
-        itemUserDataMutationSeq[itemId] = next
-        return next
-    }
-
-    private func hasActiveLocalSnapshot(for itemId: String) -> Bool {
-        guard let snap = localPlaybackSnapshots[itemId] else { return false }
-        // Keep unconfirmed local playback positions intact until the server confirms sync!
-        if !snap.serverConfirmed { return true }
-        return Date().timeIntervalSince(snap.updatedAt) <= 25
-    }
-
     func isEffectivelyPlayed(_ item: EmbyItem) -> Bool {
-        if let snap = localPlaybackSnapshots[item.Id], hasActiveLocalSnapshot(for: item.Id) {
+        if let snap = localPlaybackSnapshots[item.Id],
+           Date().timeIntervalSince(snap.updatedAt) <= 25 {
             return item.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration).isPlayed
         }
         if playedItemIds.contains(item.Id) { return true }
@@ -64,7 +72,8 @@ extension EmbyService {
 
     func overlayLiveUserData(on item: EmbyItem) -> EmbyItem {
         var result = item
-        if let snap = localPlaybackSnapshots[item.Id], hasActiveLocalSnapshot(for: item.Id) {
+        if let snap = localPlaybackSnapshots[item.Id],
+           Date().timeIntervalSince(snap.updatedAt) <= 25 {
             result = result.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration)
         }
         let effPlayed = isEffectivelyPlayed(result)
@@ -82,21 +91,12 @@ extension EmbyService {
         return result
     }
 
-    func recordLocalPlaybackProgress(
-        item: EmbyItem,
-        seconds: Double,
-        knownDuration: Double,
-        serverConfirmed: Bool = false
-    ) {
-        guard seconds.isFinite && seconds > 2 else { return }
+    func recordLocalPlaybackProgress(item: EmbyItem, seconds: Double, knownDuration: Double, stamp: SessionStamp? = nil) {
+        if let stamp, !isCurrent(stamp) { return }
+        guard seconds > 2, activeProfileId != nil else { return }
+        _ = nextPlayedActionSequence(for: item.Id)
         unmarkHiddenFromResume(item.Id)
-        _ = nextMutationSequence(for: item.Id)
-        localPlaybackSnapshots[item.Id] = LocalPlaybackSnapshot(
-            seconds: seconds,
-            duration: knownDuration,
-            updatedAt: Date(),
-            serverConfirmed: serverConfirmed
-        )
+        localPlaybackSnapshots[item.Id] = (seconds: seconds, duration: knownDuration, updatedAt: Date())
 
         let updatedItem = item.withLocalPosition(seconds: seconds, knownDurationSeconds: knownDuration)
         if updatedItem.isPlayed {
@@ -112,27 +112,18 @@ extension EmbyService {
                 persistKnownUserDataSets()
             }
             let liveUpdated = overlayLiveUserData(on: updatedItem)
-            if let existingIdx = resumeItems.firstIndex(where: { $0.Id == item.Id }) {
-                resumeItems.remove(at: existingIdx)
-            }
+            resumeItems.removeAll { $0.Id == item.Id }
             resumeItems.insert(liveUpdated, at: 0)
             propagateUserDataIntoLoadedCollections(for: item.Id)
         }
-    }
-
-    func markLocalSnapshotConfirmed(for itemId: String, stamp: SessionStamp?) {
-        guard isCurrentSession(stamp), var snap = localPlaybackSnapshots[itemId] else { return }
-        snap.serverConfirmed = true
-        snap.updatedAt = Date()
-        localPlaybackSnapshots[itemId] = snap
     }
 
     func overlayFreshLocalProgress(on item: EmbyItem) -> EmbyItem {
         overlayLiveUserData(on: item)
     }
 
-    func harvestPositiveUserData(from items: [EmbyItem], stamp: SessionStamp? = nil) {
-        if let stamp, !isCurrentSession(stamp) { return }
+    func harvestPositiveUserData(from items: [EmbyItem]) {
+        guard activeProfileId != nil else { return }
         var didChange = false
         for item in items {
             if item.UserData?.IsFavorite == true && !explicitlyUnfavoritedIds.contains(item.Id) {
@@ -140,7 +131,7 @@ extension EmbyService {
                     didChange = true
                 }
             }
-            if item.UserData?.Played == true && !explicitlyUnplayedIds.contains(item.Id) && !hasActiveLocalSnapshot(for: item.Id) {
+            if item.UserData?.Played == true && !explicitlyUnplayedIds.contains(item.Id) {
                 if playedItemIds.insert(item.Id).inserted {
                     didChange = true
                 }
@@ -151,16 +142,21 @@ extension EmbyService {
         }
     }
 
-    func applyAuthoritativeItemUserData(_ item: EmbyItem, stamp: SessionStamp? = nil) {
-        if let stamp, !isCurrentSession(stamp) { return }
+    func applyAuthoritativeItemUserData(_ item: EmbyItem) {
+        guard activeProfileId != nil else { return }
         verifiedUserDataIds.insert(item.Id)
         var didChange = false
 
-        if !hasActiveLocalSnapshot(for: item.Id) {
+        let hasRecentLocalSnap: Bool = {
+            guard let snap = localPlaybackSnapshots[item.Id] else { return false }
+            return Date().timeIntervalSince(snap.updatedAt) <= 25
+        }()
+
+        if !hasRecentLocalSnap {
             if item.UserData?.Played == true {
                 explicitlyUnplayedIds.remove(item.Id)
                 if playedItemIds.insert(item.Id).inserted { didChange = true }
-            } else if !explicitlyUnplayedIds.contains(item.Id) || itemUserDataMutationSeq[item.Id] == nil {
+            } else {
                 explicitlyUnplayedIds.insert(item.Id)
                 if playedItemIds.remove(item.Id) != nil { didChange = true }
             }
@@ -169,7 +165,7 @@ extension EmbyService {
         if item.UserData?.IsFavorite == true {
             explicitlyUnfavoritedIds.remove(item.Id)
             if favoriteItemIds.insert(item.Id).inserted { didChange = true }
-        } else if !explicitlyUnfavoritedIds.contains(item.Id) || itemUserDataMutationSeq[item.Id] == nil {
+        } else {
             explicitlyUnfavoritedIds.insert(item.Id)
             if favoriteItemIds.remove(item.Id) != nil { didChange = true }
         }
@@ -181,29 +177,56 @@ extension EmbyService {
     }
 
     func propagateUserDataIntoLoadedCollections(for itemId: String) {
+        propagateUserDataIntoLoadedCollections(for: [itemId])
+    }
+
+    func propagateUserDataIntoLoadedCollections(
+        for itemIds: Set<String>,
+        forcedPlayedOverrides: [String: Bool] = [:],
+        forcedFavoriteOverrides: [String: Bool] = [:]
+    ) {
+        guard !itemIds.isEmpty else { return }
         var touchedHome = false
 
-        for idx in resumeItems.indices where resumeItems[idx].Id == itemId {
-            resumeItems[idx] = overlayLiveUserData(on: resumeItems[idx])
+        func applyOverlay(_ item: EmbyItem) -> EmbyItem {
+            var result = item
+            if let forcedPlayed = forcedPlayedOverrides[item.Id] {
+                var ud = result.UserData ?? EmbyUserData()
+                ud.Played = forcedPlayed
+                if !forcedPlayed && ud.PlayedPercentage == 100 {
+                    ud.PlayedPercentage = nil
+                }
+                result.UserData = ud
+            }
+            if let forcedFav = forcedFavoriteOverrides[item.Id] {
+                var ud = result.UserData ?? EmbyUserData()
+                ud.IsFavorite = forcedFav
+                result.UserData = ud
+            }
+            return overlayLiveUserData(on: result)
+        }
+
+        for idx in resumeItems.indices where itemIds.contains(resumeItems[idx].Id) {
+            resumeItems[idx] = applyOverlay(resumeItems[idx])
             touchedHome = true
         }
-        for idx in nextUpItems.indices where nextUpItems[idx].Id == itemId {
-            nextUpItems[idx] = overlayLiveUserData(on: nextUpItems[idx])
+        for idx in nextUpItems.indices where itemIds.contains(nextUpItems[idx].Id) {
+            nextUpItems[idx] = applyOverlay(nextUpItems[idx])
             touchedHome = true
         }
-        for idx in latestMovies.indices where latestMovies[idx].Id == itemId {
-            latestMovies[idx] = overlayLiveUserData(on: latestMovies[idx])
+        for idx in latestMovies.indices where itemIds.contains(latestMovies[idx].Id) {
+            latestMovies[idx] = applyOverlay(latestMovies[idx])
             touchedHome = true
         }
-        for idx in latestShows.indices where latestShows[idx].Id == itemId {
-            latestShows[idx] = overlayLiveUserData(on: latestShows[idx])
+        for idx in latestShows.indices where itemIds.contains(latestShows[idx].Id) {
+            latestShows[idx] = applyOverlay(latestShows[idx])
             touchedHome = true
         }
         for sIdx in librarySections.indices {
             var updatedItems = librarySections[sIdx].items
             var sectionModified = false
-            for iIdx in updatedItems.indices where updatedItems[iIdx].Id == itemId {
-                updatedItems[iIdx] = overlayLiveUserData(on: updatedItems[iIdx])
+            for iIdx in updatedItems.indices where itemIds.contains(updatedItems[iIdx].Id) {
+                updatedItems[iIdx] = applyOverlay(updatedItems[iIdx])
                 sectionModified = true
             }
             if sectionModified {
@@ -211,8 +234,8 @@ extension EmbyService {
                 touchedHome = true
             }
         }
-        for idx in cachedFavoriteItems.indices where cachedFavoriteItems[idx].Id == itemId {
-            cachedFavoriteItems[idx] = overlayLiveUserData(on: cachedFavoriteItems[idx])
+        for idx in cachedFavoriteItems.indices where itemIds.contains(cachedFavoriteItems[idx].Id) {
+            cachedFavoriteItems[idx] = applyOverlay(cachedFavoriteItems[idx])
         }
 
         if touchedHome, let pid = activeProfileId {
@@ -220,9 +243,9 @@ extension EmbyService {
         }
     }
 
-    func probeItemUserDataIfNeeded(itemId: String, stamp: SessionStamp? = nil) async {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp),
+    func probeItemUserDataIfNeeded(itemId: String) async {
+        guard isLoggedIn,
+              let stamp = currentStamp(),
               !itemId.isEmpty,
               !verifiedUserDataIds.contains(itemId),
               !inFlightUserDataProbeIds.contains(itemId),
@@ -231,29 +254,30 @@ extension EmbyService {
         }
         inFlightUserDataProbeIds.insert(itemId)
         defer {
-            if isCurrentSession(effectiveStamp) {
+            if isCurrent(stamp) {
                 inFlightUserDataProbeIds.remove(itemId)
             }
         }
 
-        let seqBeforeProbe = itemUserDataMutationSeq[itemId] ?? 0
+        let capturedSession = self.session
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
         for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-        guard let (data, res) = try? await session.data(for: req),
+        guard let (data, res) = try? await capturedSession.data(for: req),
+              isCurrent(stamp),
               !Task.isCancelled,
-              isCurrentSession(effectiveStamp),
-              (itemUserDataMutationSeq[itemId] ?? 0) == seqBeforeProbe,
               let http = res as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
-              let decoded = try? JSONDecoder().decode(EmbyItem.self, from: data) else {
+              let decoded = try? JSONDecoder().decode(EmbyItem.self, from: data),
+              isCurrent(stamp) else {
             return
         }
-        applyAuthoritativeItemUserData(decoded, stamp: effectiveStamp)
+        applyAuthoritativeItemUserData(decoded)
     }
 
     func enqueueViewportUserDataCalibration(itemId: String) {
-        guard let stamp = currentSessionStamp,
+        guard isLoggedIn,
+              let stamp = currentStamp(),
               !itemId.isEmpty,
               !verifiedUserDataIds.contains(itemId),
               !inFlightUserDataProbeIds.contains(itemId) else {
@@ -268,12 +292,7 @@ extension EmbyService {
 
         guard viewportProbeWorkerTask == nil else { return }
         viewportProbeWorkerTask = Task { @MainActor [weak self] in
-            defer {
-                if let self, self.isCurrentSession(stamp) {
-                    self.viewportProbeWorkerTask = nil
-                }
-            }
-            while let self, !Task.isCancelled, self.isCurrentSession(stamp) {
+            while let self, !Task.isCancelled, self.isLoggedIn, self.isCurrent(stamp) {
                 if self.activeSessionHook != nil {
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                     continue
@@ -284,16 +303,17 @@ extension EmbyService {
                 }
                 guard !self.pendingViewportProbeIds.isEmpty else { break }
                 let nextId = self.pendingViewportProbeIds.removeFirst()
-                await self.probeItemUserDataIfNeeded(itemId: nextId, stamp: stamp)
+                await self.probeItemUserDataIfNeeded(itemId: nextId)
                 try? await Task.sleep(nanoseconds: 430_000_000)
+            }
+            if let self, self.isCurrent(stamp) {
+                self.viewportProbeWorkerTask = nil
             }
         }
     }
 
-    func syncFavoritesRegistryFromServer(stamp: SessionStamp? = nil) async {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp) else { return }
-
+    func syncFavoritesRegistryFromServer() async {
+        guard let stamp = currentStamp() else { return }
         var comps = URLComponents()
         comps.queryItems = [
             URLQueryItem(name: "Recursive", value: "true"),
@@ -306,11 +326,16 @@ extension EmbyService {
             URLQueryItem(name: "Fields", value: standardItemFields)
         ]
         let q = comps.percentEncodedQuery ?? ""
-        let outcome = await fetchItemsWithResult(path: "/Users/\(userId)/Items?\(q)", stamp: effectiveStamp)
-        guard outcome.didSucceed, isCurrentSession(effectiveStamp) else { return }
+        let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)", stamp: stamp)
+        guard outcome.didSucceed, isCurrent(stamp) else { return }
 
         let serverFavIds = Set(outcome.items.map(\.Id))
-        let effectiveFavs = serverFavIds.subtracting(explicitlyUnfavoritedIds)
+        let effectiveFavs: Set<String>
+        if outcome.total > outcome.items.count {
+            effectiveFavs = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
+        } else {
+            effectiveFavs = serverFavIds.subtracting(explicitlyUnfavoritedIds)
+        }
         if favoriteItemIds != effectiveFavs {
             favoriteItemIds = effectiveFavs
             persistKnownUserDataSets()
@@ -318,46 +343,43 @@ extension EmbyService {
         self.cachedFavoriteItems = outcome.items.map { overlayLiveUserData(on: $0) }
     }
 
-    func refreshContinueWatchingAfterPlayback() async {
-        guard let stamp = currentSessionStamp else { return }
-        async let resumeTask = fetchItemsWithResult(
-            path: "/Users/\(userId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
-            stamp: stamp
+    func refreshContinueWatchingAfterPlayback(stamp: SessionStamp? = nil) async {
+        guard isLoggedIn, let effectiveStamp = stamp ?? currentStamp(), isCurrent(effectiveStamp) else { return }
+        let capturedUserId = self.userId
+        async let resumeTask = fetchItems(
+            path: "/Users/\(capturedUserId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
+            stamp: effectiveStamp
         )
-        async let nextUpTask = fetchNextUpResult(stamp: stamp)
-        let (resumeOutcome, nextUpOutcome) = await (resumeTask, nextUpTask)
-        guard isCurrentSession(stamp) else { return }
-
+        async let nextUpTask = fetchNextUpResult(userId: capturedUserId, stamp: effectiveStamp)
+        let (fetchedResume, nextUpOutcome) = await (resumeTask, nextUpTask)
+        let fetchedNextUp = nextUpOutcome.items
+        guard isCurrent(effectiveStamp), !Task.isCancelled else { return }
         let hiddenIds = loadHiddenResumeIds()
-        if resumeOutcome.didSucceed {
-            let filteredResume = resumeOutcome.items
-                .filter { !hiddenIds.contains($0.Id) }
-                .map { overlayLiveUserData(on: $0) }
-            withAnimation(.easeOut(duration: 0.24)) {
-                self.resumeItems = filteredResume
-            }
+        let filteredResume = fetchedResume
+            .filter { !hiddenIds.contains($0.Id) }
+            .map { overlayLiveUserData(on: $0) }
+        let resumeIds = Set(filteredResume.map(\.Id))
+        let filteredNextUp = fetchedNextUp
+            .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
+            .map { overlayLiveUserData(on: $0) }
+
+        withAnimation(.easeOut(duration: 0.24)) {
+            self.resumeItems = filteredResume
+            self.nextUpItems = filteredNextUp
         }
-        if nextUpOutcome.didSucceed {
-            let resumeIds = Set(self.resumeItems.map(\.Id))
-            let filteredNextUp = nextUpOutcome.items
-                .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
-                .map { overlayLiveUserData(on: $0) }
-            withAnimation(.easeOut(duration: 0.24)) {
-                self.nextUpItems = filteredNextUp
-            }
-        }
-        if resumeOutcome.didSucceed || nextUpOutcome.didSucceed {
-            persistCurrentHomeSnapshot(for: stamp.profileId)
-        }
+        persistCurrentHomeSnapshot(for: effectiveStamp.profileID)
     }
 
-    // MARK: - Favorite, Item & Whole-Season Watched State Actions (Race-Safe Sequence Guards!)
+    // MARK: - Favorite, Item & Whole-Season Watched State Actions
 
     func setPlayed(itemId: String, played: Bool) async -> Bool {
-        guard let stamp = currentSessionStamp,
+        guard let stamp = currentStamp(),
               let url = endpointURL("/Users/\(userId)/PlayedItems/\(itemId)") else { return false }
 
-        let mutationSeq = nextMutationSequence(for: itemId)
+        let capturedSession = self.session
+        let capturedHeaders = self.standardHeaders
+        let actionSeq = nextPlayedActionSequence(for: itemId)
+
         let previousSnap = localPlaybackSnapshots.removeValue(forKey: itemId)
         let wasInPlayed = playedItemIds.contains(itemId)
         let wasExplicitUnplayed = explicitlyUnplayedIds.contains(itemId)
@@ -379,91 +401,99 @@ extension EmbyService {
 
         var req = URLRequest(url: url)
         req.httpMethod = played ? "POST" : "DELETE"
-        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
-        let succeeded: Bool
-        var playedStatus: Int?
-        let playedStartedAt = CFAbsoluteTimeGetCurrent()
-        if let (_, res) = try? await session.data(for: req),
-           let http = res as? HTTPURLResponse {
-            playedStatus = http.statusCode
-            succeeded = (200...299).contains(http.statusCode)
-        } else {
-            succeeded = false
-        }
-        if !succeeded {
-            let durMs = Int((CFAbsoluteTimeGetCurrent() - playedStartedAt) * 1000)
-            DiagnosticsLogger.shared.record(
-                category: "network",
-                route: "/Users/{id}/PlayedItems/{id}",
-                statusCode: playedStatus,
-                durationMs: durMs,
-                outcome: playedStatus.map { "HTTP-\($0)" } ?? "network-error",
-                isError: true
-            )
-        }
+        let result = try? await capturedSession.data(for: req)
+        guard isCurrent(stamp) else { return false }
 
-        // Ignore late response if account switched!
-        guard isCurrentSession(stamp) else { return false }
-
-        if !succeeded {
-            // Only roll back if this failed mutation is STILL the latest user intent for `itemId`!
-            if itemUserDataMutationSeq[itemId] == mutationSeq {
-                if let previousSnap { localPlaybackSnapshots[itemId] = previousSnap }
-                if wasInPlayed { playedItemIds.insert(itemId) } else { playedItemIds.remove(itemId) }
-                if wasExplicitUnplayed { explicitlyUnplayedIds.insert(itemId) } else { explicitlyUnplayedIds.remove(itemId) }
-                if !removedResumeItems.isEmpty {
-                    resumeItems.insert(contentsOf: removedResumeItems, at: 0)
+        guard let (_, res) = result,
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            // Only roll back if no newer played/progress mutation occurred for this itemId.
+            guard playedActionSequence[itemId] == actionSeq else { return false }
+            if let previousSnap { localPlaybackSnapshots[itemId] = previousSnap }
+            if wasInPlayed { playedItemIds.insert(itemId) } else { playedItemIds.remove(itemId) }
+            if wasExplicitUnplayed { explicitlyUnplayedIds.insert(itemId) } else { explicitlyUnplayedIds.remove(itemId) }
+            if !removedResumeItems.isEmpty {
+                let existingIds = Set(resumeItems.map(\.Id))
+                let toRestore = removedResumeItems.filter { !existingIds.contains($0.Id) }
+                if !toRestore.isEmpty {
+                    resumeItems.insert(contentsOf: toRestore, at: 0)
                 }
-                persistKnownUserDataSets()
-                propagateUserDataIntoLoadedCollections(for: itemId)
             }
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: [itemId], forcedPlayedOverrides: [itemId: wasInPlayed])
             return false
         }
 
         if played && removedResumeItems.contains(where: \.isEpisode) {
             Task { @MainActor [weak self] in
-                await self?.refreshContinueWatchingAfterPlayback()
+                guard let self, self.isCurrent(stamp) else { return }
+                await self.refreshContinueWatchingAfterPlayback()
             }
         }
         return true
     }
 
-    /// Marks an entire TV season watched/unwatched, reporting exact succeeded & failed episode IDs
-    /// and rolling back ONLY failed items whose sequence still matches the user's intent.
+    private struct PerItemPlayedRollbackState {
+        let actionSeq: UInt64
+        let wasPlayed: Bool
+        let wasExplicitUnplayed: Bool
+        let wasVerified: Bool
+        let previousSnapshot: (seconds: Double, duration: Double, updatedAt: Date)?
+        let removedResumeItems: [EmbyItem]
+    }
+
     func setSeasonPlayed(
         seasonId: String?,
         episodeIds: [String],
         played: Bool,
         expectedStamp: SessionStamp? = nil
-    ) async -> SeasonPlayedResult {
-        let stamp = expectedStamp ?? currentSessionStamp
-        guard let stamp, isCurrentSession(stamp) else {
-            return SeasonPlayedResult(succeededIds: [], failedIds: episodeIds)
-        }
+    ) async -> Bool {
+        await setSeasonPlayedResult(
+            seasonId: seasonId,
+            episodeIds: episodeIds,
+            played: played,
+            expectedStamp: expectedStamp
+        ).isFullSuccess
+    }
 
+    func setSeasonPlayedResult(
+        seasonId: String?,
+        episodeIds: [String],
+        played: Bool,
+        expectedStamp: SessionStamp? = nil
+    ) async -> SeasonPlayedResult {
+        guard let stamp = expectedStamp ?? currentStamp(), isCurrent(stamp) else {
+            return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: 0, failedEpisodeIds: episodeIds, seasonEndpointSucceeded: false)
+        }
         var allTargetIds = episodeIds
         if let seasonId, !seasonId.isEmpty {
             allTargetIds.append(seasonId)
         }
         guard !allTargetIds.isEmpty else {
-            return SeasonPlayedResult(succeededIds: [], failedIds: [])
+            return SeasonPlayedResult(totalRequested: 0, succeededCount: 0, failedEpisodeIds: [], seasonEndpointSucceeded: false)
         }
 
-        struct PriorState {
-            let seq: UInt64
-            let snap: LocalPlaybackSnapshot?
-            let wasPlayed: Bool
-            let wasExplicitUnplayed: Bool
-        }
-        var prior: [String: PriorState] = [:]
+        let capturedSession = self.session
+        let capturedHeaders = self.standardHeaders
+        let capturedBase = self.cleanBaseURL
+        let capturedPrefix = self.apiPrefix
+        let capturedUserId = self.userId
+
         let targetIdSet = Set(allTargetIds)
+        var rollbackById: [String: PerItemPlayedRollbackState] = [:]
+        rollbackById.reserveCapacity(targetIdSet.count)
+
         for id in targetIdSet {
-            prior[id] = PriorState(
-                seq: nextMutationSequence(for: id),
-                snap: localPlaybackSnapshots.removeValue(forKey: id),
+            let seq = nextPlayedActionSequence(for: id)
+            rollbackById[id] = PerItemPlayedRollbackState(
+                actionSeq: seq,
                 wasPlayed: playedItemIds.contains(id),
-                wasExplicitUnplayed: explicitlyUnplayedIds.contains(id)
+                wasExplicitUnplayed: explicitlyUnplayedIds.contains(id),
+                wasVerified: verifiedUserDataIds.contains(id),
+                previousSnapshot: localPlaybackSnapshots.removeValue(forKey: id),
+                removedResumeItems: played ? resumeItems.filter { $0.Id == id } : []
             )
             verifiedUserDataIds.insert(id)
             if played {
@@ -480,83 +510,126 @@ extension EmbyService {
             }
         }
         persistKnownUserDataSets()
+        propagateUserDataIntoLoadedCollections(for: targetIdSet)
 
-        var succeededIds: [String] = []
-        var failedIds: [String] = []
-
-        var seasonEndpointOK = false
-        if let seasonId, !seasonId.isEmpty, let url = endpointURL("/Users/\(userId)/PlayedItems/\(seasonId)") {
+        var seasonEndpointSucceeded = false
+        if let seasonId, !seasonId.isEmpty,
+           let url = endpointURL("/Users/\(capturedUserId)/PlayedItems/\(seasonId)", baseOverride: capturedBase, prefixOverride: capturedPrefix) {
             var req = URLRequest(url: url)
             req.httpMethod = played ? "POST" : "DELETE"
-            for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-            if let (_, res) = try? await session.data(for: req),
+            for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            let result = try? await capturedSession.data(for: req)
+            guard isCurrent(stamp) else {
+                return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: 0, failedEpisodeIds: episodeIds, seasonEndpointSucceeded: false)
+            }
+            if let (_, res) = result,
                let http = res as? HTTPURLResponse,
                (200...299).contains(http.statusCode) {
-                seasonEndpointOK = true
+                seasonEndpointSucceeded = true
             }
         }
 
-        guard isCurrentSession(stamp) else {
-            return SeasonPlayedResult(succeededIds: [], failedIds: episodeIds)
-        }
+        var failedIds = Set<String>()
+        var succeededIds = Set<String>()
 
-        if seasonEndpointOK {
-            succeededIds = episodeIds
+        if seasonEndpointSucceeded {
+            succeededIds = targetIdSet
         } else {
             for epId in episodeIds {
-                guard isCurrentSession(stamp) else {
-                    failedIds.append(epId)
-                    continue
+                guard isCurrent(stamp), !Task.isCancelled else {
+                    return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: succeededIds.count, failedEpisodeIds: episodeIds.filter { !succeededIds.contains($0) }, seasonEndpointSucceeded: false)
                 }
-                guard let url = endpointURL("/Users/\(userId)/PlayedItems/\(epId)") else {
-                    failedIds.append(epId)
+                guard let url = endpointURL("/Users/\(capturedUserId)/PlayedItems/\(epId)", baseOverride: capturedBase, prefixOverride: capturedPrefix) else {
+                    failedIds.insert(epId)
                     continue
                 }
                 var req = URLRequest(url: url)
                 req.httpMethod = played ? "POST" : "DELETE"
-                for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-                if let (_, res) = try? await session.data(for: req),
+                for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
+                let result = try? await capturedSession.data(for: req)
+                guard isCurrent(stamp) else {
+                    return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: succeededIds.count, failedEpisodeIds: episodeIds.filter { !succeededIds.contains($0) }, seasonEndpointSucceeded: false)
+                }
+                if let (_, res) = result,
                    let http = res as? HTTPURLResponse,
                    (200...299).contains(http.statusCode) {
-                    succeededIds.append(epId)
+                    succeededIds.insert(epId)
                 } else {
-                    failedIds.append(epId)
+                    failedIds.insert(epId)
+                }
+            }
+            if let seasonId, !seasonId.isEmpty {
+                if !episodeIds.isEmpty && failedIds.isEmpty {
+                    succeededIds.insert(seasonId)
+                } else {
+                    failedIds.insert(seasonId)
                 }
             }
         }
 
-        guard isCurrentSession(stamp) else {
-            return SeasonPlayedResult(succeededIds: [], failedIds: episodeIds)
+        guard isCurrent(stamp) else {
+            return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: 0, failedEpisodeIds: episodeIds, seasonEndpointSucceeded: false)
         }
 
+        // Incremental per-ID rollback: preserve succeeded episodes and never clobber newer mutations.
         if !failedIds.isEmpty {
-            var rollbackIds = failedIds
-            if !seasonEndpointOK, let seasonId, !seasonId.isEmpty {
-                rollbackIds.append(seasonId)
+            var restoredResumeItems: [EmbyItem] = []
+            var forcedPlayedOverrides: [String: Bool] = [:]
+            var actuallyRolledBackIds = Set<String>()
+            for id in failedIds {
+                guard let saved = rollbackById[id], playedActionSequence[id] == saved.actionSeq else { continue }
+                actuallyRolledBackIds.insert(id)
+                if saved.wasPlayed { playedItemIds.insert(id) } else { playedItemIds.remove(id) }
+                if saved.wasExplicitUnplayed { explicitlyUnplayedIds.insert(id) } else { explicitlyUnplayedIds.remove(id) }
+                if saved.wasVerified { verifiedUserDataIds.insert(id) } else { verifiedUserDataIds.remove(id) }
+                forcedPlayedOverrides[id] = saved.wasPlayed
+                if let snap = saved.previousSnapshot {
+                    localPlaybackSnapshots[id] = snap
+                }
+                restoredResumeItems.append(contentsOf: saved.removedResumeItems)
             }
-            for id in rollbackIds {
-                guard let old = prior[id], itemUserDataMutationSeq[id] == old.seq else { continue }
-                if let snap = old.snap { localPlaybackSnapshots[id] = snap }
-                if old.wasPlayed { playedItemIds.insert(id) } else { playedItemIds.remove(id) }
-                if old.wasExplicitUnplayed { explicitlyUnplayedIds.insert(id) } else { explicitlyUnplayedIds.remove(id) }
-                propagateUserDataIntoLoadedCollections(for: id)
+            if !restoredResumeItems.isEmpty {
+                var existingResumeIds = Set(resumeItems.map(\.Id))
+                let toInsert = restoredResumeItems.filter { existingResumeIds.insert($0.Id).inserted }
+                if !toInsert.isEmpty {
+                    resumeItems.insert(contentsOf: toInsert, at: 0)
+                }
             }
-            persistKnownUserDataSets()
+            if !actuallyRolledBackIds.isEmpty {
+                persistKnownUserDataSets()
+                propagateUserDataIntoLoadedCollections(for: actuallyRolledBackIds, forcedPlayedOverrides: forcedPlayedOverrides)
+            }
         }
 
-        Task { @MainActor [weak self] in
-            await self?.refreshContinueWatchingAfterPlayback()
+        let failedEpIds = episodeIds.filter { failedIds.contains($0) }
+        let succeededEpCount = episodeIds.filter { succeededIds.contains($0) }.count
+        if !succeededIds.isEmpty {
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent(stamp) else { return }
+                await self.refreshContinueWatchingAfterPlayback()
+            }
         }
-        return SeasonPlayedResult(succeededIds: succeededIds, failedIds: failedIds)
+        return SeasonPlayedResult(
+            totalRequested: episodeIds.count,
+            succeededCount: succeededEpCount,
+            failedEpisodeIds: failedEpIds,
+            seasonEndpointSucceeded: seasonEndpointSucceeded
+        )
     }
 
     func setFavorite(itemId: String, favorite: Bool, itemSnapshot: EmbyItem? = nil) async -> Bool {
-        guard let stamp = currentSessionStamp,
+        guard let stamp = currentStamp(),
               let url = endpointURL("/Users/\(userId)/FavoriteItems/\(itemId)") else { return false }
 
-        let mutationSeq = nextMutationSequence(for: itemId)
+        let capturedSession = self.session
+        let capturedHeaders = self.standardHeaders
+
+        let actionSeq = (favoriteActionSequence[itemId] ?? 0) &+ 1
+        favoriteActionSequence[itemId] = actionSeq
+
         let wasInFav = favoriteItemIds.contains(itemId)
         let wasExplicitUnfav = explicitlyUnfavoritedIds.contains(itemId)
+        let removedCachedEntry = cachedFavoriteItems.first(where: { $0.Id == itemId })
 
         verifiedUserDataIds.insert(itemId)
         if favorite {
@@ -576,61 +649,40 @@ extension EmbyService {
 
         var req = URLRequest(url: url)
         req.httpMethod = favorite ? "POST" : "DELETE"
-        for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
 
-        let succeeded: Bool
-        var favStatus: Int?
-        let favStartedAt = CFAbsoluteTimeGetCurrent()
-        if let (_, res) = try? await session.data(for: req),
-           let http = res as? HTTPURLResponse {
-            favStatus = http.statusCode
-            succeeded = (200...299).contains(http.statusCode)
-        } else {
-            succeeded = false
-        }
-        if !succeeded {
-            let durMs = Int((CFAbsoluteTimeGetCurrent() - favStartedAt) * 1000)
-            DiagnosticsLogger.shared.record(
-                category: "network",
-                route: "/Users/{id}/FavoriteItems/{id}",
-                statusCode: favStatus,
-                durationMs: durMs,
-                outcome: favStatus.map { "HTTP-\($0)" } ?? "network-error",
-                isError: true
-            )
-        }
+        let result = try? await capturedSession.data(for: req)
+        guard isCurrent(stamp) else { return false }
 
-        guard isCurrentSession(stamp) else { return false }
-
-        if !succeeded {
-            if itemUserDataMutationSeq[itemId] == mutationSeq {
-                if wasInFav { favoriteItemIds.insert(itemId) } else { favoriteItemIds.remove(itemId) }
-                if wasExplicitUnfav { explicitlyUnfavoritedIds.insert(itemId) } else { explicitlyUnfavoritedIds.remove(itemId) }
-                if wasInFav, let snap = itemSnapshot, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
-                    cachedFavoriteItems.insert(overlayLiveUserData(on: snap), at: 0)
-                } else if !wasInFav {
-                    cachedFavoriteItems.removeAll { $0.Id == itemId }
+        guard let (_, res) = result,
+              let http = res as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            // Only roll back if no newer toggle has been issued for this exact itemId.
+            guard favoriteActionSequence[itemId] == actionSeq else { return false }
+            if wasInFav {
+                favoriteItemIds.insert(itemId)
+                if let restored = removedCachedEntry, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
+                    cachedFavoriteItems.insert(overlayLiveUserData(on: restored), at: 0)
                 }
-                persistKnownUserDataSets()
-                propagateUserDataIntoLoadedCollections(for: itemId)
-                favoritesRevision &+= 1
+            } else {
+                favoriteItemIds.remove(itemId)
+                cachedFavoriteItems.removeAll { $0.Id == itemId }
             }
+            if wasExplicitUnfav { explicitlyUnfavoritedIds.insert(itemId) } else { explicitlyUnfavoritedIds.remove(itemId) }
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: [itemId], forcedFavoriteOverrides: [itemId: wasInFav])
+            favoritesRevision &+= 1
             return false
         }
         return true
     }
 
-    func fetchAllFavoritesResult(
+    func fetchAllFavorites(
         sortBy: String = "DateCreated,SortName",
         sortOrder: String = "Descending",
-        watchedFilter: Bool? = nil,
-        stamp: SessionStamp? = nil
-    ) async -> (items: [EmbyItem], failure: NetworkFailure?) {
-        let effectiveStamp = stamp ?? currentSessionStamp
-        guard let effectiveStamp, isCurrentSession(effectiveStamp) else {
-            return ([], NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "STALE"))
-        }
-
+        watchedFilter: Bool? = nil
+    ) async -> [EmbyItem] {
+        guard let stamp = currentStamp() else { return [] }
         var comps = URLComponents()
         comps.queryItems = [
             URLQueryItem(name: "Recursive", value: "true"),
@@ -643,12 +695,15 @@ extension EmbyService {
             URLQueryItem(name: "Fields", value: standardItemFields)
         ]
         let q = comps.percentEncodedQuery ?? ""
-        let outcome = await fetchItemsWithResult(path: "/Users/\(userId)/Items?\(q)", stamp: effectiveStamp)
-        guard isCurrentSession(effectiveStamp) else {
-            return ([], NetworkFailure(kind: .cancelled, userMessage: "", diagnosticCode: "STALE"))
-        }
+        let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)", stamp: stamp)
+        guard isCurrent(stamp) else { return [] }
+
         if outcome.didSucceed {
-            let serverFavIds = Set(outcome.items.map(\.Id)).subtracting(explicitlyUnfavoritedIds)
+            let pageFavIds = Set(outcome.items.map(\.Id))
+            let serverFavIds: Set<String> = (outcome.total > outcome.items.count
+                ? favoriteItemIds.union(pageFavIds)
+                : pageFavIds
+            ).subtracting(explicitlyUnfavoritedIds)
             if favoriteItemIds != serverFavIds {
                 favoriteItemIds = serverFavIds
                 persistKnownUserDataSets()
@@ -657,25 +712,20 @@ extension EmbyService {
         let overlaid = outcome.items
             .filter { !explicitlyUnfavoritedIds.contains($0.Id) }
             .map { overlayLiveUserData(on: $0) }
-        if outcome.didSucceed && sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
+        if sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
             self.cachedFavoriteItems = overlaid
         }
         if let watchedFilter {
-            return (overlaid.filter { isEffectivelyPlayed($0) == watchedFilter }, outcome.failure)
+            return overlaid.filter { isEffectivelyPlayed($0) == watchedFilter }
         }
-        return (overlaid, outcome.failure)
-    }
-
-    func fetchAllFavorites(
-        sortBy: String = "DateCreated,SortName",
-        sortOrder: String = "Descending",
-        watchedFilter: Bool? = nil
-    ) async -> [EmbyItem] {
-        await fetchAllFavoritesResult(sortBy: sortBy, sortOrder: sortOrder, watchedFilter: watchedFilter).items
+        return overlaid
     }
 
     func removeFromContinueWatching(itemId: String) async {
-        guard let stamp = currentSessionStamp else { return }
+        guard let stamp = currentStamp() else { return }
+        let capturedSession = self.session
+        let capturedHeaders = self.standardHeaders
+
         localPlaybackSnapshots.removeValue(forKey: itemId)
         markHiddenFromResume(itemId)
         withAnimation(.easeInOut(duration: 0.22)) {
@@ -686,9 +736,9 @@ extension EmbyService {
         if let hideURL = endpointURL("/Users/\(userId)/Items/\(itemId)/HideFromResume?Hide=true") {
             var req = URLRequest(url: hideURL)
             req.httpMethod = "POST"
-            for (k, v) in standardHeaders { req.setValue(v, forHTTPHeaderField: k) }
-            guard isCurrentSession(stamp) else { return }
-            _ = try? await session.data(for: req)
+            for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            _ = try? await capturedSession.data(for: req)
         }
+        _ = isCurrent(stamp)
     }
 }

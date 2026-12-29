@@ -1,6 +1,3 @@
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-
 #import "mpv/CMPVRenderBridge.h"
 #import "mpv/render.h"
 #import "mpv/render_gl.h"
@@ -12,14 +9,24 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <dlfcn.h>
 #import <os/lock.h>
+#import <stdio.h>
 #import <stdlib.h>
+#import <string.h>
+
+static id<MTLDevice> cmpv_shared_metal_device(void) {
+    static id<MTLDevice> sharedDevice = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sharedDevice = MTLCreateSystemDefaultDevice();
+    });
+    return sharedDevice;
+}
 
 static BOOL cmpv_configure_moltenvk_icd_if_available(void) {
     static BOOL isConfigured = NO;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        id<MTLDevice> mtlDevice = MTLCreateSystemDefaultDevice();
-        if (!mtlDevice) {
+        if (!cmpv_shared_metal_device()) {
             isConfigured = NO;
             return;
         }
@@ -46,9 +53,10 @@ static BOOL cmpv_configure_moltenvk_icd_if_available(void) {
         }
 
         if (resolvedICD.length > 0) {
-            setenv("VK_ICD_FILENAMES", resolvedICD.UTF8String, 1);
-            setenv("VK_DRIVER_FILES", resolvedICD.UTF8String, 1);
-            setenv("MVK_CONFIG_LOG_LEVEL", "0", 1);
+            // Preserve user-supplied overrides (overwrite=0 for log level)
+            setenv("VK_ICD_FILENAMES", resolvedICD.UTF8String, 0);
+            setenv("VK_DRIVER_FILES", resolvedICD.UTF8String, 0);
+            setenv("MVK_CONFIG_LOG_LEVEL", "0", 0);
 
             // Runtime safety probe: NEVER use 'macvk' (which ignores --wid and spawns an external mpv NSWindow!).
             // Only enable CAMetalLayer + vo=gpu-next when libmpv embeds our 'moltenvk' CAMetalLayer --wid context.
@@ -62,6 +70,9 @@ static BOOL cmpv_configure_moltenvk_icd_if_available(void) {
     });
     return isConfigured;
 }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 static void *cmpv_get_proc_address(void *ctx, const char *name) {
     (void)ctx;
@@ -81,15 +92,63 @@ static void *cmpv_get_proc_address(void *ctx, const char *name) {
 
 // MARK: - Fallback OpenGL 16-bit Float Layer (Used only if Metal/MoltenVK is unavailable)
 
+@class _CMPVEDRLayer;
+
+/// Weak-referencing callback token retained by libmpv's render update callback.
+/// Invalidated under lock before `mpv_render_context_free` so concurrent callbacks
+/// can never dereference a deallocating `_CMPVEDRLayer`.
+@interface _CMPVRenderUpdateToken : NSObject {
+    os_unfair_lock _lock;
+    __weak _CMPVEDRLayer *_layer;
+    BOOL _invalidated;
+}
+- (instancetype)initWithLayer:(_CMPVEDRLayer *)layer;
+- (nullable _CMPVEDRLayer *)retainLayerIfValid;
+- (void)invalidate;
+@end
+
+@implementation _CMPVRenderUpdateToken
+
+- (instancetype)initWithLayer:(_CMPVEDRLayer *)layer {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _layer = layer;
+        _invalidated = NO;
+    }
+    return self;
+}
+
+- (nullable _CMPVEDRLayer *)retainLayerIfValid {
+    os_unfair_lock_lock(&_lock);
+    _CMPVEDRLayer *strongLayer = _invalidated ? nil : _layer;
+    os_unfair_lock_unlock(&_lock);
+    return strongLayer;
+}
+
+- (void)invalidate {
+    os_unfair_lock_lock(&_lock);
+    _invalidated = YES;
+    _layer = nil;
+    os_unfair_lock_unlock(&_lock);
+}
+
+@end
+
 @interface _CMPVEDRLayer : CAOpenGLLayer {
     os_unfair_lock _stateLock;
+    os_unfair_lock _renderLock;
     mpv_render_context *_renderContext;
+    _CMPVRenderUpdateToken *_callbackToken;
+    void *_callbackTokenCtx;
     CGLPixelFormatObj _initPixelFormat;
     CGLContextObj _initContext;
     BOOL _isFloatFBO;
     BOOL _hasPendingMPVUpdate;
     BOOL _forceRedraw;
     BOOL _hasRenderedFirstFrame;
+    BOOL _isDestroyed;
+    void (^_onFirstFrameRenderedBlock)(void);
 }
 
 @property (nonatomic, copy, nullable) void (^onFirstFrameRendered)(void);
@@ -106,8 +165,11 @@ static void cmpv_render_update_callback(void *ctx) {
     if (!ctx) {
         return;
     }
-    _CMPVEDRLayer *layer = (__bridge _CMPVEDRLayer *)ctx;
-    [layer notifyMPVHasUpdate];
+    _CMPVRenderUpdateToken *token = (__bridge _CMPVRenderUpdateToken *)ctx;
+    _CMPVEDRLayer *layer = [token retainLayerIfValid];
+    if (layer) {
+        [layer notifyMPVHasUpdate];
+    }
 }
 
 @implementation _CMPVEDRLayer
@@ -116,6 +178,7 @@ static void cmpv_render_update_callback(void *ctx) {
     self = [super init];
     if (self) {
         _stateLock = OS_UNFAIR_LOCK_INIT;
+        _renderLock = OS_UNFAIR_LOCK_INIT;
         self.asynchronous = YES;
         self.opaque = YES;
         self.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
@@ -137,14 +200,32 @@ static void cmpv_render_update_callback(void *ctx) {
     self = [super initWithLayer:layer];
     if (self) {
         _stateLock = OS_UNFAIR_LOCK_INIT;
-        if ([layer isKindOfClass:[_CMPVEDRLayer class]]) {
-            _CMPVEDRLayer *other = (_CMPVEDRLayer *)layer;
-            os_unfair_lock_lock(&other->_stateLock);
-            _renderContext = other->_renderContext;
-            os_unfair_lock_unlock(&other->_stateLock);
-        }
+        _renderLock = OS_UNFAIR_LOCK_INIT;
+        // Do NOT alias raw _renderContext onto CoreAnimation presentation copies.
+        _renderContext = NULL;
+        _callbackToken = nil;
+        _callbackTokenCtx = NULL;
+        _isDestroyed = YES;
     }
     return self;
+}
+
+- (void (^)(void))onFirstFrameRendered {
+    os_unfair_lock_lock(&_stateLock);
+    void (^cb)(void) = _onFirstFrameRenderedBlock;
+    os_unfair_lock_unlock(&_stateLock);
+    return cb;
+}
+
+- (void)setOnFirstFrameRendered:(void (^)(void))onFirstFrameRendered {
+    void (^copied)(void) = [onFirstFrameRendered copy];
+    os_unfair_lock_lock(&_stateLock);
+    _onFirstFrameRenderedBlock = copied;
+    os_unfair_lock_unlock(&_stateLock);
+}
+
+- (void)dealloc {
+    [self destroyRenderContext];
 }
 
 - (CGLPixelFormatObj)copyCGLPixelFormatForDisplayMask:(uint32_t)mask {
@@ -160,11 +241,15 @@ static void cmpv_render_update_callback(void *ctx) {
     GLint npix = 0;
     CGLChoosePixelFormat(edrAttrs, &pix, &npix);
     if (pix != NULL) {
+        os_unfair_lock_lock(&_stateLock);
         _isFloatFBO = YES;
+        os_unfair_lock_unlock(&_stateLock);
         return pix;
     }
 
+    os_unfair_lock_lock(&_stateLock);
     _isFloatFBO = NO;
+    os_unfair_lock_unlock(&_stateLock);
     CGLPixelFormatAttribute fallbackAttrs[] = {
         kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
         kCGLPFAAccelerated,
@@ -178,9 +263,29 @@ static void cmpv_render_update_callback(void *ctx) {
     return [super copyCGLPixelFormatForDisplayMask:mask];
 }
 
+- (CGLContextObj)copyCGLContextForPixelFormat:(CGLPixelFormatObj)pf {
+    os_unfair_lock_lock(&_stateLock);
+    if (_initContext != NULL && !_isDestroyed) {
+        CGLContextObj retained = CGLRetainContext(_initContext);
+        os_unfair_lock_unlock(&_stateLock);
+        return retained;
+    }
+    os_unfair_lock_unlock(&_stateLock);
+
+    CGLContextObj created = [super copyCGLContextForPixelFormat:pf];
+    if (created != NULL) {
+        os_unfair_lock_lock(&_stateLock);
+        if (_initContext == NULL && !_isDestroyed) {
+            _initContext = CGLRetainContext(created);
+        }
+        os_unfair_lock_unlock(&_stateLock);
+    }
+    return created;
+}
+
 - (BOOL)hasActiveRenderContext {
     os_unfair_lock_lock(&_stateLock);
-    BOOL active = (_renderContext != NULL);
+    BOOL active = (_renderContext != NULL && !_isDestroyed);
     os_unfair_lock_unlock(&_stateLock);
     return active;
 }
@@ -190,10 +295,32 @@ static void cmpv_render_update_callback(void *ctx) {
         return;
     }
 
-    CGLPixelFormatObj pf = [self copyCGLPixelFormatForDisplayMask:CGMainDisplayID()];
-    CGLContextObj ctx = [self copyCGLContextForPixelFormat:pf];
-    _initPixelFormat = pf;
-    _initContext = ctx;
+    os_unfair_lock_lock(&_renderLock);
+    os_unfair_lock_lock(&_stateLock);
+    if (_renderContext != NULL) {
+        os_unfair_lock_unlock(&_stateLock);
+        os_unfair_lock_unlock(&_renderLock);
+        return;
+    }
+    _isDestroyed = NO;
+    CGLContextObj ctx = _initContext;
+    os_unfair_lock_unlock(&_stateLock);
+
+    if (ctx == NULL) {
+        CGOpenGLDisplayMask displayMask = CGDisplayIDToOpenGLDisplayMask(CGMainDisplayID());
+        CGLPixelFormatObj pf = [self copyCGLPixelFormatForDisplayMask:displayMask];
+        ctx = [super copyCGLContextForPixelFormat:pf];
+        os_unfair_lock_lock(&_stateLock);
+        _initPixelFormat = pf;
+        _initContext = ctx;
+        os_unfair_lock_unlock(&_stateLock);
+    }
+
+    if (ctx == NULL) {
+        os_unfair_lock_unlock(&_renderLock);
+        return;
+    }
+
     CGLSetCurrentContext(ctx);
 
     mpv_opengl_init_params glInitParams = {
@@ -211,19 +338,31 @@ static void cmpv_render_update_callback(void *ctx) {
 
     mpv_render_context *created = NULL;
     int err = mpv_render_context_create(&created, mpv, params);
+    CGLSetCurrentContext(NULL);
+
     if (err >= 0 && created != NULL) {
+        _CMPVRenderUpdateToken *token = [[_CMPVRenderUpdateToken alloc] initWithLayer:self];
+        void *retainedCtx = (void *)CFBridgingRetain(token);
+
         os_unfair_lock_lock(&_stateLock);
         _renderContext = created;
+        _callbackToken = token;
+        _callbackTokenCtx = retainedCtx;
         _hasPendingMPVUpdate = YES;
         os_unfair_lock_unlock(&_stateLock);
 
-        mpv_render_context_set_update_callback(created, cmpv_render_update_callback, (__bridge void *)self);
+        mpv_render_context_set_update_callback(created, cmpv_render_update_callback, retainedCtx);
+    } else {
+        fprintf(stderr, "[CMPVRenderBridge] mpv_render_context_create failed (%d): %s\n", err, mpv_error_string(err));
     }
+    os_unfair_lock_unlock(&_renderLock);
 }
 
 - (void)notifyMPVHasUpdate {
     os_unfair_lock_lock(&_stateLock);
-    _hasPendingMPVUpdate = YES;
+    if (!_isDestroyed) {
+        _hasPendingMPVUpdate = YES;
+    }
     os_unfair_lock_unlock(&_stateLock);
 }
 
@@ -234,31 +373,51 @@ static void cmpv_render_update_callback(void *ctx) {
 }
 
 - (void)destroyRenderContext {
-    self.asynchronous = NO;
+    if ([NSThread isMainThread]) {
+        self.asynchronous = NO;
+    }
+
+    os_unfair_lock_lock(&_renderLock);
     os_unfair_lock_lock(&_stateLock);
     mpv_render_context *rc = _renderContext;
+    _CMPVRenderUpdateToken *token = _callbackToken;
+    void *callbackCtx = _callbackTokenCtx;
+    CGLContextObj initCtx = _initContext;
+    CGLPixelFormatObj initPF = _initPixelFormat;
     _renderContext = NULL;
+    _callbackToken = nil;
+    _callbackTokenCtx = NULL;
+    _initContext = NULL;
+    _initPixelFormat = NULL;
     _hasPendingMPVUpdate = NO;
+    _forceRedraw = NO;
+    _isDestroyed = YES;
+    _onFirstFrameRenderedBlock = nil;
     os_unfair_lock_unlock(&_stateLock);
 
+    // Invalidate token first so any concurrent libmpv callback becomes an immediate no-op.
+    [token invalidate];
+
     if (rc != NULL) {
-        if (_initContext != NULL) {
-            CGLSetCurrentContext(_initContext);
+        if (initCtx != NULL) {
+            CGLSetCurrentContext(initCtx);
         }
         mpv_render_context_set_update_callback(rc, NULL, NULL);
         mpv_render_context_free(rc);
     }
-    if (_initContext != NULL) {
-        if (CGLGetCurrentContext() == _initContext) {
+    if (callbackCtx != NULL) {
+        CFRelease(callbackCtx);
+    }
+    if (initCtx != NULL) {
+        if (CGLGetCurrentContext() == initCtx) {
             CGLSetCurrentContext(NULL);
         }
-        CGLReleaseContext(_initContext);
-        _initContext = NULL;
+        CGLReleaseContext(initCtx);
     }
-    if (_initPixelFormat != NULL) {
-        CGLReleasePixelFormat(_initPixelFormat);
-        _initPixelFormat = NULL;
+    if (initPF != NULL) {
+        CGLReleasePixelFormat(initPF);
     }
+    os_unfair_lock_unlock(&_renderLock);
 }
 
 - (BOOL)canDrawInCGLContext:(CGLContextObj)ctx
@@ -267,26 +426,30 @@ static void cmpv_render_update_callback(void *ctx) {
                 displayTime:(const CVTimeStamp *)ts {
     (void)ctx; (void)pf; (void)t; (void)ts;
 
+    if (!os_unfair_lock_trylock(&_renderLock)) {
+        return NO;
+    }
+
     os_unfair_lock_lock(&_stateLock);
-    mpv_render_context *rc = _renderContext;
+    mpv_render_context *rc = _isDestroyed ? NULL : _renderContext;
     BOOL pending = _hasPendingMPVUpdate;
     BOOL forced = _forceRedraw;
     _hasPendingMPVUpdate = NO;
     _forceRedraw = NO;
     os_unfair_lock_unlock(&_stateLock);
 
-    if (!rc) {
-        return NO;
+    BOOL shouldDraw = NO;
+    if (rc != NULL) {
+        if (forced) {
+            (void)mpv_render_context_update(rc);
+            shouldDraw = YES;
+        } else if (pending) {
+            uint64_t flags = mpv_render_context_update(rc);
+            shouldDraw = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
+        }
     }
-    if (forced) {
-        (void)mpv_render_context_update(rc);
-        return YES;
-    }
-    if (!pending) {
-        return NO;
-    }
-    uint64_t flags = mpv_render_context_update(rc);
-    return (flags & MPV_RENDER_UPDATE_FRAME) != 0;
+    os_unfair_lock_unlock(&_renderLock);
+    return shouldDraw;
 }
 
 - (void)drawInCGLContext:(CGLContextObj)ctx
@@ -295,11 +458,14 @@ static void cmpv_render_update_callback(void *ctx) {
              displayTime:(const CVTimeStamp *)ts {
     (void)ctx; (void)pf; (void)t; (void)ts;
 
+    os_unfair_lock_lock(&_renderLock);
     os_unfair_lock_lock(&_stateLock);
-    mpv_render_context *rc = _renderContext;
+    mpv_render_context *rc = _isDestroyed ? NULL : _renderContext;
+    BOOL isFloatFBO = _isFloatFBO;
     os_unfair_lock_unlock(&_stateLock);
 
     if (!rc) {
+        os_unfair_lock_unlock(&_renderLock);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         glFlush();
@@ -320,7 +486,7 @@ static void cmpv_render_update_callback(void *ctx) {
         .fbo = fbo,
         .w = pixelW,
         .h = pixelH,
-        .internal_format = _isFloatFBO ? GL_RGBA16F : 0
+        .internal_format = isFloatFBO ? GL_RGBA16F : 0
     };
     int flipY = 1;
     int blockForTargetTime = 0;
@@ -335,17 +501,24 @@ static void cmpv_render_update_callback(void *ctx) {
     (void)mpv_render_context_render(rc, params);
     glFlush();
     mpv_render_context_report_swap(rc);
+    os_unfair_lock_unlock(&_renderLock);
 
-    if (!_hasRenderedFirstFrame) {
+    void (^cb)(void) = nil;
+    os_unfair_lock_lock(&_stateLock);
+    if (!_hasRenderedFirstFrame && !_isDestroyed) {
         _hasRenderedFirstFrame = YES;
-        void (^cb)(void) = self.onFirstFrameRendered;
-        if (cb) {
-            dispatch_async(dispatch_get_main_queue(), cb);
-        }
+        cb = _onFirstFrameRenderedBlock;
+    }
+    os_unfair_lock_unlock(&_stateLock);
+
+    if (cb) {
+        dispatch_async(dispatch_get_main_queue(), cb);
     }
 }
 
 @end
+
+#pragma clang diagnostic pop
 
 // MARK: - Unified Metal (CAMetalLayer + MoltenVK + libplacebo) / OpenGL Fallback Render Bridge
 
@@ -356,13 +529,22 @@ static void cmpv_render_update_callback(void *ctx) {
     void (^_onFirstFrameRendered)(void);
 }
 
++ (void)configureMoltenVKEnvironmentIfNeeded {
+    (void)cmpv_configure_moltenvk_icd_if_available();
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _usesNativeMetalVulkan = cmpv_configure_moltenvk_icd_if_available();
+        // Stock Homebrew libmpv (macvk) does not embed into a host CAMetalLayer* wid
+        // and opens a separate Cocoa window. Default to embedded vo=libmpv (_CMPVEDRLayer)
+        // unless explicitly opted in for a custom-patched libmpv build.
+        const char *optIn = getenv("LUTRA_ENABLE_MACVK_EMBED");
+        BOOL wantsExperimentalMacVK = (optIn != NULL && strcmp(optIn, "1") == 0);
+        _usesNativeMetalVulkan = wantsExperimentalMacVK && cmpv_configure_moltenvk_icd_if_available();
         if (_usesNativeMetalVulkan) {
             CAMetalLayer *ml = [CAMetalLayer layer];
-            ml.device = MTLCreateSystemDefaultDevice();
+            ml.device = cmpv_shared_metal_device();
             ml.opaque = YES;
             ml.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
             ml.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
@@ -370,7 +552,7 @@ static void cmpv_render_update_callback(void *ctx) {
             ml.pixelFormat = MTLPixelFormatRGBA16Float;
             ml.contentsScale = 2.0;
             ml.frame = CGRectMake(0, 0, 1280, 720);
-            CGColorSpaceRef edrCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+            CGColorSpaceRef edrCS = CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB);
             if (edrCS) {
                 ml.colorspace = edrCS;
                 CGColorSpaceRelease(edrCS);
@@ -437,21 +619,15 @@ static void cmpv_render_update_callback(void *ctx) {
     CGFloat safeScale = scale > 0 ? scale : 2.0;
     [self setContentsScaleFactor:safeScale];
     if (_usesNativeMetalVulkan && _metalLayer && bounds.size.width > 1 && bounds.size.height > 1) {
-        CGSize pixelSize = CGSizeMake(round(bounds.size.width * safeScale), round(bounds.size.height * safeScale));
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         _metalLayer.frame = bounds;
-        if (!CGSizeEqualToSize(_metalLayer.drawableSize, pixelSize)) {
-            _metalLayer.drawableSize = pixelSize;
-        }
         [CATransaction commit];
     }
 }
 
 - (void)markForceRedraw {
-    if (_usesNativeMetalVulkan) {
-        [_metalLayer setNeedsDisplay];
-    } else {
+    if (!_usesNativeMetalVulkan && _glFallbackLayer) {
         [_glFallbackLayer markForceRedraw];
     }
 }
@@ -463,5 +639,3 @@ static void cmpv_render_update_callback(void *ctx) {
 }
 
 @end
-
-#pragma clang diagnostic pop

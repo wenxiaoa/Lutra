@@ -64,19 +64,15 @@ enum SubtitleSemanticSanitizer {
     }
 
     /// Removes `{\p1}...{\p0}` (or `{\p1}...` to end of line) ASS vector drawing path commands
+    private static let vectorDrawingRegex = try? NSRegularExpression(
+        pattern: "\\{[^}]*\\\\p[1-9][^}]*\\}[\\s\\S]*?(\\{[^}]*\\\\p0[^}]*\\}|$)"
+    )
+
     static func stripVectorDrawingSegments(from line: String) -> String {
-        // Match any override block containing \p1..\p9 up to {\p0} or end of string
-        var working = line.replacingOccurrences(
-            of: "\\{[^}]*\\\\p[1-9][^}]*\\}[\\s\\S]*?(\\{[^}]*\\\\p0[^}]*\\}|$)",
-            with: "",
-            options: .regularExpression
-        )
-        // Also strip full-alpha invisible background mask boxes (e.g. \alpha&H9F& or \1a&HFF& with spaces/blocks)
-        if working.contains("\\p1") || working.contains("\\p2") || working.contains("\\p4") {
-            return ""
-        }
-        working = working.trimmingCharacters(in: .whitespacesAndNewlines)
-        return working
+        guard let rx = vectorDrawingRegex else { return line.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let range = NSRange(line.startIndex..., in: line)
+        return rx.stringByReplacingMatches(in: line, range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func isTopPositionedTag(in line: String) -> Bool {
@@ -95,8 +91,8 @@ enum SubtitleSemanticSanitizer {
             .replacingOccurrences(of: "^[A-Za-z0-9\\\\&,\\.\\(\\)\\-_!]+\\}", with: "", options: .regularExpression)
             // Unclosed trailing `{...` at end of truncated line
             .replacingOccurrences(of: "\\{[A-Za-z0-9\\\\&,\\.\\(\\)\\-_!]+$", with: "", options: .regularExpression)
-            // HTML / WebVTT tags (`<i>`, `<b>`, `<font color=...>`)
-            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            // Known HTML / WebVTT subtitle tags (preserves dialogue containing `<` / `>`)
+            .replacingOccurrences(of: "</?(?:i|b|u|s|font|br|c|v|lang|ruby|rt)\\b[^>]*>", with: "", options: [.regularExpression, .caseInsensitive])
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Ignore pure full-block mask glyphs sometimes used as ASS backing bars (`█`, `■`)
@@ -157,7 +153,7 @@ enum SubtitleParser {
                 cues.append(SubtitleCue(startTime: start, endTime: end, text: sanitized.topLines.joined(separator: "\n"), isTopAnnotation: true))
             }
         }
-        return cues
+        return cues.sorted { $0.startTime < $1.startTime }
     }
 
     /// Lightweight coverage check to detect incomplete/fragmented crowd subtitles (e.g. starting at 50:56 of a 58m episode)
@@ -196,7 +192,7 @@ enum SubtitleParser {
                 }
                 continue
             }
-            guard line.lowercased().hasPrefix("dialogue:") else { continue }
+            guard inEvents && line.lowercased().hasPrefix("dialogue:") else { continue }
             let payload = String(line.dropFirst(9)).trimmingCharacters(in: .whitespaces)
             let parts = payload.split(separator: ",", maxSplits: max(fieldCount - 1, 1), omittingEmptySubsequences: false).map(String.init)
             guard parts.count > max(startIdx, endIdx, textIdx),

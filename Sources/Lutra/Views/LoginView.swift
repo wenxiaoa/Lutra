@@ -11,10 +11,6 @@ struct LoginView: View {
     @ViewState private var serverAlias: String = ""
     @ViewState private var username: String = ""
     @ViewState private var password: String = ""
-    @ViewState private var backupLinesText: String = ""
-    @ViewState private var showAdvanced: Bool = false
-    @ViewState private var isSwitchingProfile: Bool = false
-    @ViewState private var pendingDeleteProfile: SavedServerProfile? = nil
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -83,34 +79,23 @@ struct LoginView: View {
                                     }
                                     Spacer()
                                     Button("进入") {
-                                        guard !isSwitchingProfile && !emby.isAuthenticating else { return }
-                                        isSwitchingProfile = true
-                                        emby.errorMessage = nil
                                         emby.applyProfile(prof)
-                                        let stamp = emby.currentSessionStamp
                                         Task {
-                                            defer { isSwitchingProfile = false }
-                                            guard stamp != nil else { return }
                                             await emby.fetchHomeContent(force: true)
-                                            if emby.isLoggedIn && emby.isCurrentSession(stamp) {
-                                                onConnected?()
-                                            }
+                                            onConnected?()
                                         }
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .tint(.white)
                                     .foregroundStyle(.black)
-                                    .disabled(isSwitchingProfile || emby.isAuthenticating)
 
                                     Button {
-                                        pendingDeleteProfile = prof
+                                        emby.deleteServerProfile(prof)
                                     } label: {
                                         Image(systemName: "trash")
                                             .foregroundStyle(.white.opacity(0.45))
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(isSwitchingProfile || emby.isAuthenticating)
-                                    .accessibilityLabel("删除服务器档案 \(prof.name)")
                                 }
                                 .padding(12)
                                 .liquidGlassRounded(cornerRadius: 14)
@@ -151,34 +136,24 @@ struct LoginView: View {
                             }
                         }
 
-                        DisclosureGroup("更多选项（备注名称与备用线路）", isExpanded: $showAdvanced) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                labeledInput(
-                                    label: "备注名称（可选）",
-                                    placeholder: "例如 终点站 / Terminus+",
-                                    text: $serverAlias
-                                )
+                        labeledInput(
+                            label: "备注名称（可选）",
+                            placeholder: "例如 终点站 / Terminus+",
+                            text: $serverAlias
+                        )
 
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text("备用线路地址（可选，每行一条，仅手动切换时不并发测速）")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.white.opacity(0.6))
-                                    TextEditor(text: $backupLinesText)
-                                        .font(.system(size: 12.5, design: .monospaced))
-                                        .scrollContentBackground(.hidden)
-                                        .padding(8)
-                                        .frame(height: 64)
-                                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.7)
-                                        )
-                                }
+                        if let warn = emby.credentialWarning, !warn.isEmpty {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "key.slash.fill")
+                                    .foregroundStyle(.orange)
+                                Text(warn)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.orange.opacity(0.95))
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .padding(.top, 10)
+                            .padding(10)
+                            .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.75))
 
                         if let err = emby.errorMessage, !err.isEmpty {
                             HStack(alignment: .top, spacing: 8) {
@@ -232,26 +207,6 @@ struct LoginView: View {
                     .frame(height: 34)
             }
         }
-        .confirmationDialog(
-            "确定要删除服务器档案“\(pendingDeleteProfile?.name ?? "")”吗？",
-            isPresented: Binding(
-                get: { pendingDeleteProfile != nil },
-                set: { if !$0 { pendingDeleteProfile = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("删除档案与本地凭据", role: .destructive) {
-                if let prof = pendingDeleteProfile {
-                    emby.deleteServerProfile(prof)
-                }
-                pendingDeleteProfile = nil
-            }
-            Button("取消", role: .cancel) {
-                pendingDeleteProfile = nil
-            }
-        } message: {
-            Text("将同时移除钥匙串中的登录凭据以及该账号的播放记忆、搜索历史和已下载外挂字幕。")
-        }
     }
 
     private func labeledInput(label: String, placeholder: String, text: Binding<String>) -> some View {
@@ -273,16 +228,11 @@ struct LoginView: View {
     }
 
     private func submitLogin() {
-        let backups = backupLinesText
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
         Task {
             let ok = await emby.login(
                 server: serverAddress,
                 displayName: serverAlias,
-                backupLines: backups,
+                backupLines: [],
                 user: username,
                 password: password
             )

@@ -46,7 +46,7 @@
 
 ### 4. 硬件级安全与隐私隔离
 - **macOS Keychain 系统钥匙串加密**：所有服务器 `AccessToken` 均通过 `Security.framework` 硬件级加密存储于 macOS 钥匙串，`UserDefaults` 配置文件零明文凭证残留（支持旧版平滑自动迁移）。
-- **ATS 传输安全与 302 跨域鉴权头隔离**：公网域名默认走 HTTPS/TLS 校验（仅局域网地址放行本地 HTTP）；请求外部对象存储或跨源/HTTPS 降级重定向时，自动剥离 `X-Emby-Token`、`X-Emby-Authorization`、`Authorization`、`Cookie` 与 `Proxy-Authorization` 请求头并对异常日志全链路脱敏。
+- **ATS 传输安全与 302 跨域鉴权头隔离**：公网域名强制走 HTTPS/TLS 校验（仅局域网 IP 放行本地 HTTP）；302 重定向外部对象存储 CDN 时自动剥离主站敏感 `X-Emby-Token` 请求头并对异常日志全链路脱敏。
 
 ---
 
@@ -83,21 +83,18 @@
    ```
 
 ### 方式二：从源码编译打包
-环境要求：Apple Silicon Mac（`arm64`）、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
-
-> **最低系统版本说明**：Lutra 主程序与 `Info.plist` `LSMinimumSystemVersion` 保持声明为 `macOS 26.0`；但在 macOS 27.x 构建机上由 Homebrew 打包的动态库（`minos=27.0 / 27.2`）可能高于 `26.0`。`bundle.sh` 会在打包时自动审计并打印警告（可通过 `LUTRA_STRICT_MINOS=1` 强制拦截），若需严格在 macOS 26.0 实机运行，请在 macOS 26.0 环境或以 `26.0` 为目标重新编译依赖库。
+环境要求：Apple Silicon Mac（`arm64`）、macOS 26.0+、Swift 5.10+、Homebrew `mpv`（用于首次提取动态库）。
 
 ```zsh
-# 1. 安装编译期依赖
-brew install mpv molten-vk meson ninja pkgconf
+# 1. 安装编译期依赖 libmpv 与 molten-vk
+brew install mpv molten-vk
 
-# 2. 克隆仓库并运行回归测试 / 一键构建自包含 App 并直接安装到 /Applications/Lutra.app（默认不生成 DMG）
+# 2. 克隆仓库并一键构建自包含 App 与 DMG 安装镜像
 git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
-swift test
 ./bundle.sh
 ```
-编译产物将自动生成在 `dist/Lutra.app` 并直接安装到 `/Applications/Lutra.app`（如需跳过自动安装可设 `INSTALL_APP=0`，确需生成 `.dmg` 可显式传入 `BUILD_DMG=1`）。
+编译产物将自动生成在 `dist/Lutra.app` 与 `dist/Lutra-1.3.1-arm64.dmg`。
 
 ---
 
@@ -106,7 +103,7 @@ swift test
 ```text
 Lutra/
 ├── Package.swift                 # SwiftPM 工程定义 (macOS 26 Solarium SDK)
-├── bundle.sh                     # 一键 Release 编译 + 动态库闭包内嵌 + 签名 + 直装 /Applications（可选 BUILD_DMG=1）
+├── bundle.sh                     # 一键 Release 编译 + 动态库闭包内嵌 + 签名 + DMG 打包脚本
 ├── Resources/
 │   ├── LutraMasterIcon.png       # 极简主义播放标识高清母版图标
 │   └── LutraLogo.png             # 透明通道 Squircle 应用图标
@@ -126,8 +123,7 @@ Lutra/
 
 ## 版本演进 · Changelog
 
-- **[v1.3.1](../../releases/tag/v1.3.1)**：修复 `vo=gpu-next` 在上游默认 `macvk` 上下文中无视 `--wid` 独立弹出外部 `mpv` 窗口的问题——新增专为 macOS 视图内嵌定制的无窗口 `moltenvk`（`CAMetalLayer` `--wid` + `VK_EXT_metal_surface` + 线程安全 KVO 尺寸同步）渲染上下文与编译管线，补齐 `!HAVE_SWIFT` 桩函数并阻止 `player/main.c` 创建孤儿 `"mac"` 客户端导致的播放挂起与销毁死锁；同步完成安全/会话隔离加固（纯钥匙串存储、跨源重定向脱敏、纯 Swift 安全 ZIP 解包、按账号隔离本地记忆/搜索历史/外挂字幕、`PlayerSessionLifecycle` 单次停止语义、延迟创建 `libmpv`、错误与空态区分、无障碍标签及 `LutraTests` 回归测试集）。
-
+- **[v1.3.1](../../releases/tag/v1.3.1)**：全量代码审计与稳定性加固版——① **渲染与生命周期加固**：默认改用窗口内嵌 `vo=libmpv`（`_CMPVEDRLayer` 16-bit Float EDR + VideoToolbox 硬解，并统一 `CGLContext` 共享与 `_renderLock` 保护）彻底解决上游 Homebrew `libmpv` `gpu-context=macvk` 忽略 `wid` 弹出独立播放窗口的问题（保留 `LUTRA_ENABLE_MACVK_EMBED=1` 供自编译补丁版 `libmpv` 启用）；修复 GL 路径销毁竞态与 presentation layer 指针拷贝；将 MoltenVK ICD 环境变量配置前移至进程启动期；`MPVAsyncEngine` 补齐 `deinit` / 可等待 `shutdown(waitTimeout:)`、`Cmd+Q` 增加 3.5 秒防挂死兜底、`WindowConfigurator` 改为单次配置；② **安全与凭据保护**：`KeychainStore` 升级 `ThisDeviceOnly` + 并发冲突重试，禁止 Keychain 失败时明文回退 `UserDefaults`；在线字幕 ZIP 解压加入 8 秒超时、退出码校验、软链/目录穿越拦截与 20 MB 解压上限；字幕缓存改用 `SHA256` 稳定命名并自动清理旧文件；更新链接强制 `https` + GitHub 域名白名单校验并修复 prerelease 版本比较；统一 `URLComponents` 编码与大小写不敏感 Token 脱敏；③ **播放器与状态一致性**：修复 `NSEvent` 本地监听重复注册泄漏、键盘监听绑定窗口归属、窗口失焦自动解除长按 `→` 2.0x 倍速卡死；PiP 退出全屏改用 `didExitFullScreenNotification` 事件驱动；`autoReconnect` 与下一集 `preResolve` 任务纳入取消管理；`NowPlayingManager` 修复异步封面覆盖实时进度与剧集队列补全后切下集按钮状态；BIF 缩略图改为后台异步解码、`autoHideLoop` 自适应节流、`AVPlayer` 字幕改为二分查找；④ **同步、编码与打包**：修复 `ImageCache` 并发去重竞态、跨账号切换残留 `localPlaybackSnapshots`、收藏超 300 条截断、`setSeasonPlayed` 失败回滚、`Big5` 繁体字幕编码识别与 `VTTParser` 正则预编译；`BundleDylibs.py` 与 `bundle.sh` 支持动态 `MoltenVK` 版本检测、`ditto` 打包与全量非系统路径泄漏审计。
 - **[v1.3.0](../../releases/tag/v1.3.0)**：原生 Metal / `libplacebo` 渲染管线与四大架构突破版——① **底层视频引擎跃迁至 Apple 原生 `CAMetalLayer` + 内嵌 `MoltenVK` + `libplacebo` (`vo=gpu-next`)**：支持单层杜比视界（Dolby Vision Profile 5 / Profile 8）动态 RPU 色彩重塑（彻底消除 P5 紫绿偏色）、`spline36` 高阶色度/亮度缩放、`hdr-compute-peak` 动态色调映射与 `ExtendedLinearSRGB RGBA16Float` 零拷贝直出；② **新增「网络缓冲与晚高峰抗卡顿」单流顺序预读档位（`256 MB / 1 GB / 2 GB`）**：在严格遵守服务端单路并发与防下载规则的前提下，允许通过大内存前向顺序缓冲熨平晚高峰代理抖动（设置页与播放页「更多选项」均可实时切换）；③ **视口令牌桶静音 `UserData` 校准队列**：海报卡片进入视口即以低频单连接令牌桶（播放期间自动挂起）静默校准 CDN 归零的 `Played / IsFavorite` 状态，无需先悬停即可获得 100% 准确的右键菜单状态；④ **跨片名官方系列电影合集图谱 & 片尾 15 秒单次流元数据预解析**：基于 `TMDB ID -> Wikidata P179` 免密钥图谱自动聚合无共同片名前缀的同系列电影（如《皇家赌场 / 大破天幕杀机 / 无暇赴死》、《普罗米修斯 / 异形：契约》、《黑暗骑士》三部曲），并在剧集剩余 15 秒时单次预解析下一集 `PlaybackInfo` 元数据（零提前拉流），实现 `< 0.2s` 瞬时无感连播切集。
 - **[v1.2.2](../../releases/tag/v1.2.2)**：架构模块化重构与观影细节精修版——① 修复控制栏自动隐藏（`showHUD == false`）期间直接按 `Esc` / `⌘+Q` 或自动切集时读取到冻结进度的问题（引入 `accuratePlaybackTime` 全链路实时校准）；② 修复 `Trickplay` 会话泄漏并将退出播放后的首页刷新精简为仅刷新「继续观看 / 待看」（减少 85% 冗余网络请求）；③ 剧集详情页新增**整季一键标记已观看 / 未观看**与**按剧集自动记忆多版本片源规格（如 4K DoVi vs 1080p）**；④ 优化系列电影连播时的「下一部 / 系列合集」专属文案、对齐 `AVPlayer` 模式跳过片头/滚轮音量/完播连播能力、新增 `M` 静音 / `C` 循环切字幕 / `, .` 逐帧步进快捷键，并将播放页与服务层拆分为高内聚模块化源码结构。
 - **[v1.2.1](../../releases/tag/v1.2.1)**：全局状态同步与系列电影智能合集升级版——① 修复部分 Emby 服务端在首页 `/Items/Latest` 及批量列表接口开启全局 CDN 缓存并归零 `UserData` 导致已看/已收藏影片在首页右键菜单仍显示「标记为已观看 / 加入收藏」的问题，新增按账号持久化的全局响应式 `UserData` 覆盖层、首页并发收藏同步、悬停防抖单条目状态静默校准与跨视图 0ms 乐观联动；② 针对未配置服务端 `BoxSet` 合集的片库，新增**单部电影详情页「同系列电影合集」智能聚合**（如进入《钢铁侠》自动按上映年份聚合展示《钢铁侠 1 / 2 / 3》、《指环王》三部曲、《哈利·波特》全系列，精准剔除动画衍生番外与幕后花絮并支持系列连播）。
