@@ -69,6 +69,8 @@ struct CinemaPlayerView: View {
     }
 
     @ViewState private var sessionLifecycle = PlayerSessionLifecycle()
+    @ViewState private var sourceSwitchGate = SourceSwitchGate()
+    @ViewState private var sourceSwitchTask: Task<Void, Never>? = nil
     @ViewState private var keyDownMonitor: Any?
     @ViewState private var keyUpMonitor: Any?
     @ViewState private var mouseMoveMonitor: Any?
@@ -654,7 +656,8 @@ struct CinemaPlayerView: View {
                             onToggleMiniPlayer: { toggleMiniPlayerMode() },
                             onSelectMediaSource: { newSourceId in
                                 guard newSourceId != (selectedMediaSourceId ?? resolvedStream?.mediaSource?.Id) else { return }
-                                Task { await switchMediaSourceSafely(to: newSourceId) }
+                                sourceSwitchTask?.cancel()
+                                sourceSwitchTask = Task { await switchMediaSourceSafely(to: newSourceId) }
                             },
                             onOpenOnlineSubtitleSearch: { openOnlineSubtitleDrawer() },
                             onPickLocalSubtitle: { pickLocalSubtitleFile() },
@@ -1028,14 +1031,26 @@ struct CinemaPlayerView: View {
         let currentPos = activeCurrentTime
         let oldDuration = activeDurationSeconds
         let currentItemSnapshot = item
+        let ticket = sourceSwitchGate.begin(
+            itemId: currentItemSnapshot.Id,
+            sessionGeneration: sessionLifecycle.sessionGeneration,
+            stamp: capturedStamp
+        )
         let candidate = await emby.resolvePlaybackStream(
             for: currentItemSnapshot,
             preferredMediaSourceId: newSourceId,
             useUniversalEngine: !useAVPlayerMode,
             audioStreamIndex: request.preferredAudioStreamIndex,
-            subtitleStreamIndex: request.preferredSubtitleStreamIndex
+            subtitleStreamIndex: request.preferredSubtitleStreamIndex,
+            requireConfirmedSource: true
         )
-        guard capturedStamp == nil || emby.isCurrent(capturedStamp!) else { return }
+        guard !Task.isCancelled,
+              sourceSwitchGate.isValid(
+                ticket,
+                currentItemId: item.Id,
+                currentSessionGeneration: sessionLifecycle.sessionGeneration,
+                currentStamp: emby.currentStamp()
+              ) else { return }
         guard let candidate, candidate.mediaSource?.Id == newSourceId else {
             triggerSubtitleLoadedToast("所选片源当前不可用，已保持原版本")
             return
@@ -1063,6 +1078,9 @@ struct CinemaPlayerView: View {
         preResolvedOverride: ResolvedPlaybackStream? = nil,
         explicitStartSeconds: Double? = nil
     ) async {
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         let previousDidStart = sessionLifecycle.consumeStopEligibility()
         let previousStamp = sessionLifecycle.sessionStamp
         let previousItemId = item.Id
@@ -1149,12 +1167,14 @@ struct CinemaPlayerView: View {
         if let preStreamMatch {
             resolvedOpt = preStreamMatch
         } else {
+            let mustConfirm = preserveCurrentPosition || explicitStartSeconds != nil || request.mediaSourceId != nil
             resolvedOpt = await emby.resolvePlaybackStream(
                 for: item,
                 preferredMediaSourceId: selectedMediaSourceId,
                 useUniversalEngine: !useAVPlayerMode,
                 audioStreamIndex: request.preferredAudioStreamIndex,
-                subtitleStreamIndex: request.preferredSubtitleStreamIndex
+                subtitleStreamIndex: request.preferredSubtitleStreamIndex,
+                requireConfirmedSource: mustConfirm
             )
         }
         guard sessionLifecycle.isCurrent(activeGen) else { return }
@@ -1673,6 +1693,9 @@ struct CinemaPlayerView: View {
     }
 
     private func switchToEpisode(_ nextEp: EmbyItem) {
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         MiniPlayerWindowCoordinator.isTransitioningEpisode = true
         emby.activeSessionHook = nil
         let finalPos = activeCurrentTime
@@ -1814,6 +1837,9 @@ struct CinemaPlayerView: View {
 
     private func teardownEngines() {
         guard sessionLifecycle.markTeardownIfNeeded() else { return }
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         autoReconnectTask?.cancel()
         autoReconnectTask = nil
         preResolveTask?.cancel()

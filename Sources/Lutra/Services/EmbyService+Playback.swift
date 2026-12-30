@@ -9,7 +9,8 @@ extension EmbyService {
         preferredMediaSourceId: String? = nil,
         useUniversalEngine: Bool = true,
         audioStreamIndex: Int? = nil,
-        subtitleStreamIndex: Int? = nil
+        subtitleStreamIndex: Int? = nil,
+        requireConfirmedSource: Bool? = nil
     ) async -> ResolvedPlaybackStream? {
         guard let stamp = currentStamp() else { return nil }
         let capturedSession = self.session
@@ -64,19 +65,23 @@ extension EmbyService {
         for src in itemSources where seenSourceIds.insert(src.Id).inserted {
             mergedSources.append(src)
         }
-        let authoritativeSources = responseSources.isEmpty ? itemSources : responseSources
         let chosenSource: EmbyMediaSource?
         if let wanted = preferredMediaSourceId, !wanted.isEmpty {
-            if let exact = authoritativeSources.first(where: { $0.Id == wanted }) {
+            let mustConfirm = requireConfirmedSource ?? true
+            if let exact = responseSources.first(where: { $0.Id == wanted }) {
                 chosenSource = exact
+            } else if mustConfirm {
+                // Explicit / manual source selection requires confirmation from a non-empty PlaybackInfo response.
+                return nil
             } else if !responseSources.isEmpty {
-                // Explicit source choice was not honored by PlaybackInfo — never silently play a different version.
+                // Never silently play a different version when server returned a non-empty list lacking the requested ID.
                 return nil
             } else {
-                chosenSource = nil
+                // Non-strict automatic initial playback compatibility when PlaybackInfo failed or returned empty.
+                chosenSource = itemSources.first(where: { $0.Id == wanted })
             }
         } else {
-            chosenSource = authoritativeSources.first
+            chosenSource = responseSources.first ?? itemSources.first
         }
         let candidates = mergedSources
 

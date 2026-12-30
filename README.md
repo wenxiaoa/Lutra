@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.3.4-white?style=flat-square" alt="v1.3.4" />
+    <img src="https://img.shields.io/badge/Version-v1.3.5-white?style=flat-square" alt="v1.3.5" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20%7C%20tvOS%2026%2B-white?style=flat-square&logo=apple" alt="macOS 26+ | tvOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
@@ -76,7 +76,7 @@
 
 ### 从源码编译并安装（推荐）
 
-当前正式版本为 [**v1.3.4（Build 19）**](../../releases/tag/v1.3.4)，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令构建并安装。
+当前开发主线版本为 **v1.3.5（Build 20）**，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令从 `main` 分支构建并安装。
 
 环境要求：Apple Silicon Mac（`arm64`）、支持 macOS 26 SDK 的 Xcode 工具链、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
 
@@ -87,7 +87,7 @@
 brew install mpv molten-vk meson ninja pkgconf
 
 # 2. 克隆仓库并运行回归测试 / 一键构建自包含 App 并直接安装到 /Applications/Lutra.app（默认不生成 DMG）
-git clone --branch v1.3.4 https://github.com/wenxiaoa/Lutra.git
+git clone https://github.com/wenxiaoa/Lutra.git
 cd Lutra
 swift test
 ./bundle.sh
@@ -121,9 +121,11 @@ Lutra/
 
 ## 版本演进 · Changelog
 
-- **[v1.3.4](../../releases/tag/v1.3.4)**：稳定性、状态一致性与交互边界加固版（`VERSION = 1.3.4 / Build 19`）——① **数据一致性（P0/P1）**：新增分集归属校验阻止跨季/异常响应误标，整季回退发送前复核单集操作序号且取消任务时执行增量回滚，收藏并发失败改为回滚至已确认基线并在旧成功晚于新失败时自动对齐服务端状态，修复已看影片残留 `PlaybackPositionTicks` 导致误从半途开播的问题；② **播放可靠性与生命周期（P1/P2）**：修复 macOS AVPlayer `activeGen` 会话编号错误，禁止手动指定片源 B 时静默回退至 A 并保留合并版本列表，双端接入 `MediaVersionSwitchPolicy.resolvePosition` 时长差异提示，tvOS 切集 `/Stopped` 改用独立非取消任务、重连不再误跳进且 `NowPlaying` 二次校验会话代际，补齐 tvOS 剧集偏好重置与字幕禁用恢复、`preResolvedNextCache` 衔接与非阻塞 `shutdownAsync()`；③ **交互边界与工程卫生（P2）**：修复 AppKit 菜单 `trackingArea` 抖动与光标/悬停残留，侧键与 `⌘[` 优先关闭在线字幕弹层，首页货架箭头追踪实际可见索引，双端区分片库加载失败（支持重试）与空筛选结果，补齐分集「从头播放」右键菜单，动态读取 CI 版本号并内嵌 `OFL-NotoSansSC.txt` 许可证，同时加强 tvOS 字体文件可读性与 `mpv_set_option_string` 返回值校验（失败自动降级 SwiftUI）；吸纳全部 7 项审查复现测试及新增行为回归测试。
+- **v1.3.5**：复审稳定性加固版（`VERSION = 1.3.5 / Build 20`）——① **分集详情身份核验（P0）**：`fetchItemDetail(itemId:)` 解码后强制校验 `decoded.Id == itemId` 再更新用户数据与缓存，双端整季写入统一复用 `verifySeasonEpisodeIdsForMutation` 逐条校验并在冲突时整批中止；② **整季聚合状态校正（P1）**：`setSeasonPlayedResult` 明确区分确认、被更新操作取代与失败/取消三类结果，仅在全部分集当前满足已看时保留整季已看；③ **手动切源严格确认与防竞态（P1）**：显式/手动指定片源要求本次 `PlaybackInfo` 返回非空响应确认（失败 500 或空数组不再接受旧片源，自动初播保留直连兼容），双端引入 `SourceSwitchGate` 与可取消 `sourceSwitchTask` 丢弃晚到的旧切源结果；④ **tvOS 重连停报与外挂字幕偏好（P1）**：断线重连切换新 `PlaySessionId` 前保存并独立派发旧会话 `/Stopped`（复用同会话不误停），抽离 `SubtitleSelectionPolicy` 确保关闭/本地字幕/`preferredSubLang` 优先于中文外挂默认选轨；⑤ **交互边界与工程卫生（P2）**：macOS 货架箭头改用 `.onScrollGeometryChange` 精确判定滚动边界，`build-tvos.yml` 增加 `VERSION` 触发路径并校验包内版本号与构建号，移除 README 未建标签死链及部署脚本中的版本回退常量、本机卷路径与局域网主机默认值。
 
-- **[v1.3.3](../../releases/tag/v1.3.3)**：双端交互统一、设置与播放器菜单精简及 tvOS 字幕字体修复版（`VERSION = 1.3.3 / Build 18`）——① **修复 Apple TV `libass` 中文方框字幕**：内嵌开源静态字体 `Noto Sans SC Medium`（OFL 1.1）并通过 `sub-font-provider=none` + `sub-fonts-dir` + `sub-ass-override=scale` 直供 `libmpv`，彻底避开 tvOS HVF `PingFang.ttc` 栅格化缺陷，双端默认启用 `原版特效`；② **卡片点击统一先进入详情页**：移除 macOS 卡片悬停快捷播放按钮与分集缩略图播放按钮，tvOS 继续观看与分集卡默认打开详情（长按/右键保留直播与从头播放），并修复已观看影片在 Hero/详情页残留「继续播放」的问题；③ **tvOS 全局焦点与按钮尺寸统一**：重构 `TVActionPillButtonStyle`（固定 `60pt`）、`TVActionCircleButtonStyle`（`60×60pt` 无文字已看圆钮）、`TVFilterPillButtonStyle`（固定 `52pt`）与 `TVCardRowButtonStyle`，彻底分离「选中/主按钮」与「焦点纯白高亮」状态，修复详情页切焦点后继续播放仍呈按压白色的问题，并用类型化导航栈防剧集无限叠栈；④ **双端平铺单页设置**：tvOS 移除左侧栏与二级页面，macOS 合并服务器卡片并内联折叠片库管理，移除冗余工程项（渲染管线、缓冲长说明、音频同步、贴底高度等）；⑤ **双端播放器菜单瘦身与两档字号**：精简 macOS `⋯` 与 tvOS `更多` 菜单（tvOS 扁平化字幕列表并补齐切换版本与右上角播放信息开关），字幕字号精简为「标准（1.22）/ 大号（1.45，默认）」两档并自动迁移旧小字号；⑥ 修复 macOS 详情页在线字幕弹层按 `Esc` 误退详情页的问题。
+- **v1.3.4**：稳定性、状态一致性与交互边界加固版（`VERSION = 1.3.4 / Build 19`）——① **数据一致性（P0/P1）**：新增分集归属校验阻止跨季/异常响应误标，整季回退发送前复核单集操作序号且取消任务时执行增量回滚，收藏并发失败改为回滚至已确认基线并在旧成功晚于新失败时自动对齐服务端状态，修复已看影片残留 `PlaybackPositionTicks` 导致误从半途开播的问题；② **播放可靠性与生命周期（P1/P2）**：修复 macOS AVPlayer `activeGen` 会话编号错误，禁止手动指定片源 B 时静默回退至 A 并保留合并版本列表，双端接入 `MediaVersionSwitchPolicy.resolvePosition` 时长差异提示，tvOS 切集 `/Stopped` 改用独立非取消任务、重连不再误跳进且 `NowPlaying` 二次校验会话代际，补齐 tvOS 剧集偏好重置与字幕禁用恢复、`preResolvedNextCache` 衔接与非阻塞 `shutdownAsync()`；③ **交互边界与工程卫生（P2）**：修复 AppKit 菜单 `trackingArea` 抖动与光标/悬停残留，侧键与 `⌘[` 优先关闭在线字幕弹层，首页货架箭头追踪实际可见索引，双端区分片库加载失败（支持重试）与空筛选结果，补齐分集「从头播放」右键菜单，动态读取 CI 版本号并内嵌 `OFL-NotoSansSC.txt` 许可证，同时加强 tvOS 字体文件可读性与 `mpv_set_option_string` 返回值校验（失败自动降级 SwiftUI）；吸纳全部 7 项审查复现测试及新增行为回归测试。
+
+- **v1.3.3**：双端交互统一、设置与播放器菜单精简及 tvOS 字幕字体修复版（`VERSION = 1.3.3 / Build 18`）——① **修复 Apple TV `libass` 中文方框字幕**：内嵌开源静态字体 `Noto Sans SC Medium`（OFL 1.1）并通过 `sub-font-provider=none` + `sub-fonts-dir` + `sub-ass-override=scale` 直供 `libmpv`，彻底避开 tvOS HVF `PingFang.ttc` 栅格化缺陷，双端默认启用 `原版特效`；② **卡片点击统一先进入详情页**：移除 macOS 卡片悬停快捷播放按钮与分集缩略图播放按钮，tvOS 继续观看与分集卡默认打开详情（长按/右键保留直播与从头播放），并修复已观看影片在 Hero/详情页残留「继续播放」的问题；③ **tvOS 全局焦点与按钮尺寸统一**：重构 `TVActionPillButtonStyle`（固定 `60pt`）、`TVActionCircleButtonStyle`（`60×60pt` 无文字已看圆钮）、`TVFilterPillButtonStyle`（固定 `52pt`）与 `TVCardRowButtonStyle`，彻底分离「选中/主按钮」与「焦点纯白高亮」状态，修复详情页切焦点后继续播放仍呈按压白色的问题，并用类型化导航栈防剧集无限叠栈；④ **双端平铺单页设置**：tvOS 移除左侧栏与二级页面，macOS 合并服务器卡片并内联折叠片库管理，移除冗余工程项（渲染管线、缓冲长说明、音频同步、贴底高度等）；⑤ **双端播放器菜单瘦身与两档字号**：精简 macOS `⋯` 与 tvOS `更多` 菜单（tvOS 扁平化字幕列表并补齐切换版本与右上角播放信息开关），字幕字号精简为「标准（1.22）/ 大号（1.45，默认）」两档并自动迁移旧小字号；⑥ 修复 macOS 详情页在线字幕弹层按 `Esc` 误退详情页的问题。
 
 - **[v1.3.2](../../releases/tag/v1.3.2)**：统一 **macOS 26+ / tvOS 26+** 双端主线与版本号单一源（`VERSION = 1.3.2 / Build 16`）——完成 Stage 0–4 审计修复（跨账号/跨季操作隔离、进度防覆盖、收藏/空季/续看回滚、播放事件返回状态与脱敏诊断、tvOS 切集/换引擎竞态与预解析缓存隔离、纯 Swift 安全 ZIP 解压），保留 MoltenVK 内嵌 `libmpv` 探针、`audioDelay`、防重名截图、播完完成卡与无障碍适配；统一回归测试 `78/78` 通过。默认从源码直接安装，不附带 DMG。
 

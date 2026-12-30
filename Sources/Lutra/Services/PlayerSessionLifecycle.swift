@@ -139,11 +139,59 @@ enum MediaVersionSwitchPolicy {
     }
 }
 
+struct SourceSwitchTicket: Equatable {
+    let generation: UInt64
+    let itemId: String
+    let sessionGeneration: UInt64
+    let stamp: SessionStamp?
+}
+
+struct SourceSwitchGate {
+    private(set) var generation: UInt64 = 0
+
+    mutating func begin(itemId: String, sessionGeneration: UInt64, stamp: SessionStamp?) -> SourceSwitchTicket {
+        generation &+= 1
+        return SourceSwitchTicket(
+            generation: generation,
+            itemId: itemId,
+            sessionGeneration: sessionGeneration,
+            stamp: stamp
+        )
+    }
+
+    mutating func invalidate() {
+        generation &+= 1
+    }
+
+    func isValid(
+        _ ticket: SourceSwitchTicket,
+        currentItemId: String,
+        currentSessionGeneration: UInt64,
+        currentStamp: SessionStamp?
+    ) -> Bool {
+        ticket.generation == generation
+            && ticket.itemId == currentItemId
+            && ticket.sessionGeneration == currentSessionGeneration
+            && ticket.stamp == currentStamp
+    }
+}
+
 /// Coordinates playback session generations, idempotent teardown, session-stamp binding,
 /// smart season/queue selection, and engine-switch handoff across macOS and tvOS.
 @MainActor
 final class PlayerSessionLifecycle {
     nonisolated static let defaultSeekStepSeconds: Double = 10
+
+    nonisolated static func shouldDispatchReconnectStop(
+        previousPlaySessionId: String?,
+        newPlaySessionId: String?
+    ) -> Bool {
+        guard let prev = previousPlaySessionId, !prev.isEmpty,
+              let next = newPlaySessionId, !next.isEmpty else {
+            return true
+        }
+        return prev != next
+    }
 
     private(set) var sessionGeneration: UInt64 = 0
     private(set) var didTeardownSession: Bool = false

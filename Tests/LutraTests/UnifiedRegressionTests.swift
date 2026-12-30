@@ -757,3 +757,206 @@ extension UnifiedRegressionTests {
         XCTAssertTrue(yml.contains("path: Resources/Licenses/OFL-NotoSansSC.txt"))
     }
 }
+
+extension UnifiedRegressionTests {
+    func testReview134RecheckMustMatchEpisodeID() async throws {
+        let svc = try seedActiveService()
+        let series = try decodeItem(#"{"Id":"series","Type":"Series","Name":"Series"}"#)
+        let season = try decodeItem(#"{"Id":"s2","Type":"Season","Name":"S2"}"#)
+        let view = MediaDetailView(item: series, emby: svc, onPlay: { _ in }, onOpenItem: { _ in })
+        OrderedMockURLProtocol.reset { req in
+            let path = req.url!.path
+            let episodes = path.hasSuffix("/Episodes")
+            if path.hasSuffix("/Items/s1e1") {
+                let other = #"{"Id":"s2e1","Type":"Episode","SeasonId":"s2","SeriesId":"series","Name":"S2E1"}"#
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(other.utf8))
+            }
+            let code = episodes ? 200 : path.hasSuffix("/PlayedItems/s1e1") ? 204 : 500
+            let json = #"{"Items":[{"Id":"s1e1","Type":"Episode","SeriesId":"series","Name":"S1E1"}],"TotalRecordCount":1}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!, episodes ? Data(json.utf8) : Data())
+        }
+        await view.testAuditMarkOtherSeason(seriesId: "series", season: season)
+        let requests = OrderedMockURLProtocol.snapshotRecordedRequests()
+        XCTAssertTrue(requests.contains { $0.url?.query?.contains("SeasonId=s2") == true })
+        XCTAssertTrue(requests.contains { $0.url?.path.hasSuffix("/Items/s1e1") == true })
+        let wrongWrites = requests.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/PlayedItems/s1e1") == true }
+        XCTAssertEqual(wrongWrites.compactMap { $0.url?.path }, [], "Recheck returning another episode ID must not produce cross-season POST")
+        XCTAssertFalse(svc.playedItemIds.contains("s1e1"))
+    }
+
+    func testReview134SeasonAggregateAfterLaterUnplayed() async throws {
+        let svc = try seedActiveService()
+        let entered = expectation(description: "Season call in flight")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let season = req.url!.path.hasSuffix("/PlayedItems/s")
+            if season {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: season ? 500 : 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let first = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [entered], timeout: 3)
+        let newer = await svc.setPlayed(itemId: "ep", played: false)
+        XCTAssertTrue(newer)
+        gate.signal()
+        _ = await first.value
+        let sequence = OrderedMockURLProtocol.snapshotRecordedRequests().filter { $0.url?.path.hasSuffix("/PlayedItems/ep") == true }.compactMap(\.httpMethod)
+        XCTAssertEqual(sequence, ["DELETE"], "An older fallback must not undo the successful newer unplayed action")
+        XCTAssertFalse(svc.playedItemIds.contains("ep"))
+        XCTAssertFalse(svc.playedItemIds.contains("s"), "Sole episode unplayed but season still marked played")
+    }
+
+    func testReview134SourceWhenPlaybackInfoFails() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie","Type":"Movie","Name":"Test","MediaSources":[{"Id":"A"},{"Id":"B"}]}"#)
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let resolved = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "B", useUniversalEngine: true)
+        XCTAssertTrue(OrderedMockURLProtocol.snapshotRecordedRequests().contains { $0.url?.query?.contains("MediaSourceId=B") == true })
+        XCTAssertNil(resolved?.mediaSource?.Id, "Stale B still passes the manual switch check despite failed or empty PlaybackInfo")
+    }
+
+    func testReview134SourceWhenPlaybackInfoEmpty() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie","Type":"Movie","Name":"Test","MediaSources":[{"Id":"A"},{"Id":"B"}]}"#)
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{"MediaSources":[]}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let resolved = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "B", useUniversalEngine: true)
+        XCTAssertTrue(OrderedMockURLProtocol.snapshotRecordedRequests().contains { $0.url?.query?.contains("MediaSourceId=B") == true })
+        XCTAssertNil(resolved?.mediaSource?.Id, "Stale B still passes the manual switch check despite failed or empty PlaybackInfo")
+    }
+
+    // MARK: - v1.3.5 Additional Behavioral Regression Tests
+
+    func testFetchItemDetailRejectsMismatchedIDWithoutContaminatingCacheOrUserData() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            let wrong = #"{"Id":"s2e1","Type":"Episode","SeasonId":"s2","SeriesId":"series","Name":"Wrong","UserData":{"Played":true,"IsFavorite":true}}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(wrong.utf8))
+        }
+        let detail = await svc.fetchItemDetail(itemId: "s1e1")
+        XCTAssertNil(detail)
+        XCTAssertFalse(svc.playedItemIds.contains("s2e1"))
+        XCTAssertFalse(svc.favoriteItemIds.contains("s2e1"))
+        XCTAssertNil(svc.movieDetailMemoryCache["s2e1"])
+        XCTAssertNil(svc.movieDetailMemoryCache["s1e1"])
+    }
+
+    func testLegitimateMissingSeasonIdRecheckSucceedsWhenIDAndSeasonMatch() async throws {
+        let svc = try seedActiveService()
+        let stamp = try XCTUnwrap(svc.currentStamp())
+        let missingSeasonEp = try decodeItem(#"{"Id":"s2e1","Type":"Episode","SeriesId":"series","Name":"S2E1"}"#)
+        OrderedMockURLProtocol.reset { req in
+            let body = #"{"Id":"s2e1","Type":"Episode","SeasonId":"s2","SeriesId":"series","Name":"S2E1"}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        let verified = await svc.verifySeasonEpisodeIdsForMutation(
+            [missingSeasonEp],
+            expectedSeriesId: "series",
+            expectedSeasonId: "s2",
+            stamp: stamp
+        )
+        XCTAssertEqual(verified, ["s2e1"])
+    }
+
+    func testMultiEpisodeSeasonAggregateUnmarksSeasonWhenOneEpisodeSupersededUnplayed() async throws {
+        let svc = try seedActiveService()
+        let entered = expectation(description: "Season call in flight")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let season = req.url!.path.hasSuffix("/PlayedItems/s")
+            if season {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: season ? 500 : 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let first = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep1", "ep2"], played: true) }
+        await fulfillment(of: [entered], timeout: 3)
+        let newer = await svc.setPlayed(itemId: "ep2", played: false)
+        XCTAssertTrue(newer)
+        gate.signal()
+        _ = await first.value
+        XCTAssertTrue(svc.playedItemIds.contains("ep1"))
+        XCTAssertFalse(svc.playedItemIds.contains("ep2"))
+        XCTAssertFalse(svc.playedItemIds.contains("s"), "Season must not stay played when ep2 was superseded unplayed")
+    }
+
+    func testAutomaticInitialResolveAllowsDirectPlayFallbackWhenPlaybackInfoFails() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie-auto","Type":"Movie","Name":"Auto","MediaSources":[{"Id":"A","Container":"mkv"}]}"#)
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+        let resolvedAuto = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: nil, useUniversalEngine: true)
+        XCTAssertEqual(resolvedAuto?.mediaSource?.Id, "A")
+        let resolvedNonStrict = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "A", useUniversalEngine: true, requireConfirmedSource: false)
+        XCTAssertEqual(resolvedNonStrict?.mediaSource?.Id, "A")
+    }
+
+    func testSourceSwitchGateDiscardsLateSelectionAndCrossEpisodeResult() {
+        var gate = SourceSwitchGate()
+        let stampA = SessionStamp(profileID: "p1", epoch: 1)
+        let stampB = SessionStamp(profileID: "p2", epoch: 2)
+        let ticketB = gate.begin(itemId: "ep1", sessionGeneration: 1, stamp: stampA)
+        let ticketC = gate.begin(itemId: "ep1", sessionGeneration: 1, stamp: stampA)
+        XCTAssertFalse(gate.isValid(ticketB, currentItemId: "ep1", currentSessionGeneration: 1, currentStamp: stampA))
+        XCTAssertTrue(gate.isValid(ticketC, currentItemId: "ep1", currentSessionGeneration: 1, currentStamp: stampA))
+        XCTAssertFalse(gate.isValid(ticketC, currentItemId: "ep2", currentSessionGeneration: 1, currentStamp: stampA))
+        XCTAssertFalse(gate.isValid(ticketC, currentItemId: "ep1", currentSessionGeneration: 2, currentStamp: stampA))
+        XCTAssertFalse(gate.isValid(ticketC, currentItemId: "ep1", currentSessionGeneration: 1, currentStamp: stampB))
+        gate.invalidate()
+        XCTAssertFalse(gate.isValid(ticketC, currentItemId: "ep1", currentSessionGeneration: 1, currentStamp: stampA))
+    }
+
+    func testReconnectStopPolicyStopsDifferentSessionAndPreservesSameSession() {
+        XCTAssertTrue(PlayerSessionLifecycle.shouldDispatchReconnectStop(previousPlaySessionId: "s1", newPlaySessionId: "s2"))
+        XCTAssertFalse(PlayerSessionLifecycle.shouldDispatchReconnectStop(previousPlaySessionId: "s1", newPlaySessionId: "s1"))
+        XCTAssertTrue(PlayerSessionLifecycle.shouldDispatchReconnectStop(previousPlaySessionId: "s1", newPlaySessionId: nil))
+        XCTAssertTrue(PlayerSessionLifecycle.shouldDispatchReconnectStop(previousPlaySessionId: nil, newPlaySessionId: "s2"))
+    }
+
+    func testSubtitleSelectionPolicyRespectsDisableAndPreferredEnglishOverChineseExternal() {
+        XCTAssertFalse(SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+            trackLang: "chi",
+            preferSubDisabled: true,
+            hasSavedLocalSubtitle: false,
+            preferredSubLang: nil,
+            alreadySelectedExternal: false
+        ))
+        XCTAssertFalse(SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+            trackLang: "chi",
+            preferSubDisabled: false,
+            hasSavedLocalSubtitle: true,
+            preferredSubLang: nil,
+            alreadySelectedExternal: false
+        ))
+        XCTAssertFalse(SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+            trackLang: "chi",
+            preferSubDisabled: false,
+            hasSavedLocalSubtitle: false,
+            preferredSubLang: "eng",
+            alreadySelectedExternal: false
+        ))
+        XCTAssertTrue(SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+            trackLang: "en",
+            preferSubDisabled: false,
+            hasSavedLocalSubtitle: false,
+            preferredSubLang: "eng",
+            alreadySelectedExternal: false
+        ))
+        XCTAssertTrue(SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+            trackLang: "chi",
+            preferSubDisabled: false,
+            hasSavedLocalSubtitle: false,
+            preferredSubLang: nil,
+            alreadySelectedExternal: false
+        ))
+    }
+}

@@ -1360,27 +1360,12 @@ struct MediaDetailView: View {
             guard outcome.didSucceed, emby.isCurrent(stamp) else { return }
             targetEpisodes = outcome.items
         }
-        guard emby.isCurrent(stamp) else { return }
-        guard EmbyService.validateSeasonEpisodes(
+        guard let epIds = await emby.verifySeasonEpisodeIdsForMutation(
             targetEpisodes,
             expectedSeriesId: seriesId,
             expectedSeasonId: targetSeasonId,
-            requireExplicitSeasonId: false
+            stamp: stamp
         ) else { return }
-        if let targetSeasonId, !targetSeasonId.isEmpty {
-            for ep in targetEpisodes where (ep.SeasonId ?? "").isEmpty {
-                guard let verified = await emby.fetchItemDetail(itemId: ep.Id),
-                      emby.isCurrent(stamp),
-                      EmbyService.validateSeasonEpisodes(
-                        [verified],
-                        expectedSeriesId: seriesId,
-                        expectedSeasonId: targetSeasonId,
-                        requireExplicitSeasonId: true
-                      ) else { return }
-            }
-        }
-        guard emby.isCurrent(stamp) else { return }
-        let epIds = targetEpisodes.map(\.Id)
         _ = await emby.setSeasonPlayed(
             seasonId: targetSeasonId,
             episodeIds: epIds,

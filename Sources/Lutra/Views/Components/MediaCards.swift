@@ -594,6 +594,11 @@ struct MediaItemContextMenu: View {
 
 // MARK: - Apple TV / Infuse Horizontal Shelf with Trackpad Scroll + Hover Quick-Jump Chevrons
 
+private struct ShelfScrollEdgeState: Equatable {
+    var canScrollLeft: Bool = false
+    var canScrollRight: Bool = false
+}
+
 struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
     let title: String
     var subtitle: String? = nil
@@ -604,6 +609,7 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
     @ViewState private var isShelfHovered = false
     @ViewState private var isHeaderHovered = false
     @ViewState private var visibleIndices: Set<Int> = []
+    @ViewState private var scrollEdges = ShelfScrollEdgeState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -653,47 +659,55 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
                         .padding(.horizontal, 40)
                         .padding(.vertical, 12)
                     }
+                    .onScrollGeometryChange(for: ShelfScrollEdgeState.self) { geo in
+                        let offsetX = geo.contentOffset.x + geo.contentInsets.leading
+                        let maxOffset = max(geo.contentSize.width - geo.containerSize.width, 0)
+                        return ShelfScrollEdgeState(
+                            canScrollLeft: offsetX > 8,
+                            canScrollRight: (maxOffset - offsetX) > 8
+                        )
+                    } action: { _, newValue in
+                        if scrollEdges != newValue {
+                            scrollEdges = newValue
+                        }
+                    }
 
-                    // Apple TV macOS edge hover page chevrons (tracks actual visible indices across trackpad scrolls & resizes)
-                    if isShelfHovered && items.count > 1 {
+                    // Apple TV macOS edge hover page chevrons (driven by actual scroll geometry so peeking last cards remain scrollable)
+                    if isShelfHovered && items.count > 1 && (scrollEdges.canScrollLeft || scrollEdges.canScrollRight) {
                         let minVisible = visibleIndices.min() ?? 0
                         let maxVisible = visibleIndices.max() ?? (items.count - 1)
-                        let canScrollLeft = minVisible > 0
-                        let canScrollRight = maxVisible < items.count - 1
-                        if canScrollLeft || canScrollRight {
-                            HStack {
-                                if canScrollLeft {
-                                    Button {
-                                        let prev = max(minVisible - 4, 0)
-                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                            proxy.scrollTo("shelf-\(title)-\(prev)", anchor: .leading)
-                                        }
-                                    } label: {
-                                        shelfArrowPill(systemName: "chevron.left")
+                        HStack {
+                            if scrollEdges.canScrollLeft {
+                                Button {
+                                    let prev = max(minVisible - 4, 0)
+                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                        proxy.scrollTo("shelf-\(title)-\(prev)", anchor: .leading)
                                     }
-                                    .buttonStyle(.plain)
-                                    .interactiveGlassHover(scale: 1.04)
-                                    .padding(.leading, 10)
+                                } label: {
+                                    shelfArrowPill(systemName: "chevron.left")
                                 }
-
-                                Spacer()
-
-                                if canScrollRight {
-                                    Button {
-                                        let next = min(maxVisible + 4, items.count - 1)
-                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                            proxy.scrollTo("shelf-\(title)-\(next)", anchor: .trailing)
-                                        }
-                                    } label: {
-                                        shelfArrowPill(systemName: "chevron.right")
-                                    }
-                                    .buttonStyle(.plain)
-                                    .interactiveGlassHover(scale: 1.04)
-                                    .padding(.trailing, 10)
-                                }
+                                .buttonStyle(.plain)
+                                .interactiveGlassHover(scale: 1.04)
+                                .padding(.leading, 10)
                             }
-                            .transition(.opacity.animation(.easeOut(duration: 0.18)))
+
+                            Spacer()
+
+                            if scrollEdges.canScrollRight {
+                                Button {
+                                    let next = min(maxVisible + 4, items.count - 1)
+                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                        proxy.scrollTo("shelf-\(title)-\(next)", anchor: .trailing)
+                                    }
+                                } label: {
+                                    shelfArrowPill(systemName: "chevron.right")
+                                }
+                                .buttonStyle(.plain)
+                                .interactiveGlassHover(scale: 1.04)
+                                .padding(.trailing, 10)
+                            }
                         }
+                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
                     }
                 }
             }

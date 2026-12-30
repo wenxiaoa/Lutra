@@ -121,7 +121,7 @@ extension EmbyService {
             guard isCurrent(stamp), !Task.isCancelled else { return nil }
             if let http = res as? HTTPURLResponse, !(200...299).contains(http.statusCode) { return nil }
             let decoded = try JSONDecoder().decode(EmbyItem.self, from: data)
-            guard isCurrent(stamp) else { return nil }
+            guard isCurrent(stamp), decoded.Id == itemId else { return nil }
             applyAuthoritativeItemUserData(decoded)
             let overlaid = overlayLiveUserData(on: decoded)
             storeMovieDetailInCache(overlaid)
@@ -159,6 +159,47 @@ extension EmbyService {
             }
         }
         return true
+    }
+
+    /// Unified pre-mutation ownership verification shared by macOS and tvOS.
+    /// Rejects any episode whose identity (`Id`), `SeriesId`, `SeasonId`, or `Type` conflicts
+    /// or cannot be confirmed when `SeasonId` is missing from the list response.
+    func verifySeasonEpisodeIdsForMutation(
+        _ episodes: [EmbyItem],
+        expectedSeriesId: String,
+        expectedSeasonId: String?,
+        stamp: SessionStamp
+    ) async -> [String]? {
+        guard isCurrent(stamp) else { return nil }
+        guard Self.validateSeasonEpisodes(
+            episodes,
+            expectedSeriesId: expectedSeriesId,
+            expectedSeasonId: expectedSeasonId,
+            requireExplicitSeasonId: false
+        ) else { return nil }
+
+        if let expectedSeason = expectedSeasonId, !expectedSeason.isEmpty {
+            for ep in episodes where (ep.SeasonId ?? "").isEmpty {
+                guard let verified = await fetchItemDetail(itemId: ep.Id),
+                      isCurrent(stamp),
+                      verified.Id == ep.Id,
+                      Self.validateSeasonEpisodes(
+                        [verified],
+                        expectedSeriesId: expectedSeriesId,
+                        expectedSeasonId: expectedSeason,
+                        requireExplicitSeasonId: true
+                      ) else { return nil }
+            }
+        }
+
+        guard isCurrent(stamp) else { return nil }
+        var seen = Set<String>()
+        var ids: [String] = []
+        ids.reserveCapacity(episodes.count)
+        for ep in episodes where seen.insert(ep.Id).inserted {
+            ids.append(ep.Id)
+        }
+        return ids
     }
 
     func fetchEpisodesResult(seriesId: String, seasonId: String? = nil, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], didSucceed: Bool) {

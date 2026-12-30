@@ -67,6 +67,8 @@ struct TVCinemaPlayerView: View {
     @State private var didAutoSkipIntroForItemId: String? = nil
     @State private var playerToastMessage: String? = nil
     @State private var playerToastTask: Task<Void, Never>? = nil
+    @State private var sourceSwitchGate = SourceSwitchGate()
+    @State private var sourceSwitchTask: Task<Void, Never>? = nil
     @FocusState private var playerSurfaceFocused: Bool
 
     private struct TVPlaybackStopRecord {
@@ -316,6 +318,9 @@ struct TVCinemaPlayerView: View {
                                     showOnlineSubSheet = true
                                 },
                                 onSelectEpisode: { ep in
+                                    sourceSwitchTask?.cancel()
+                                    sourceSwitchTask = nil
+                                    sourceSwitchGate.invalidate()
                                     activeMenuSubpage = nil
                                     activeMenu = nil
                                     scheduleTransition(to: ep, startSeconds: ep.resumeSeconds)
@@ -330,7 +335,8 @@ struct TVCinemaPlayerView: View {
                                     activeMenuSubpage = nil
                                     activeMenu = nil
                                     guard sourceId != (selectedMediaSourceId ?? activeStream?.mediaSource?.Id) else { return }
-                                    Task { await switchMediaSourceSafely(to: sourceId) }
+                                    sourceSwitchTask?.cancel()
+                                    sourceSwitchTask = Task { await switchMediaSourceSafely(to: sourceId) }
                                 }
                             )
                             .padding(.trailing, 80)
@@ -597,12 +603,24 @@ struct TVCinemaPlayerView: View {
         let oldDuration = effectiveDuration
         let currentPos = effectiveCurrentTime
         let targetItem = currentItem
+        let ticket = sourceSwitchGate.begin(
+            itemId: targetItem.Id,
+            sessionGeneration: sessionLifecycle.sessionGeneration,
+            stamp: capturedStamp
+        )
         let candidate = await emby.resolvePlaybackStream(
             for: targetItem,
             preferredMediaSourceId: sourceId,
-            useUniversalEngine: !useNativeAVKit
+            useUniversalEngine: !useNativeAVKit,
+            requireConfirmedSource: true
         )
-        guard capturedStamp == nil || emby.isCurrent(capturedStamp!) else { return }
+        guard !Task.isCancelled,
+              sourceSwitchGate.isValid(
+                ticket,
+                currentItemId: currentItem.Id,
+                currentSessionGeneration: sessionLifecycle.sessionGeneration,
+                currentStamp: emby.currentStamp()
+              ) else { return }
         guard let candidate, candidate.mediaSource?.Id == sourceId else {
             showPlayerToast("所选片源不可用，已保持原版本")
             revealOSDTemporarily(interactive: false)
@@ -633,6 +651,9 @@ struct TVCinemaPlayerView: View {
         targetMediaSourceId: String? = nil,
         preResolvedOverride: ResolvedPlaybackStream? = nil
     ) {
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         transitionTask?.cancel()
         transitionTask = Task {
             await transitionSession(
@@ -654,6 +675,9 @@ struct TVCinemaPlayerView: View {
         targetMediaSourceId: String? = nil,
         preResolvedOverride: ResolvedPlaybackStream? = nil
     ) async {
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         countdownTask?.cancel()
         nextEpisodeCountdown = nil
         progressSyncTask?.cancel()
@@ -709,6 +733,7 @@ struct TVCinemaPlayerView: View {
         preResolvedOverride: ResolvedPlaybackStream? = nil
     ) async {
         let capturedStamp = emby.currentStamp()
+        let reconnectPreviousStop: TVPlaybackStopRecord? = isReconnect ? captureStopRecordIfEligible() : nil
         let sessionGen = sessionLifecycle.beginSession(stamp: capturedStamp)
         countdownTask?.cancel()
         nextEpisodeCountdown = nil
@@ -748,6 +773,7 @@ struct TVCinemaPlayerView: View {
         }
 
         let preferredSource = selectedMediaSourceId ?? (targetItem.Id == request.item.Id ? request.mediaSourceId : nil)
+        let mustConfirmSource = (selectedMediaSourceId != nil) || (targetItem.Id == request.item.Id && request.mediaSourceId != nil)
         let useUniversal = !useNativeAVKit
         let resolved: ResolvedPlaybackStream?
         if let preResolvedOverride {
@@ -770,16 +796,32 @@ struct TVCinemaPlayerView: View {
             resolved = await emby.resolvePlaybackStream(
                 for: targetItem,
                 preferredMediaSourceId: preferredSource,
-                useUniversalEngine: useUniversal
+                useUniversalEngine: useUniversal,
+                requireConfirmedSource: mustConfirmSource
             )
         }
-        guard sessionLifecycle.isCurrent(sessionGen) else { return }
+        guard sessionLifecycle.isCurrent(sessionGen) else {
+            if let prev = reconnectPreviousStop {
+                dispatchStopReport(prev, refreshContinueWatching: false)
+            }
+            return
+        }
 
         guard let stream = resolved else {
+            if let prev = reconnectPreviousStop {
+                dispatchStopReport(prev, refreshContinueWatching: false)
+            }
             isResolvingStream = false
             isAutoReconnecting = false
             resolveError = "无法获取播放地址，请检查服务器或网络状态"
             return
+        }
+        if let prev = reconnectPreviousStop,
+           PlayerSessionLifecycle.shouldDispatchReconnectStop(
+                previousPlaySessionId: prev.playSessionId,
+                newPlaySessionId: stream.playSessionId
+           ) {
+            dispatchStopReport(prev, refreshContinueWatching: false)
         }
         isAutoReconnecting = false
 
@@ -789,12 +831,26 @@ struct TVCinemaPlayerView: View {
 
         let seriesMem = SeriesPlaybackMemoryStore.shared.profile(for: targetItem.SeriesId, profileID: emby.activeProfileId)
         let preferSubDisabled = (seriesMem?.isSubDisabled == true)
+        let savedSubs = subtitleService.savedSubtitles(for: targetItem.Id, profileID: emby.activeProfileId)
+        let savedLocalEntries: [(SavedLocalSubtitle, URL)] = savedSubs.compactMap { saved in
+            guard let localURL = subtitleService.localFileURL(for: saved, itemId: targetItem.Id, profileID: emby.activeProfileId) else { return nil }
+            return (saved, localURL)
+        }
+        let hasSavedLocalSub = !savedLocalEntries.isEmpty
 
         var externalSubs: [ExternalServerSubtitle] = []
+        var didSelectExternal = false
         if let ms = stream.mediaSource, let streams = ms.MediaStreams {
             for s in streams where s.Type == "Subtitle" && s.IsExternal == true {
                 if let subURL = emby.externalSubtitleURL(itemId: targetItem.Id, mediaSourceId: ms.Id, stream: s) {
-                    let isZh = (s.Language ?? "").lowercased().contains("zh") || (s.Language ?? "").lowercased().contains("chi")
+                    let autoSelect = SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+                        trackLang: s.Language,
+                        preferSubDisabled: preferSubDisabled,
+                        hasSavedLocalSubtitle: hasSavedLocalSub,
+                        preferredSubLang: seriesMem?.preferredSubLang,
+                        alreadySelectedExternal: didSelectExternal
+                    )
+                    if autoSelect { didSelectExternal = true }
                     externalSubs.append(
                         ExternalServerSubtitle(
                             id: "srv-\(s.Index)",
@@ -802,14 +858,14 @@ struct TVCinemaPlayerView: View {
                             lang: s.Language ?? "chi",
                             url: subURL,
                             isLocalFile: false,
-                            autoSelect: !preferSubDisabled && isZh && externalSubs.isEmpty
+                            autoSelect: autoSelect
                         )
                     )
                 }
             }
         }
-        for saved in subtitleService.savedSubtitles(for: targetItem.Id, profileID: emby.activeProfileId) {
-            guard let localURL = subtitleService.localFileURL(for: saved, itemId: targetItem.Id, profileID: emby.activeProfileId) else { continue }
+        let defaultSavedId = savedLocalEntries.first(where: { $0.0.isSelectedDefault })?.0.id ?? savedLocalEntries.first?.0.id
+        for (saved, localURL) in savedLocalEntries {
             externalSubs.append(
                 ExternalServerSubtitle(
                     id: saved.id,
@@ -817,7 +873,7 @@ struct TVCinemaPlayerView: View {
                     lang: saved.langCode,
                     url: localURL,
                     isLocalFile: true,
-                    autoSelect: !preferSubDisabled
+                    autoSelect: !preferSubDisabled && saved.id == defaultSavedId
                 )
             )
         }
@@ -1005,6 +1061,9 @@ struct TVCinemaPlayerView: View {
 
     private func teardownSession() {
         guard sessionLifecycle.markTeardownIfNeeded() else { return }
+        sourceSwitchTask?.cancel()
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         transitionTask?.cancel()
         transitionTask = nil
         osdHideTask?.cancel()

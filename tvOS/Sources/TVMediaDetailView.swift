@@ -284,24 +284,21 @@ struct TVMediaDetailView: View {
                             let currentEps = activeSeasonEpisodes
                             if !currentEps.isEmpty, let seriesId = parentSeriesId {
                                 let capturedSeasonId = selectedSeasonId
-                                let capturedIds = currentEps.map(\.Id)
                                 let allWatched = currentEps.allSatisfy { emby.isEffectivelyPlayed($0) }
                                 Button(allWatched ? "本季标为未看" : "本季标为已看") {
-                                    let capturedStamp = emby.currentStamp()
-                                    guard loadedEpisodesSeriesId == seriesId,
-                                          loadedEpisodesSeasonId == capturedSeasonId,
-                                          EmbyService.validateSeasonEpisodes(currentEps, expectedSeriesId: seriesId, expectedSeasonId: capturedSeasonId, requireExplicitSeasonId: false) else { return }
+                                    guard let capturedStamp = emby.currentStamp(),
+                                          loadedEpisodesSeriesId == seriesId,
+                                          loadedEpisodesSeasonId == capturedSeasonId else { return }
                                     Task {
-                                        if let capturedSeasonId, !capturedSeasonId.isEmpty {
-                                            for ep in currentEps where (ep.SeasonId ?? "").isEmpty {
-                                                guard let verified = await emby.fetchItemDetail(itemId: ep.Id),
-                                                      let capturedStamp, emby.isCurrent(capturedStamp),
-                                                      EmbyService.validateSeasonEpisodes([verified], expectedSeriesId: seriesId, expectedSeasonId: capturedSeasonId, requireExplicitSeasonId: true) else { return }
-                                            }
-                                        }
+                                        guard let verifiedIds = await emby.verifySeasonEpisodeIdsForMutation(
+                                            currentEps,
+                                            expectedSeriesId: seriesId,
+                                            expectedSeasonId: capturedSeasonId,
+                                            stamp: capturedStamp
+                                        ) else { return }
                                         _ = await emby.setSeasonPlayed(
                                             seasonId: capturedSeasonId,
-                                            episodeIds: capturedIds,
+                                            episodeIds: verifiedIds,
                                             played: !allWatched,
                                             expectedStamp: capturedStamp
                                         )
@@ -350,21 +347,20 @@ struct TVMediaDetailView: View {
                                                     .tvSelectablePillStyle(selected: isSelected)
                                                     .contextMenu {
                                                         if !seasonEps.isEmpty {
-                                                            let capturedIds = seasonEps.map(\.Id)
                                                             Button {
-                                                                let capturedStamp = emby.currentStamp()
-                                                                guard loadedEpisodesSeriesId == seriesId,
-                                                                      loadedEpisodesSeasonId == season.Id,
-                                                                      EmbyService.validateSeasonEpisodes(seasonEps, expectedSeriesId: seriesId, expectedSeasonId: season.Id, requireExplicitSeasonId: false) else { return }
+                                                                guard let capturedStamp = emby.currentStamp(),
+                                                                      loadedEpisodesSeriesId == seriesId,
+                                                                      loadedEpisodesSeasonId == season.Id else { return }
                                                                 Task {
-                                                                    for ep in seasonEps where (ep.SeasonId ?? "").isEmpty {
-                                                                        guard let verified = await emby.fetchItemDetail(itemId: ep.Id),
-                                                                              let capturedStamp, emby.isCurrent(capturedStamp),
-                                                                              EmbyService.validateSeasonEpisodes([verified], expectedSeriesId: seriesId, expectedSeasonId: season.Id, requireExplicitSeasonId: true) else { return }
-                                                                    }
+                                                                    guard let verifiedIds = await emby.verifySeasonEpisodeIdsForMutation(
+                                                                        seasonEps,
+                                                                        expectedSeriesId: seriesId,
+                                                                        expectedSeasonId: season.Id,
+                                                                        stamp: capturedStamp
+                                                                    ) else { return }
                                                                     _ = await emby.setSeasonPlayed(
                                                                         seasonId: season.Id,
-                                                                        episodeIds: capturedIds,
+                                                                        episodeIds: verifiedIds,
                                                                         played: !seasonAllWatched,
                                                                         expectedStamp: capturedStamp
                                                                     )

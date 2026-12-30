@@ -345,3 +345,61 @@ final class MPVSubtitleState {
     var topLines: [String] = []
     var usesNativeRenderer: Bool = false
 }
+
+// MARK: - Subtitle Auto-Selection Policy (Shared across macOS + tvOS)
+
+enum SubtitleSelectionPolicy {
+    private static let languageGroups: [Set<String>] = [
+        ["zh", "chi", "zho", "chs", "cht", "cmn", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "chinese", "中文", "简", "繁"],
+        ["en", "eng", "english", "en-us", "en-gb"],
+        ["ja", "jpn", "jp", "japanese", "日语", "日文"],
+        ["ko", "kor", "kr", "korean", "韩语", "韩文"],
+        ["fr", "fre", "fra", "french"],
+        ["de", "ger", "deu", "german"],
+        ["es", "spa", "spanish"],
+        ["ru", "rus", "russian"]
+    ]
+
+    static func isChineseLanguage(_ lang: String?) -> Bool {
+        guard let raw = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        return languageGroups[0].contains(raw) || raw.hasPrefix("zh-") || raw.contains("chi") || raw.contains("zho") || raw.contains("中文")
+    }
+
+    static func languageMatches(_ trackLang: String?, preferred: String) -> Bool {
+        let pref = preferred.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !pref.isEmpty,
+              let raw = trackLang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        if raw == pref || raw.hasPrefix(pref + "-") || pref.hasPrefix(raw + "-") {
+            return true
+        }
+        for group in languageGroups {
+            let prefInGroup = group.contains(pref) || group.contains { pref.hasPrefix($0 + "-") }
+            let trackInGroup = group.contains(raw) || group.contains { raw.hasPrefix($0 + "-") }
+            if prefInGroup && trackInGroup {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func shouldAutoSelectExternalSubtitle(
+        trackLang: String?,
+        preferSubDisabled: Bool,
+        hasSavedLocalSubtitle: Bool,
+        preferredSubLang: String?,
+        alreadySelectedExternal: Bool
+    ) -> Bool {
+        if preferSubDisabled || hasSavedLocalSubtitle || alreadySelectedExternal {
+            return false
+        }
+        if let pref = preferredSubLang?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+            return languageMatches(trackLang, preferred: pref)
+        }
+        return isChineseLanguage(trackLang)
+    }
+}

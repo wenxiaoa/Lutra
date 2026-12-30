@@ -8,7 +8,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TVOS_DIR="$REPO_ROOT/tvOS"
 OUT_DIR="$HOME/Downloads/LutraTV-IPA"
 FILE_VERSION="$(grep -E '^LUTRA_VERSION=' "$REPO_ROOT/VERSION" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
-VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.4}}"
+VERSION="${LUTRA_VERSION:-$FILE_VERSION}"
+if [[ -z "$VERSION" ]]; then
+  echo "ERROR: Missing LUTRA_VERSION in $REPO_ROOT/VERSION (or set LUTRA_VERSION env var)." >&2
+  exit 1
+fi
 IPA_NAME="LutraTV-${VERSION}-tvOS.ipa"
 IPA_PATH="$OUT_DIR/$IPA_NAME"
 CLEAN_BUILD=0
@@ -19,14 +23,16 @@ fi
 
 START_TS="$(date +%s)"
 
-if [[ ! -d "/Volumes/XcodeDev" && -d "/Volumes/T7_Shield/XcodeDev.sparsebundle" ]]; then
-  echo "==> Mounting T7 APFS image (/Volumes/XcodeDev)..."
-  hdiutil attach /Volumes/T7_Shield/XcodeDev.sparsebundle -quiet
+XCODE_VOLUME="${LUTRA_XCODE_VOLUME:-}"
+XCODE_SPARSEBUNDLE="${LUTRA_XCODE_SPARSEBUNDLE:-}"
+if [[ -n "$XCODE_VOLUME" && ! -d "$XCODE_VOLUME" && -n "$XCODE_SPARSEBUNDLE" && -d "$XCODE_SPARSEBUNDLE" ]]; then
+  echo "==> Mounting Xcode disk image ($XCODE_VOLUME)..."
+  diskutil image attach "$XCODE_SPARSEBUNDLE" >/dev/null
 fi
 
 XCODE_DEV_DIR=""
-if [[ -d "/Volumes/XcodeDev/Xcode.app/Contents/Developer" ]]; then
-  XCODE_DEV_DIR="/Volumes/XcodeDev/Xcode.app/Contents/Developer"
+if [[ -n "$XCODE_VOLUME" && -d "$XCODE_VOLUME/Xcode.app/Contents/Developer" ]]; then
+  XCODE_DEV_DIR="$XCODE_VOLUME/Xcode.app/Contents/Developer"
 elif [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
   XCODE_DEV_DIR="/Applications/Xcode.app/Contents/Developer"
 else
@@ -37,7 +43,7 @@ else
 fi
 
 if [[ -z "$XCODE_DEV_DIR" ]]; then
-  echo "ERROR: Xcode.app not found at /Volumes/XcodeDev/Xcode.app or /Applications/Xcode.app."
+  echo "ERROR: Xcode.app not found. Set LUTRA_XCODE_VOLUME or install /Applications/Xcode.app."
   exit 1
 fi
 
@@ -56,8 +62,10 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ -d "/Volumes/XcodeDev" && -w "/Volumes/XcodeDev" ]]; then
-  BUILD_DIR="/Volumes/XcodeDev/LutraTV-Build"
+if [[ -n "${LUTRA_BUILD_DIR:-}" ]]; then
+  BUILD_DIR="$LUTRA_BUILD_DIR"
+elif [[ -n "$XCODE_VOLUME" && -d "$XCODE_VOLUME" && -w "$XCODE_VOLUME" ]]; then
+  BUILD_DIR="$XCODE_VOLUME/LutraTV-Build"
 else
   BUILD_DIR="$REPO_ROOT/build/tvOS-local"
 fi

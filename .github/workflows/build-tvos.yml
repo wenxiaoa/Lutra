@@ -5,6 +5,7 @@ on:
   push:
     branches: ["main", "fix/full-audit-remediation"]
     paths:
+      - "VERSION"
       - "tvOS/**"
       - "Sources/Lutra/Models/**"
       - "Sources/Lutra/Services/**"
@@ -85,13 +86,21 @@ jobs:
       - name: Read app version
         run: |
           LUTRA_VERSION="$(grep -E '^LUTRA_VERSION=' VERSION | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]')"
+          LUTRA_BUILD="$(grep -E '^LUTRA_BUILD=' VERSION | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]')"
           test -n "$LUTRA_VERSION"
+          test -n "$LUTRA_BUILD"
           echo "LUTRA_VERSION=$LUTRA_VERSION" >> "$GITHUB_ENV"
+          echo "LUTRA_BUILD=$LUTRA_BUILD" >> "$GITHUB_ENV"
 
       - name: Package LutraTV IPA
         run: |
           APP_PATH="build/tvOS/Build/Products/Release-appletvos/LutraTV.app"
           test -d "$APP_PATH"
+          ACTUAL_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+          ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")"
+          echo "Bundled LutraTV version=${ACTUAL_VERSION} build=${ACTUAL_BUILD}"
+          test "$ACTUAL_VERSION" = "$LUTRA_VERSION"
+          test "$ACTUAL_BUILD" = "$LUTRA_BUILD"
           IPA_FILE="LutraTV-${LUTRA_VERSION}-tvOS.ipa"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/
