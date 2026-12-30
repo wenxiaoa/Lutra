@@ -1052,6 +1052,7 @@ struct CinemaPlayerView: View {
                 currentStamp: emby.currentStamp()
               ) else { return }
         guard let candidate, candidate.mediaSource?.Id == newSourceId else {
+            sourceSwitchTask = nil
             triggerSubtitleLoadedToast("所选片源当前不可用，已保持原版本")
             return
         }
@@ -1065,6 +1066,9 @@ struct CinemaPlayerView: View {
         if let notice = posPolicy.noticeMessage {
             triggerSubtitleLoadedToast(notice)
         }
+        // Detach this completed resolution task before entering prepareAndStartPlayback so it never cancels itself.
+        sourceSwitchTask = nil
+        sourceSwitchGate.invalidate()
         await prepareAndStartPlayback(
             preserveCurrentPosition: true,
             preResolvedOverride: candidate,
@@ -1100,15 +1104,26 @@ struct CinemaPlayerView: View {
         activeIntroEndSeconds = nil
         showUpNextPill = false
 
-        // Settle /Stopped for the previous playSessionId before starting a new source/session.
+        // Settle /Stopped for the previous playSessionId in an independent task so outer cancellation cannot drop it.
         if previousDidStart {
-            await emby.reportPlaybackStopped(
-                itemId: previousItemId,
-                mediaSourceId: previousMsId,
-                playSessionId: previousPsId,
-                positionTicks: Int64(max(previousPos, 0) * 10_000_000),
-                stamp: previousStamp
-            )
+            let stopTicks = Int64(max(previousPos, 0) * 10_000_000)
+            let stopSent = await Task { @MainActor in
+                await emby.reportPlaybackStopped(
+                    itemId: previousItemId,
+                    mediaSourceId: previousMsId,
+                    playSessionId: previousPsId,
+                    positionTicks: stopTicks,
+                    stamp: previousStamp
+                )
+            }.value
+            if !stopSent {
+                DiagnosticsLogger.shared.record(
+                    category: "playback",
+                    route: "/Sessions/Playing/Stopped",
+                    outcome: "switch-stop-failed",
+                    isError: true
+                )
+            }
             guard sessionLifecycle.isCurrent(sessionGen),
                   capturedStamp == nil || emby.isCurrent(capturedStamp!) else { return }
         }

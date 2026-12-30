@@ -960,3 +960,193 @@ extension UnifiedRegressionTests {
         ))
     }
 }
+
+extension UnifiedRegressionTests {
+    func testReview135BothSeasonAndOverrideFail() async throws {
+        let svc = try seedActiveService()
+        let entered = expectation(description: "Season pending")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            if req.url!.path.hasSuffix("/PlayedItems/s") {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        XCTAssertTrue(svc.playedItemIds.isEmpty)
+        let season = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [entered], timeout: 3)
+        let overrideOK = await svc.setPlayed(itemId: "ep", played: false)
+        gate.signal()
+        _ = await season.value
+        XCTAssertFalse(overrideOK)
+        XCTAssertEqual(svc.playedItemIds.sorted(), [], "Neither write succeeded. Restore the original season and episode.")
+    }
+
+    func testReview135OverrideFailsAfterSeasonSucceeds() async throws {
+        let svc = try seedActiveService()
+        let entered = expectation(description: "Season pending")
+        let overrideEntered = expectation(description: "Episode pending")
+        let gate = DispatchSemaphore(value: 0)
+        let overrideGate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let isSeason = req.url!.path.hasSuffix("/PlayedItems/s")
+            if isSeason {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            } else if req.url!.path.hasSuffix("/PlayedItems/ep") && req.httpMethod == "DELETE" {
+                overrideEntered.fulfill()
+                _ = overrideGate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: isSeason ? 204 : 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let season = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [entered], timeout: 3)
+        let overrideTask = Task { await svc.setPlayed(itemId: "ep", played: false) }
+        await fulfillment(of: [overrideEntered], timeout: 3)
+        gate.signal()
+        _ = await season.value
+        overrideGate.signal()
+        let overrideOK = await overrideTask.value
+        XCTAssertFalse(overrideOK)
+        XCTAssertEqual(svc.playedItemIds.sorted(), ["ep","s"], "Successful whole season plus rejected override must leave both played.")
+    }
+
+    func testReview135OverrideDuringInFlightFallback() async throws {
+        let svc = try seedActiveService()
+        let sent = expectation(description: "Fallback POST started")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let ep = req.url!.path.hasSuffix("/PlayedItems/ep")
+            if ep && req.httpMethod == "POST" {
+                sent.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: ep ? 204 : 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let season = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [sent], timeout: 3)
+        let overrideOK = await svc.setPlayed(itemId: "ep", played: false)
+        gate.signal()
+        _ = await season.value
+        XCTAssertTrue(overrideOK)
+        XCTAssertEqual(svc.playedItemIds.sorted(), [], "Only episode is unplayed. A late fallback acknowledgement must not mark the entire season.")
+    }
+
+    // A white-box replay of the current task ownership, not a GUI test.
+    func testReview135MacManualSwitchCanSendStop() async throws {
+        let svc = try seedActiveService()
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/Lutra/Views/Player/CinemaPlayerView.swift"), encoding: .utf8)
+        let from = try XCTUnwrap(code.range(of: "private func switchMediaSourceSafely("))
+        let prepare = try XCTUnwrap(code.range(of: "private func prepareAndStartPlayback(", range: from.upperBound..<code.endIndex))
+        let stop = try XCTUnwrap(code.range(of: "await emby.reportPlaybackStopped(", range: prepare.upperBound..<code.endIndex))
+        let entry = code[from.upperBound..<prepare.lowerBound]
+        let startup = code[prepare.upperBound..<stop.lowerBound]
+        XCTAssertTrue(code.contains("sourceSwitchTask = Task { await switchMediaSourceSafely("))
+        XCTAssertTrue(entry.contains("await prepareAndStartPlayback("))
+        let cancelsSelf = !entry.contains("sourceSwitchTask = nil") && startup.contains("sourceSwitchTask?.cancel()")
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let control = await svc.reportPlaybackStopped(itemId: "movie", mediaSourceId: "A", playSessionId: "control", positionTicks: 100)
+        XCTAssertTrue(control)
+        let attempt = Task { @MainActor in
+            if cancelsSelf { withUnsafeCurrentTask { $0?.cancel() } }
+            return await svc.reportPlaybackStopped(itemId: "movie", mediaSourceId: "A", playSessionId: "old", positionTicks: 100)
+        }
+        let sent = await attempt.value
+        let count = OrderedMockURLProtocol.snapshotRecordedRequests().filter { $0.url?.path.hasSuffix("/Sessions/Playing/Stopped") == true }.count
+        XCTAssertTrue(sent, "Old-session Stop failed. Observed Stop requests including one successful control: \(count)")
+    }
+
+    // MARK: - v1.3.6 Additional Behavioral Regression Tests
+
+    func testPlayedRaceOverrideFailsBeforeSeasonSucceedsLeavesBothPlayed() async throws {
+        let svc = try seedActiveService()
+        let seasonEntered = expectation(description: "Season pending")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let isSeason = req.url!.path.hasSuffix("/PlayedItems/s")
+            if isSeason {
+                seasonEntered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: isSeason ? 204 : 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let season = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [seasonEntered], timeout: 3)
+        let overrideOK = await svc.setPlayed(itemId: "ep", played: false)
+        XCTAssertFalse(overrideOK)
+        gate.signal()
+        _ = await season.value
+        XCTAssertEqual(svc.playedItemIds.sorted(), ["ep", "s"], "Rejected override before succeeding season must reconcile both to played.")
+    }
+
+    func testMultiEpisodeSeasonAndFailedOverridePreservesSeasonAggregate() async throws {
+        let svc = try seedActiveService()
+        let seasonEntered = expectation(description: "Season pending")
+        let overrideEntered = expectation(description: "Episode override pending")
+        let gate = DispatchSemaphore(value: 0)
+        let overrideGate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let isSeason = req.url!.path.hasSuffix("/PlayedItems/s")
+            if isSeason {
+                seasonEntered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            } else if req.url!.path.hasSuffix("/PlayedItems/ep2") && req.httpMethod == "DELETE" {
+                overrideEntered.fulfill()
+                _ = overrideGate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: isSeason ? 204 : 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let season = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep1", "ep2"], played: true) }
+        await fulfillment(of: [seasonEntered], timeout: 3)
+        let overrideTask = Task { await svc.setPlayed(itemId: "ep2", played: false) }
+        await fulfillment(of: [overrideEntered], timeout: 3)
+        gate.signal()
+        _ = await season.value
+        overrideGate.signal()
+        let overrideOK = await overrideTask.value
+        XCTAssertFalse(overrideOK)
+        XCTAssertEqual(svc.playedItemIds.sorted(), ["ep1", "ep2", "s"])
+    }
+
+    func testManualSourceSwitchStopAndStartLifecycleSequence() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie-sw","Type":"Movie","Name":"Switch","MediaSources":[{"Id":"A"},{"Id":"B"},{"Id":"C"}]}"#)
+        OrderedMockURLProtocol.reset { req in
+            let path = req.url!.path
+            if path.hasSuffix("/PlaybackInfo") {
+                if req.url?.query?.contains("MediaSourceId=B") == true {
+                    return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+                }
+                let json = #"{"MediaSources":[{"Id":"C","Container":"mkv"}],"PlaySessionId":"session-c"}"#
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        var gate = SourceSwitchGate()
+        let stamp = svc.currentStamp()
+        let ticketB = gate.begin(itemId: item.Id, sessionGeneration: 1, stamp: stamp)
+        let failedB = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "B", useUniversalEngine: true, requireConfirmedSource: true)
+        XCTAssertNil(failedB)
+        let ticketC = gate.begin(itemId: item.Id, sessionGeneration: 1, stamp: stamp)
+        XCTAssertFalse(gate.isValid(ticketB, currentItemId: item.Id, currentSessionGeneration: 1, currentStamp: stamp))
+        let resolvedC = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "C", useUniversalEngine: true, requireConfirmedSource: true)
+        XCTAssertEqual(resolvedC?.mediaSource?.Id, "C")
+        XCTAssertTrue(gate.isValid(ticketC, currentItemId: item.Id, currentSessionGeneration: 1, currentStamp: stamp))
+        gate.invalidate()
+
+        let stopOK = await Task { @MainActor in
+            await svc.reportPlaybackStopped(itemId: item.Id, mediaSourceId: "A", playSessionId: "session-a", positionTicks: 500, stamp: stamp)
+        }.value
+        let startOK = await svc.reportPlaybackStart(itemId: item.Id, mediaSourceId: "C", playSessionId: resolvedC?.playSessionId, positionTicks: 500, playMethod: .directPlay, stamp: stamp)
+        XCTAssertTrue(stopOK)
+        XCTAssertTrue(startOK)
+
+        let reqs = OrderedMockURLProtocol.snapshotRecordedRequests()
+        XCTAssertEqual(reqs.filter { $0.url?.path.hasSuffix("/Sessions/Playing/Stopped") == true }.count, 1)
+        XCTAssertEqual(reqs.filter { $0.url?.path.hasSuffix("/Sessions/Playing") == true }.count, 1)
+    }
+}

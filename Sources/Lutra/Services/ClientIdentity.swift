@@ -4,8 +4,8 @@ import Foundation
 
 enum ClientIdentity {
     static let clientName = "CineTV"
-    static let fallbackVersion = "1.3.5"
-    static let fallbackBuild = "20"
+    static let fallbackVersion = "1.3.6"
+    static let fallbackBuild = "21"
 
     static var deviceName: String {
         #if os(tvOS)

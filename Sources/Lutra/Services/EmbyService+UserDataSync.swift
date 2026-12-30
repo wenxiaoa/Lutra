@@ -99,18 +99,20 @@ extension EmbyService {
     func recordLocalPlaybackProgress(item: EmbyItem, seconds: Double, knownDuration: Double, stamp: SessionStamp? = nil) {
         if let stamp, !isCurrent(stamp) { return }
         guard seconds > 2, activeProfileId != nil else { return }
-        _ = nextPlayedActionSequence(for: item.Id)
+        let seq = nextPlayedActionSequence(for: item.Id)
         unmarkHiddenFromResume(item.Id)
-        localPlaybackSnapshots[item.Id] = (seconds: seconds, duration: knownDuration, updatedAt: Date())
+        let newSnap = (seconds: seconds, duration: knownDuration, updatedAt: Date())
+        localPlaybackSnapshots[item.Id] = newSnap
 
         let updatedItem = item.withLocalPosition(seconds: seconds, knownDurationSeconds: knownDuration)
+        var changedIds: Set<String> = [item.Id]
+        var forcedOverrides: [String: Bool] = [:]
         if updatedItem.isPlayed {
             explicitlyUnplayedIds.remove(item.Id)
             if playedItemIds.insert(item.Id).inserted {
                 persistKnownUserDataSets()
             }
             resumeItems.removeAll { $0.Id == item.Id }
-            propagateUserDataIntoLoadedCollections(for: item.Id)
         } else {
             explicitlyUnplayedIds.insert(item.Id)
             if playedItemIds.remove(item.Id) != nil {
@@ -119,8 +121,22 @@ extension EmbyService {
             let liveUpdated = overlayLiveUserData(on: updatedItem)
             resumeItems.removeAll { $0.Id == item.Id }
             resumeItems.insert(liveUpdated, at: 0)
-            propagateUserDataIntoLoadedCollections(for: item.Id)
         }
+        if (inFlightPlayedCount[item.Id] ?? 0) > 0 {
+            latestConfirmedPlayedSeq[item.Id] = seq
+            confirmedPlayedBaseline[item.Id] = ConfirmedPlayedBaseline(
+                wasPlayed: updatedItem.isPlayed,
+                wasExplicitUnplayed: !updatedItem.isPlayed,
+                wasVerified: true,
+                snapshot: newSnap,
+                removedResumeItems: []
+            )
+        }
+        reconcileSeasonsContaining(itemId: item.Id, forcedOverrides: &forcedOverrides, changedIds: &changedIds)
+        if changedIds.count > 1 {
+            persistKnownUserDataSets()
+        }
+        propagateUserDataIntoLoadedCollections(for: changedIds, forcedPlayedOverrides: forcedOverrides)
     }
 
     func overlayFreshLocalProgress(on item: EmbyItem) -> EmbyItem {
@@ -377,18 +393,122 @@ extension EmbyService {
 
     // MARK: - Favorite, Item & Whole-Season Watched State Actions
 
+    private func beginPlayedInFlight(id: String, removingResumeWhenPlayed played: Bool) -> UInt64 {
+        let removed = played ? resumeItems.filter { $0.Id == id } : []
+        let removedSnap = localPlaybackSnapshots.removeValue(forKey: id)
+        if (inFlightPlayedCount[id] ?? 0) == 0 {
+            confirmedPlayedBaseline[id] = ConfirmedPlayedBaseline(
+                wasPlayed: playedItemIds.contains(id),
+                wasExplicitUnplayed: explicitlyUnplayedIds.contains(id),
+                wasVerified: verifiedUserDataIds.contains(id),
+                snapshot: removedSnap,
+                removedResumeItems: removed
+            )
+        } else if !removed.isEmpty, confirmedPlayedBaseline[id]?.removedResumeItems.isEmpty ?? true {
+            confirmedPlayedBaseline[id]?.removedResumeItems = removed
+        }
+        inFlightPlayedCount[id] = (inFlightPlayedCount[id] ?? 0) + 1
+        return nextPlayedActionSequence(for: id)
+    }
+
+    private func finishPlayedInFlight<S: Sequence>(ids: S) where S.Element == String {
+        for id in ids {
+            let remaining = max((inFlightPlayedCount[id] ?? 1) - 1, 0)
+            if remaining == 0 {
+                inFlightPlayedCount.removeValue(forKey: id)
+                confirmedPlayedBaseline.removeValue(forKey: id)
+                latestConfirmedPlayedSeq.removeValue(forKey: id)
+                latestFailedPlayedSeq.removeValue(forKey: id)
+            } else {
+                inFlightPlayedCount[id] = remaining
+            }
+        }
+    }
+
+    @discardableResult
+    private func confirmPlayedBaseline(id: String, actionSeq: UInt64, played: Bool) -> Bool {
+        if actionSeq > (latestConfirmedPlayedSeq[id] ?? 0) {
+            latestConfirmedPlayedSeq[id] = actionSeq
+            confirmedPlayedBaseline[id] = ConfirmedPlayedBaseline(
+                wasPlayed: played,
+                wasExplicitUnplayed: !played,
+                wasVerified: true,
+                snapshot: nil,
+                removedResumeItems: []
+            )
+            return true
+        }
+        return false
+    }
+
+    private func applyConfirmedBaselineToLocal(
+        id: String,
+        restoredResumeItems: inout [EmbyItem],
+        forcedOverrides: inout [String: Bool],
+        changedIds: inout Set<String>
+    ) {
+        guard let baseline = confirmedPlayedBaseline[id] else { return }
+        changedIds.insert(id)
+        if baseline.wasPlayed { playedItemIds.insert(id) } else { playedItemIds.remove(id) }
+        if baseline.wasExplicitUnplayed { explicitlyUnplayedIds.insert(id) } else { explicitlyUnplayedIds.remove(id) }
+        if baseline.wasVerified { verifiedUserDataIds.insert(id) } else { verifiedUserDataIds.remove(id) }
+        forcedOverrides[id] = baseline.wasPlayed
+        if let snap = baseline.snapshot {
+            localPlaybackSnapshots[id] = snap
+        }
+        restoredResumeItems.append(contentsOf: baseline.removedResumeItems)
+    }
+
+    private func reconcileSeasonAggregate(
+        seasonId: String,
+        allowOwnInFlightCount: Int = 0,
+        forcedOverrides: inout [String: Bool],
+        changedIds: inout Set<String>
+    ) {
+        guard (inFlightPlayedCount[seasonId] ?? 0) <= allowOwnInFlightCount else { return }
+        guard let eps = seasonEpisodeRegistry[seasonId], !eps.isEmpty else { return }
+        let allCurrentlyPlayed = eps.allSatisfy { playedItemIds.contains($0) }
+        if allCurrentlyPlayed {
+            if !playedItemIds.contains(seasonId) || explicitlyUnplayedIds.contains(seasonId) {
+                explicitlyUnplayedIds.remove(seasonId)
+                playedItemIds.insert(seasonId)
+                forcedOverrides[seasonId] = true
+                changedIds.insert(seasonId)
+            }
+        } else {
+            if playedItemIds.contains(seasonId) {
+                playedItemIds.remove(seasonId)
+                explicitlyUnplayedIds.insert(seasonId)
+                forcedOverrides[seasonId] = false
+                changedIds.insert(seasonId)
+            }
+        }
+    }
+
+    private func reconcileSeasonsContaining(
+        itemId: String,
+        forcedOverrides: inout [String: Bool],
+        changedIds: inout Set<String>
+    ) {
+        guard let seasonIds = episodeToSeasonIds[itemId] else { return }
+        for sid in seasonIds {
+            reconcileSeasonAggregate(
+                seasonId: sid,
+                allowOwnInFlightCount: 0,
+                forcedOverrides: &forcedOverrides,
+                changedIds: &changedIds
+            )
+        }
+    }
+
     func setPlayed(itemId: String, played: Bool) async -> Bool {
         guard let stamp = currentStamp(),
               let url = endpointURL("/Users/\(userId)/PlayedItems/\(itemId)") else { return false }
 
         let capturedSession = self.session
         let capturedHeaders = self.standardHeaders
-        let actionSeq = nextPlayedActionSequence(for: itemId)
-
-        let previousSnap = localPlaybackSnapshots.removeValue(forKey: itemId)
-        let wasInPlayed = playedItemIds.contains(itemId)
-        let wasExplicitUnplayed = explicitlyUnplayedIds.contains(itemId)
         let removedResumeItems = played ? resumeItems.filter { $0.Id == itemId } : []
+        let actionSeq = beginPlayedInFlight(id: itemId, removingResumeWhenPlayed: played)
 
         verifiedUserDataIds.insert(itemId)
         if played {
@@ -410,25 +530,64 @@ extension EmbyService {
 
         let result = try? await capturedSession.data(for: req)
         guard isCurrent(stamp) else { return false }
+        defer { finishPlayedInFlight(ids: [itemId]) }
 
         guard let (_, res) = result,
               let http = res as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            // Only roll back if no newer played/progress mutation occurred for this itemId.
+              (200...299).contains(http.statusCode),
+              !Task.isCancelled else {
+            latestFailedPlayedSeq[itemId] = max(latestFailedPlayedSeq[itemId] ?? 0, actionSeq)
             guard playedActionSequence[itemId] == actionSeq else { return false }
-            if let previousSnap { localPlaybackSnapshots[itemId] = previousSnap }
-            if wasInPlayed { playedItemIds.insert(itemId) } else { playedItemIds.remove(itemId) }
-            if wasExplicitUnplayed { explicitlyUnplayedIds.insert(itemId) } else { explicitlyUnplayedIds.remove(itemId) }
-            if !removedResumeItems.isEmpty {
-                let existingIds = Set(resumeItems.map(\.Id))
-                let toRestore = removedResumeItems.filter { !existingIds.contains($0.Id) }
+            var restoredResumeItems: [EmbyItem] = []
+            var forcedOverrides: [String: Bool] = [:]
+            var changedIds = Set<String>()
+            applyConfirmedBaselineToLocal(
+                id: itemId,
+                restoredResumeItems: &restoredResumeItems,
+                forcedOverrides: &forcedOverrides,
+                changedIds: &changedIds
+            )
+            reconcileSeasonsContaining(
+                itemId: itemId,
+                forcedOverrides: &forcedOverrides,
+                changedIds: &changedIds
+            )
+            if !restoredResumeItems.isEmpty {
+                var existingIds = Set(resumeItems.map(\.Id))
+                let toRestore = restoredResumeItems.filter { existingIds.insert($0.Id).inserted }
                 if !toRestore.isEmpty {
                     resumeItems.insert(contentsOf: toRestore, at: 0)
                 }
             }
-            persistKnownUserDataSets()
-            propagateUserDataIntoLoadedCollections(for: [itemId], forcedPlayedOverrides: [itemId: wasInPlayed])
+            if !changedIds.isEmpty {
+                persistKnownUserDataSets()
+                propagateUserDataIntoLoadedCollections(for: changedIds, forcedPlayedOverrides: forcedOverrides)
+            }
             return false
+        }
+
+        let didAdvanceConfirmed = confirmPlayedBaseline(id: itemId, actionSeq: actionSeq, played: played)
+        let latestFailed = latestFailedPlayedSeq[itemId]
+        if playedActionSequence[itemId] == actionSeq
+            || (didAdvanceConfirmed && latestFailed != nil && playedActionSequence[itemId] == latestFailed) {
+            var forcedOverrides: [String: Bool] = [itemId: played]
+            var changedIds: Set<String> = [itemId]
+            verifiedUserDataIds.insert(itemId)
+            if played {
+                explicitlyUnplayedIds.remove(itemId)
+                playedItemIds.insert(itemId)
+                resumeItems.removeAll { $0.Id == itemId }
+            } else {
+                playedItemIds.remove(itemId)
+                explicitlyUnplayedIds.insert(itemId)
+            }
+            reconcileSeasonsContaining(
+                itemId: itemId,
+                forcedOverrides: &forcedOverrides,
+                changedIds: &changedIds
+            )
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: changedIds, forcedPlayedOverrides: forcedOverrides)
         }
 
         if played && removedResumeItems.contains(where: \.isEpisode) {
@@ -438,15 +597,6 @@ extension EmbyService {
             }
         }
         return true
-    }
-
-    private struct PerItemPlayedRollbackState {
-        let actionSeq: UInt64
-        let wasPlayed: Bool
-        let wasExplicitUnplayed: Bool
-        let wasVerified: Bool
-        let previousSnapshot: (seconds: Double, duration: Double, updatedAt: Date)?
-        let removedResumeItems: [EmbyItem]
     }
 
     func setSeasonPlayed(
@@ -480,6 +630,13 @@ extension EmbyService {
             return SeasonPlayedResult(totalRequested: 0, succeededCount: 0, failedEpisodeIds: [], seasonEndpointSucceeded: false)
         }
 
+        if let seasonId, !seasonId.isEmpty, !episodeIds.isEmpty {
+            seasonEpisodeRegistry[seasonId] = episodeIds
+            for epId in episodeIds {
+                episodeToSeasonIds[epId, default: []].insert(seasonId)
+            }
+        }
+
         let capturedSession = self.session
         let capturedHeaders = self.standardHeaders
         let capturedBase = self.cleanBaseURL
@@ -487,19 +644,12 @@ extension EmbyService {
         let capturedUserId = self.userId
 
         let targetIdSet = Set(allTargetIds)
-        var rollbackById: [String: PerItemPlayedRollbackState] = [:]
-        rollbackById.reserveCapacity(targetIdSet.count)
+        var actionSeqById: [String: UInt64] = [:]
+        actionSeqById.reserveCapacity(targetIdSet.count)
 
         for id in targetIdSet {
-            let seq = nextPlayedActionSequence(for: id)
-            rollbackById[id] = PerItemPlayedRollbackState(
-                actionSeq: seq,
-                wasPlayed: playedItemIds.contains(id),
-                wasExplicitUnplayed: explicitlyUnplayedIds.contains(id),
-                wasVerified: verifiedUserDataIds.contains(id),
-                previousSnapshot: localPlaybackSnapshots.removeValue(forKey: id),
-                removedResumeItems: played ? resumeItems.filter { $0.Id == id } : []
-            )
+            let seq = beginPlayedInFlight(id: id, removingResumeWhenPlayed: played)
+            actionSeqById[id] = seq
             verifiedUserDataIds.insert(id)
             if played {
                 explicitlyUnplayedIds.remove(id)
@@ -517,6 +667,13 @@ extension EmbyService {
         persistKnownUserDataSets()
         propagateUserDataIntoLoadedCollections(for: targetIdSet)
 
+        var didFinishInFlight = false
+        defer {
+            if !didFinishInFlight && isCurrent(stamp) {
+                finishPlayedInFlight(ids: targetIdSet)
+            }
+        }
+
         var seasonEndpointSucceeded = false
         if let seasonId, !seasonId.isEmpty,
            let url = endpointURL("/Users/\(capturedUserId)/PlayedItems/\(seasonId)", baseOverride: capturedBase, prefixOverride: capturedPrefix) {
@@ -525,6 +682,7 @@ extension EmbyService {
             for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
             let result = try? await capturedSession.data(for: req)
             guard isCurrent(stamp) else {
+                didFinishInFlight = true
                 return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: 0, failedEpisodeIds: episodeIds, seasonEndpointSucceeded: false)
             }
             if let (_, res) = result,
@@ -537,40 +695,67 @@ extension EmbyService {
         var failedIds = Set<String>()
         var succeededIds = Set<String>()
         var supersededIds = Set<String>()
+        var forcedPlayedOverrides: [String: Bool] = [:]
+        var actuallyChangedIds = Set<String>()
         let wasCancelledAfterSeason: Bool
 
         if seasonEndpointSucceeded {
             wasCancelledAfterSeason = false
-            for epId in episodeIds {
-                if let saved = rollbackById[epId], playedActionSequence[epId] != saved.actionSeq {
-                    supersededIds.insert(epId)
+            for id in targetIdSet {
+                guard let seq = actionSeqById[id] else { continue }
+                let didAdvance = confirmPlayedBaseline(id: id, actionSeq: seq, played: played)
+                if playedActionSequence[id] == seq {
+                    succeededIds.insert(id)
                 } else {
-                    succeededIds.insert(epId)
+                    supersededIds.insert(id)
+                    let latestFailed = latestFailedPlayedSeq[id]
+                    if didAdvance && latestFailed != nil && playedActionSequence[id] == latestFailed {
+                        verifiedUserDataIds.insert(id)
+                        if played {
+                            explicitlyUnplayedIds.remove(id)
+                            playedItemIds.insert(id)
+                            resumeItems.removeAll { $0.Id == id }
+                        } else {
+                            playedItemIds.remove(id)
+                            explicitlyUnplayedIds.insert(id)
+                        }
+                        forcedPlayedOverrides[id] = played
+                        actuallyChangedIds.insert(id)
+                    }
                 }
             }
         } else if Task.isCancelled {
             wasCancelledAfterSeason = true
-            failedIds.formUnion(episodeIds)
-            if let seasonId, !seasonId.isEmpty {
-                failedIds.insert(seasonId)
+            for id in targetIdSet {
+                if let seq = actionSeqById[id] {
+                    latestFailedPlayedSeq[id] = max(latestFailedPlayedSeq[id] ?? 0, seq)
+                }
+                failedIds.insert(id)
             }
         } else {
             var cancelledDuringFallback = false
             for (idx, epId) in episodeIds.enumerated() {
                 guard isCurrent(stamp) else {
+                    didFinishInFlight = true
                     return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: succeededIds.count, failedEpisodeIds: episodeIds.filter { !succeededIds.contains($0) }, seasonEndpointSucceeded: false)
                 }
                 if Task.isCancelled {
                     cancelledDuringFallback = true
-                    failedIds.formUnion(episodeIds[idx...])
+                    for remId in episodeIds[idx...] {
+                        if let seq = actionSeqById[remId] {
+                            latestFailedPlayedSeq[remId] = max(latestFailedPlayedSeq[remId] ?? 0, seq)
+                        }
+                        failedIds.insert(remId)
+                    }
                     break
                 }
                 // Never send a stale fallback request for an episode already modified by a newer single-episode action.
-                guard let saved = rollbackById[epId], playedActionSequence[epId] == saved.actionSeq else {
+                guard let seq = actionSeqById[epId], playedActionSequence[epId] == seq else {
                     supersededIds.insert(epId)
                     continue
                 }
                 guard let url = endpointURL("/Users/\(capturedUserId)/PlayedItems/\(epId)", baseOverride: capturedBase, prefixOverride: capturedPrefix) else {
+                    latestFailedPlayedSeq[epId] = max(latestFailedPlayedSeq[epId] ?? 0, seq)
                     failedIds.insert(epId)
                     continue
                 }
@@ -579,19 +764,55 @@ extension EmbyService {
                 for (k, v) in capturedHeaders { req.setValue(v, forHTTPHeaderField: k) }
                 let result = try? await capturedSession.data(for: req)
                 guard isCurrent(stamp) else {
+                    didFinishInFlight = true
                     return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: succeededIds.count, failedEpisodeIds: episodeIds.filter { !succeededIds.contains($0) }, seasonEndpointSucceeded: false)
                 }
-                if let (_, res) = result,
-                   let http = res as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode) {
-                    succeededIds.insert(epId)
+                let ok: Bool = {
+                    if let (_, res) = result, let http = res as? HTTPURLResponse {
+                        return (200...299).contains(http.statusCode)
+                    }
+                    return false
+                }()
+                // Re-check sequence AFTER await so late fallback ACKs never overwrite newer mutations or confirm stale baselines.
+                let stillCurrentSeq = (playedActionSequence[epId] == seq)
+                if ok {
+                    let didAdvance = confirmPlayedBaseline(id: epId, actionSeq: seq, played: played)
+                    if stillCurrentSeq {
+                        succeededIds.insert(epId)
+                    } else {
+                        supersededIds.insert(epId)
+                        let latestFailed = latestFailedPlayedSeq[epId]
+                        if didAdvance && latestFailed != nil && playedActionSequence[epId] == latestFailed {
+                            verifiedUserDataIds.insert(epId)
+                            if played {
+                                explicitlyUnplayedIds.remove(epId)
+                                playedItemIds.insert(epId)
+                                resumeItems.removeAll { $0.Id == epId }
+                            } else {
+                                playedItemIds.remove(epId)
+                                explicitlyUnplayedIds.insert(epId)
+                            }
+                            forcedPlayedOverrides[epId] = played
+                            actuallyChangedIds.insert(epId)
+                        }
+                    }
                 } else {
-                    failedIds.insert(epId)
+                    latestFailedPlayedSeq[epId] = max(latestFailedPlayedSeq[epId] ?? 0, seq)
+                    if stillCurrentSeq {
+                        failedIds.insert(epId)
+                    } else {
+                        supersededIds.insert(epId)
+                    }
                 }
                 if Task.isCancelled {
                     cancelledDuringFallback = true
                     if idx + 1 < episodeIds.count {
-                        failedIds.formUnion(episodeIds[(idx + 1)...])
+                        for remId in episodeIds[(idx + 1)...] {
+                            if let rSeq = actionSeqById[remId] {
+                                latestFailedPlayedSeq[remId] = max(latestFailedPlayedSeq[remId] ?? 0, rSeq)
+                            }
+                            failedIds.insert(remId)
+                        }
                     }
                     break
                 }
@@ -600,62 +821,78 @@ extension EmbyService {
         }
 
         guard isCurrent(stamp) else {
+            didFinishInFlight = true
             return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: 0, failedEpisodeIds: episodeIds, seasonEndpointSucceeded: false)
         }
 
-        // Incremental per-ID rollback: preserve succeeded episodes and never clobber newer mutations.
+        // Incremental per-episode rollback from confirmed server baseline.
         var restoredResumeItems: [EmbyItem] = []
-        var forcedPlayedOverrides: [String: Bool] = [:]
-        var actuallyChangedIds = Set<String>()
-
-        if !failedIds.isEmpty {
-            for id in failedIds {
-                guard let saved = rollbackById[id], playedActionSequence[id] == saved.actionSeq else { continue }
-                actuallyChangedIds.insert(id)
-                if saved.wasPlayed { playedItemIds.insert(id) } else { playedItemIds.remove(id) }
-                if saved.wasExplicitUnplayed { explicitlyUnplayedIds.insert(id) } else { explicitlyUnplayedIds.remove(id) }
-                if saved.wasVerified { verifiedUserDataIds.insert(id) } else { verifiedUserDataIds.remove(id) }
-                forcedPlayedOverrides[id] = saved.wasPlayed
-                if let snap = saved.previousSnapshot {
-                    localPlaybackSnapshots[id] = snap
-                }
-                restoredResumeItems.append(contentsOf: saved.removedResumeItems)
-            }
+        for id in failedIds where id != seasonId {
+            guard let seq = actionSeqById[id], playedActionSequence[id] == seq else { continue }
+            applyConfirmedBaselineToLocal(
+                id: id,
+                restoredResumeItems: &restoredResumeItems,
+                forcedOverrides: &forcedPlayedOverrides,
+                changedIds: &actuallyChangedIds
+            )
         }
 
-        // Reconcile the season aggregate flag across all three outcomes: confirmed, superseded, failed/cancelled.
+        // Reconcile the season aggregate flag against real episode states (or confirmed baseline when episodeIds is empty).
         if let seasonId, !seasonId.isEmpty {
-            let allEpisodesCurrentlyPlayed = !episodeIds.isEmpty && episodeIds.allSatisfy { playedItemIds.contains($0) }
-            let seasonUnchangedByNewerOp = rollbackById[seasonId].map { playedActionSequence[seasonId] == $0.actionSeq } ?? false
-
-            if !supersededIds.isEmpty {
-                if seasonUnchangedByNewerOp {
-                    actuallyChangedIds.insert(seasonId)
-                    if allEpisodesCurrentlyPlayed {
-                        explicitlyUnplayedIds.remove(seasonId)
-                        playedItemIds.insert(seasonId)
-                        forcedPlayedOverrides[seasonId] = true
-                        succeededIds.insert(seasonId)
-                    } else {
-                        playedItemIds.remove(seasonId)
-                        explicitlyUnplayedIds.insert(seasonId)
-                        forcedPlayedOverrides[seasonId] = false
-                        failedIds.insert(seasonId)
+            let seasonSeq = actionSeqById[seasonId]
+            let seasonUnchanged = seasonSeq.map { playedActionSequence[seasonId] == $0 } ?? false
+            if episodeIds.isEmpty {
+                if !seasonEndpointSucceeded {
+                    if let seasonSeq {
+                        latestFailedPlayedSeq[seasonId] = max(latestFailedPlayedSeq[seasonId] ?? 0, seasonSeq)
+                    }
+                    failedIds.insert(seasonId)
+                    if seasonUnchanged {
+                        applyConfirmedBaselineToLocal(
+                            id: seasonId,
+                            restoredResumeItems: &restoredResumeItems,
+                            forcedOverrides: &forcedPlayedOverrides,
+                            changedIds: &actuallyChangedIds
+                        )
+                    }
+                } else if seasonUnchanged {
+                    succeededIds.insert(seasonId)
+                }
+            } else {
+                if !seasonEndpointSucceeded && (!failedIds.isEmpty || wasCancelledAfterSeason) {
+                    if let seasonSeq {
+                        latestFailedPlayedSeq[seasonId] = max(latestFailedPlayedSeq[seasonId] ?? 0, seasonSeq)
+                    }
+                    failedIds.insert(seasonId)
+                }
+                if seasonUnchanged {
+                    let allCurrentlyPlayed = episodeIds.allSatisfy { playedItemIds.contains($0) }
+                    if (inFlightPlayedCount[seasonId] ?? 1) <= 1 {
+                        if allCurrentlyPlayed {
+                            if !playedItemIds.contains(seasonId) || explicitlyUnplayedIds.contains(seasonId) {
+                                explicitlyUnplayedIds.remove(seasonId)
+                                playedItemIds.insert(seasonId)
+                                forcedPlayedOverrides[seasonId] = true
+                                actuallyChangedIds.insert(seasonId)
+                            }
+                            if supersededIds.isEmpty && failedIds.isEmpty && !wasCancelledAfterSeason {
+                                succeededIds.insert(seasonId)
+                            } else if !supersededIds.isEmpty && failedIds.isEmpty {
+                                succeededIds.insert(seasonId)
+                            }
+                        } else {
+                            if playedItemIds.contains(seasonId) {
+                                playedItemIds.remove(seasonId)
+                                explicitlyUnplayedIds.insert(seasonId)
+                                forcedPlayedOverrides[seasonId] = false
+                                actuallyChangedIds.insert(seasonId)
+                            }
+                            if !supersededIds.isEmpty || !failedIds.isEmpty || wasCancelledAfterSeason {
+                                failedIds.insert(seasonId)
+                            }
+                        }
                     }
                 }
-            } else if seasonEndpointSucceeded {
-                succeededIds.insert(seasonId)
-            } else if !episodeIds.isEmpty && failedIds.isEmpty && !wasCancelledAfterSeason {
-                succeededIds.insert(seasonId)
-            } else {
-                if seasonUnchangedByNewerOp, let savedSeason = rollbackById[seasonId], !actuallyChangedIds.contains(seasonId) {
-                    actuallyChangedIds.insert(seasonId)
-                    if savedSeason.wasPlayed { playedItemIds.insert(seasonId) } else { playedItemIds.remove(seasonId) }
-                    if savedSeason.wasExplicitUnplayed { explicitlyUnplayedIds.insert(seasonId) } else { explicitlyUnplayedIds.remove(seasonId) }
-                    if savedSeason.wasVerified { verifiedUserDataIds.insert(seasonId) } else { verifiedUserDataIds.remove(seasonId) }
-                    forcedPlayedOverrides[seasonId] = savedSeason.wasPlayed
-                }
-                failedIds.insert(seasonId)
             }
         }
 
@@ -670,6 +907,9 @@ extension EmbyService {
             persistKnownUserDataSets()
             propagateUserDataIntoLoadedCollections(for: actuallyChangedIds, forcedPlayedOverrides: forcedPlayedOverrides)
         }
+
+        finishPlayedInFlight(ids: targetIdSet)
+        didFinishInFlight = true
 
         let failedEpIds = episodeIds.filter { failedIds.contains($0) }
         let succeededEpCount = episodeIds.filter { succeededIds.contains($0) }.count

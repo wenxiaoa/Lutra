@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.3.5-white?style=flat-square" alt="v1.3.5" />
+    <img src="https://img.shields.io/badge/Version-v1.3.6-white?style=flat-square" alt="v1.3.6" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20%7C%20tvOS%2026%2B-white?style=flat-square&logo=apple" alt="macOS 26+ | tvOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
@@ -76,7 +76,7 @@
 
 ### 从源码编译并安装（推荐）
 
-当前开发主线版本为 **v1.3.5（Build 20）**，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令从 `main` 分支构建并安装。
+当前开发主线版本为 **v1.3.6（Build 21）**，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令从 `main` 分支构建并安装。
 
 环境要求：Apple Silicon Mac（`arm64`）、支持 macOS 26 SDK 的 Xcode 工具链、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
 
@@ -120,6 +120,8 @@ Lutra/
 ---
 
 ## 版本演进 · Changelog
+
+- **v1.3.6**：定向并发状态机与切源停报修复版（`VERSION = 1.3.6 / Build 21`）——① **整季与单集并发状态收口（P1-01）**：为已看状态建立无锁已确认基线（`confirmedPlayedBaseline` / `inFlightPlayedCount` / `latestConfirmedPlayedSeq` / `latestFailedPlayedSeq`）与季-集映射表，逐集补发 `await` 返回后二次核对操作序号，任意单集成功/失败回滚及整季结算时统一重算所属季状态，彻底修复「双败变已看」「季成集败漏标季」「晚到补发误标季」三类竞态；② **macOS 手动切源停报防自取消（P1-02）**：`switchMediaSourceSafely` 确认最新切源后先解除 `sourceSwitchTask` 句柄再进入 `prepareAndStartPlayback`，并以独立非取消任务结算旧会话 `/Stopped` 且记录失败诊断；吸纳全部 4 项 `testReview135*` 复现测试及 3 项新增行为回归测试（`110/110` 通过）。
 
 - **v1.3.5**：复审稳定性加固版（`VERSION = 1.3.5 / Build 20`）——① **分集详情身份核验（P0）**：`fetchItemDetail(itemId:)` 解码后强制校验 `decoded.Id == itemId` 再更新用户数据与缓存，双端整季写入统一复用 `verifySeasonEpisodeIdsForMutation` 逐条校验并在冲突时整批中止；② **整季聚合状态校正（P1）**：`setSeasonPlayedResult` 明确区分确认、被更新操作取代与失败/取消三类结果，仅在全部分集当前满足已看时保留整季已看；③ **手动切源严格确认与防竞态（P1）**：显式/手动指定片源要求本次 `PlaybackInfo` 返回非空响应确认（失败 500 或空数组不再接受旧片源，自动初播保留直连兼容），双端引入 `SourceSwitchGate` 与可取消 `sourceSwitchTask` 丢弃晚到的旧切源结果；④ **tvOS 重连停报与外挂字幕偏好（P1）**：断线重连切换新 `PlaySessionId` 前保存并独立派发旧会话 `/Stopped`（复用同会话不误停），抽离 `SubtitleSelectionPolicy` 确保关闭/本地字幕/`preferredSubLang` 优先于中文外挂默认选轨；⑤ **交互边界与工程卫生（P2）**：macOS 货架箭头改用 `.onScrollGeometryChange` 精确判定滚动边界，`build-tvos.yml` 增加 `VERSION` 触发路径并校验包内版本号与构建号，移除 README 未建标签死链及部署脚本中的版本回退常量、本机卷路径与局域网主机默认值。
 

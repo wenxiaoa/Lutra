@@ -50,7 +50,21 @@ final class EmbyService: ObservableObject {
     var confirmedFavoriteBaseline: [String: (wasFavorite: Bool, wasExplicitUnfav: Bool, cachedItem: EmbyItem?)] = [:]
     var inFlightFavoriteCount: [String: Int] = [:]
     var latestFailedFavoriteSeq: [String: UInt64] = [:]
+    struct ConfirmedPlayedBaseline {
+        var wasPlayed: Bool
+        var wasExplicitUnplayed: Bool
+        var wasVerified: Bool
+        var snapshot: (seconds: Double, duration: Double, updatedAt: Date)?
+        var removedResumeItems: [EmbyItem]
+    }
+
     var playedActionSequence: [String: UInt64] = [:]
+    var confirmedPlayedBaseline: [String: ConfirmedPlayedBaseline] = [:]
+    var inFlightPlayedCount: [String: Int] = [:]
+    var latestConfirmedPlayedSeq: [String: UInt64] = [:]
+    var latestFailedPlayedSeq: [String: UInt64] = [:]
+    var seasonEpisodeRegistry: [String: [String]] = [:]
+    var episodeToSeasonIds: [String: Set<String>] = [:]
     static let maxMovieDetailCacheCount = 120
     static let maxFranchiseCacheCount = 60
     var movieDetailMemoryCache: [String: EmbyItem] = [:]
@@ -465,6 +479,12 @@ final class EmbyService: ObservableObject {
         inFlightFavoriteCount.removeAll()
         latestFailedFavoriteSeq.removeAll()
         playedActionSequence.removeAll()
+        confirmedPlayedBaseline.removeAll()
+        inFlightPlayedCount.removeAll()
+        latestConfirmedPlayedSeq.removeAll()
+        latestFailedPlayedSeq.removeAll()
+        seasonEpisodeRegistry.removeAll()
+        episodeToSeasonIds.removeAll()
         clearMemoryCaches()
         loadKnownUserDataSets(for: profile.id)
         persistProfiles()
@@ -588,6 +608,12 @@ final class EmbyService: ObservableObject {
         inFlightFavoriteCount = [:]
         latestFailedFavoriteSeq = [:]
         playedActionSequence = [:]
+        confirmedPlayedBaseline = [:]
+        inFlightPlayedCount = [:]
+        latestConfirmedPlayedSeq = [:]
+        latestFailedPlayedSeq = [:]
+        seasonEpisodeRegistry = [:]
+        episodeToSeasonIds = [:]
         clearMemoryCaches()
         defaults.set(true, forKey: Self.explicitLogoutStorageKey)
         defaults.removeObject(forKey: Self.activeProfileStorageKey)
