@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_DIR"
 FILE_VERSION="$(grep -E '^LUTRA_VERSION=' "$REPO_DIR/VERSION" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '[:space:]' || true)"
-VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.3}}"
+VERSION="${LUTRA_VERSION:-${FILE_VERSION:-1.3.4}}"
 
 BRANCH="${1:-$(git rev-parse --abbrev-ref HEAD)}"
 if [[ -z "$BRANCH" || "$BRANCH" == "HEAD" ]]; then
@@ -38,5 +38,5 @@ curl -sI --max-time 5 127.0.0.1:5533 | head -n 5 || true
 
 echo ""
 echo "==> 3/3 全部部署就绪："
-echo "  1) 浏览器打开 atvloadly 自动续签后台：10.0.1.167:5533"
+echo "  1) 浏览器打开 atvloadly 自动续签后台：${ATVLOADLY_HOST:-otter.local}:5533"
 echo "  2) 打开 GitHub 仓库 Actions 页面，下载 Build LutraTV 产出的 LutraTV-${VERSION}-tvOS.ipa"

@@ -603,7 +603,7 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
 
     @ViewState private var isShelfHovered = false
     @ViewState private var isHeaderHovered = false
-    @ViewState private var anchorIndex: Int = 0
+    @ViewState private var visibleIndices: Set<Int> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -646,49 +646,54 @@ struct MediaShelfSection<Item: Identifiable, CardContent: View>: View {
                             ForEach(Array(items.enumerated()), id: \.element.id) { idx, element in
                                 cardBuilder(element)
                                     .id("shelf-\(title)-\(idx)")
+                                    .onAppear { visibleIndices.insert(idx) }
+                                    .onDisappear { visibleIndices.remove(idx) }
                             }
                         }
                         .padding(.horizontal, 40)
                         .padding(.vertical, 12)
                     }
 
-                    // Apple TV macOS edge hover page chevrons (hidden at edges)
-                    if isShelfHovered && items.count > 5 {
-                        let maxAnchor = max(items.count - 4, 0)
-                        HStack {
-                            if anchorIndex > 0 {
-                                Button {
-                                    let prev = max(anchorIndex - 4, 0)
-                                    anchorIndex = prev
-                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                        proxy.scrollTo("shelf-\(title)-\(prev)", anchor: .leading)
+                    // Apple TV macOS edge hover page chevrons (tracks actual visible indices across trackpad scrolls & resizes)
+                    if isShelfHovered && items.count > 1 {
+                        let minVisible = visibleIndices.min() ?? 0
+                        let maxVisible = visibleIndices.max() ?? (items.count - 1)
+                        let canScrollLeft = minVisible > 0
+                        let canScrollRight = maxVisible < items.count - 1
+                        if canScrollLeft || canScrollRight {
+                            HStack {
+                                if canScrollLeft {
+                                    Button {
+                                        let prev = max(minVisible - 4, 0)
+                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                            proxy.scrollTo("shelf-\(title)-\(prev)", anchor: .leading)
+                                        }
+                                    } label: {
+                                        shelfArrowPill(systemName: "chevron.left")
                                     }
-                                } label: {
-                                    shelfArrowPill(systemName: "chevron.left")
+                                    .buttonStyle(.plain)
+                                    .interactiveGlassHover(scale: 1.04)
+                                    .padding(.leading, 10)
                                 }
-                                .buttonStyle(.plain)
-                                .interactiveGlassHover(scale: 1.04)
-                                .padding(.leading, 10)
-                            }
 
-                            Spacer()
+                                Spacer()
 
-                            if anchorIndex < maxAnchor {
-                                Button {
-                                    let next = min(anchorIndex + 4, maxAnchor)
-                                    anchorIndex = next
-                                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                        proxy.scrollTo("shelf-\(title)-\(next)", anchor: .leading)
+                                if canScrollRight {
+                                    Button {
+                                        let next = min(maxVisible + 4, items.count - 1)
+                                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                            proxy.scrollTo("shelf-\(title)-\(next)", anchor: .trailing)
+                                        }
+                                    } label: {
+                                        shelfArrowPill(systemName: "chevron.right")
                                     }
-                                } label: {
-                                    shelfArrowPill(systemName: "chevron.right")
+                                    .buttonStyle(.plain)
+                                    .interactiveGlassHover(scale: 1.04)
+                                    .padding(.trailing, 10)
                                 }
-                                .buttonStyle(.plain)
-                                .interactiveGlassHover(scale: 1.04)
-                                .padding(.trailing, 10)
                             }
+                            .transition(.opacity.animation(.easeOut(duration: 0.18)))
                         }
-                        .transition(.opacity.animation(.easeOut(duration: 0.18)))
                     }
                 }
             }

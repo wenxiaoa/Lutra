@@ -27,6 +27,7 @@ struct FavoritesView: View {
     @ViewState private var sortOption: LibrarySortOption = .latest
     @ViewState private var isLoading: Bool = false
     @ViewState private var hasLoadedOnce: Bool = false
+    @ViewState private var loadGeneration: UInt64 = 0
     @ViewState private var hoveredCategoryTab: FavoriteCategoryTab? = nil
     @ViewState private var hoveredWatchedFilter: WatchedStatusFilter? = nil
     @ViewState private var isSortHovered: Bool = false
@@ -355,13 +356,15 @@ struct FavoritesView: View {
     }
 
     private func reloadFavorites() async {
+        loadGeneration &+= 1
+        let gen = loadGeneration
         isLoading = true
         let fetched = await emby.fetchAllFavorites(
             sortBy: sortOption.sortBy,
             sortOrder: sortOption.sortOrder,
             watchedFilter: watchedFilter.boolValue
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, gen == loadGeneration else { return }
         withAnimation(.easeOut(duration: 0.2)) {
             self.items = fetched
             self.hasLoadedOnce = true

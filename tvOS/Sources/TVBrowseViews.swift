@@ -14,6 +14,7 @@ struct TVLibraryTabView: View {
     @State private var totalCount: Int = 0
     @State private var isLoading = false
     @State private var isLoadingMore = false
+    @State private var loadError: String? = nil
     @State private var showSortDialog = false
     @State private var showWatchFilterDialog = false
     @State private var reloadTask: Task<Void, Never>?
@@ -130,7 +131,22 @@ struct TVLibraryTabView: View {
                     Button("取消", role: .cancel) {}
                 }
 
-                if !isLoading && items.isEmpty {
+                if !isLoading, let loadError, items.isEmpty {
+                    VStack(spacing: 24) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text(loadError)
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                        Button("重试") {
+                            scheduleReloadFirstPage()
+                        }
+                        .buttonStyle(TVActionPillButtonStyle(emphasis: .primary))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 100)
+                } else if !isLoading && items.isEmpty {
                     Text("当前筛选下暂无影片")
                         .font(.body)
                         .foregroundStyle(.secondary)
@@ -230,7 +246,8 @@ struct TVLibraryTabView: View {
             return
         }
         isLoading = true
-        let res = await emby.fetchLibraryPage(
+        loadError = nil
+        let res = await emby.fetchLibraryPageResult(
             parentId: libId,
             sortBy: sortOption.apiSortBy,
             sortOrder: sortOption.apiOrder,
@@ -239,8 +256,13 @@ struct TVLibraryTabView: View {
             limit: 42
         )
         guard !Task.isCancelled, generation == queryGeneration else { return }
-        items = res.items
-        totalCount = res.total
+        if res.didSucceed {
+            items = res.items
+            totalCount = res.total
+            loadError = nil
+        } else {
+            loadError = "加载失败，请检查网络连接"
+        }
         isLoading = false
     }
 
@@ -251,7 +273,7 @@ struct TVLibraryTabView: View {
               generation == queryGeneration else { return }
         isLoadingMore = true
         let startIndex = items.count
-        let res = await emby.fetchLibraryPage(
+        let res = await emby.fetchLibraryPageResult(
             parentId: libId,
             sortBy: sortOption.apiSortBy,
             sortOrder: sortOption.apiOrder,
@@ -260,10 +282,14 @@ struct TVLibraryTabView: View {
             limit: 42
         )
         guard !Task.isCancelled, generation == queryGeneration else { return }
-        let existingIds = Set(items.map(\.Id))
-        let fresh = res.items.filter { !existingIds.contains($0.Id) }
-        items.append(contentsOf: fresh)
-        totalCount = res.total
+        if res.didSucceed {
+            let existingIds = Set(items.map(\.Id))
+            let fresh = res.items.filter { !existingIds.contains($0.Id) }
+            items.append(contentsOf: fresh)
+            if res.total > 0 {
+                totalCount = res.total
+            }
+        }
         isLoadingMore = false
     }
 }

@@ -10,6 +10,7 @@ struct MediaDetailView: View {
     let onOpenParentSeries: ((String) -> Void)?
     let onOpenPerson: ((SelectedPersonRoute) -> Void)?
     var onModalVisibilityChanged: ((Bool) -> Void)? = nil
+    var dismissModalToken: UInt64 = 0
 
     @ViewState private var item: EmbyItem
     @ViewState private var seasons: [EmbyItem] = []
@@ -51,7 +52,8 @@ struct MediaDetailView: View {
         onOpenItem: @escaping (EmbyItem) -> Void,
         onOpenParentSeries: ((String) -> Void)? = nil,
         onOpenPerson: ((SelectedPersonRoute) -> Void)? = nil,
-        onModalVisibilityChanged: ((Bool) -> Void)? = nil
+        onModalVisibilityChanged: ((Bool) -> Void)? = nil,
+        dismissModalToken: UInt64 = 0
     ) {
         self.initialItem = item
         self.emby = emby
@@ -60,6 +62,7 @@ struct MediaDetailView: View {
         self.onOpenParentSeries = onOpenParentSeries
         self.onOpenPerson = onOpenPerson
         self.onModalVisibilityChanged = onModalVisibilityChanged
+        self.dismissModalToken = dismissModalToken
         let overlaid = emby.overlayFreshLocalProgress(on: item)
         self._item = ViewState(initialValue: overlaid)
         self._selectedMediaSourceId = ViewState(initialValue: overlaid.MediaSources?.first?.Id)
@@ -216,6 +219,13 @@ struct MediaDetailView: View {
         }
         .onChange(of: showOnlineSubtitleSheet) { _, isVisible in
             onModalVisibilityChanged?(isVisible)
+        }
+        .onChange(of: dismissModalToken) { _, _ in
+            if showOnlineSubtitleSheet {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    showOnlineSubtitleSheet = false
+                }
+            }
         }
         .onReceive(emby.$localPlaybackSnapshots) { _ in
             self.item = emby.overlayLiveUserData(on: self.item)
@@ -1080,6 +1090,14 @@ struct MediaDetailView: View {
                                     episodeQueue: episodes
                                 ))
                             },
+                            onPlayFromStart: {
+                                onPlay(PlaybackLaunchRequest(
+                                    item: ep,
+                                    mediaSourceId: ep.MediaSources?.first?.Id,
+                                    startFromBeginning: true,
+                                    episodeQueue: episodes
+                                ))
+                            },
                             onTogglePlayed: {
                                 Task {
                                     let target = !emby.isEffectivelyPlayed(ep)
@@ -1343,6 +1361,25 @@ struct MediaDetailView: View {
             targetEpisodes = outcome.items
         }
         guard emby.isCurrent(stamp) else { return }
+        guard EmbyService.validateSeasonEpisodes(
+            targetEpisodes,
+            expectedSeriesId: seriesId,
+            expectedSeasonId: targetSeasonId,
+            requireExplicitSeasonId: false
+        ) else { return }
+        if let targetSeasonId, !targetSeasonId.isEmpty {
+            for ep in targetEpisodes where (ep.SeasonId ?? "").isEmpty {
+                guard let verified = await emby.fetchItemDetail(itemId: ep.Id),
+                      emby.isCurrent(stamp),
+                      EmbyService.validateSeasonEpisodes(
+                        [verified],
+                        expectedSeriesId: seriesId,
+                        expectedSeasonId: targetSeasonId,
+                        requireExplicitSeasonId: true
+                      ) else { return }
+            }
+        }
+        guard emby.isCurrent(stamp) else { return }
         let epIds = targetEpisodes.map(\.Id)
         _ = await emby.setSeasonPlayed(
             seasonId: targetSeasonId,
@@ -1377,6 +1414,7 @@ private struct EpisodeCardRow: View {
     @ObservedObject var emby: EmbyService
     let onOpenEpisodeDetail: () -> Void
     let onPlayDirect: () -> Void
+    var onPlayFromStart: (() -> Void)? = nil
     var onTogglePlayed: (() -> Void)? = nil
 
     @ViewState private var isHovered = false
@@ -1506,8 +1544,14 @@ private struct EpisodeCardRow: View {
         .onHover { isHovered = $0 }
         .animation(.easeOut(duration: 0.16), value: isHovered)
         .contextMenu {
+            let liveEp = emby.overlayLiveUserData(on: episode)
             Button(action: onPlayDirect) {
-                Label(!effectiveEpisodePlayed && episode.resumeSeconds > 15 ? "继续播放本集" : "立即播放本集", systemImage: "play.fill")
+                Label(!effectiveEpisodePlayed && liveEp.resumeSeconds > 15 ? "继续播放本集" : "立即播放本集", systemImage: "play.fill")
+            }
+            if let onPlayFromStart, !effectiveEpisodePlayed && liveEp.resumeSeconds > 15 {
+                Button(action: onPlayFromStart) {
+                    Label("从头播放本集", systemImage: "arrow.counterclockwise")
+                }
             }
             if !isCurrentViewing {
                 Button(action: onOpenEpisodeDetail) {

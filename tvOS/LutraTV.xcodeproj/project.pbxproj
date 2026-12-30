@@ -47,6 +47,7 @@
 		9B408149227B4F7B22F726D0 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 3905FC2E104899B871A29132 /* ZIPFoundation */; };
 		9FCC6AF5DEBA314FDB1C6A63 /* EmbyModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96E15EB5ED440826152F2FDB /* EmbyModels.swift */; };
 		B1FAF6B88DB38DA6E157634C /* StateAlias.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD7897951DF93C68AB6236D3 /* StateAlias.swift */; };
+		B4C9CFCCA62FD269A70EC5A0 /* OFL-NotoSansSC.txt in Resources */ = {isa = PBXBuildFile; fileRef = CED7381BF32154DFF722DE4A /* OFL-NotoSansSC.txt */; };
 		BA066CE1B69FAD5FDDF5B87F /* ImageCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04F39C8343129E44E2E4CFB0 /* ImageCache.swift */; };
 		BB04F5A5F730A1E0B835449C /* MediaPlayer.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7251508B2E0E2F0C6C1BD998 /* MediaPlayer.framework */; };
 		C9F51521C86615D83D7C76FE /* EmbyService+FranchiseDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = B23A20145F7AFF8AB9BC8422 /* EmbyService+FranchiseDiscovery.swift */; };
@@ -94,6 +95,7 @@
 		BC32D2D92E1181AB653F22C8 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		C815A957F65764DDF735C841 /* TVPlayerOverlays.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVPlayerOverlays.swift; sourceTree = "<group>"; };
 		C9328606D437EBC454CB03C0 /* PlayerSharedModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerSharedModels.swift; sourceTree = "<group>"; };
+		CED7381BF32154DFF722DE4A /* OFL-NotoSansSC.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "OFL-NotoSansSC.txt"; sourceTree = "<group>"; };
 		D59DB28DC49A971F9846A955 /* TVRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TVRootView.swift; sourceTree = "<group>"; };
 		DAA857F74435FDA9EE64CB0E /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
 		DEB49A3095BFF3C3C9B9F417 /* HomeSnapshotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeSnapshotStore.swift; sourceTree = "<group>"; };
@@ -197,6 +199,15 @@
 			path = Resources;
 			sourceTree = "<group>";
 		};
+		C984BEC23A6416FC23407B53 /* Licenses */ = {
+			isa = PBXGroup;
+			children = (
+				CED7381BF32154DFF722DE4A /* OFL-NotoSansSC.txt */,
+			);
+			name = Licenses;
+			path = Resources/Licenses;
+			sourceTree = "<group>";
+		};
 		D94D6557A8DA34711E06D946 /* Models */ = {
 			isa = PBXGroup;
 			children = (
@@ -236,6 +247,7 @@
 			isa = PBXGroup;
 			children = (
 				95630BFC636EB9E312AF14EC /* SubFonts */,
+				C984BEC23A6416FC23407B53 /* Licenses */,
 				8868F7A58A31A55B224873E3 /* Lutra */,
 				D94D6557A8DA34711E06D946 /* Models */,
 				DC84114623B92DA7AF77999E /* Player */,
@@ -314,6 +326,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				1A48D62FF9550FB7470C6890 /* Assets.xcassets in Resources */,
+				B4C9CFCCA62FD269A70EC5A0 /* OFL-NotoSansSC.txt in Resources */,
 				87A66DD753151873FD4DB40E /* SubFonts in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -372,14 +385,14 @@
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
 				CODE_SIGN_ENTITLEMENTS = LutraTV.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 19;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.3.3;
+				MARKETING_VERSION = 1.3.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.local.lutra.tv;
 				PRODUCT_NAME = LutraTV;
 				SDKROOT = appletvos;
@@ -516,14 +529,14 @@
 				ASSETCATALOG_COMPILER_LAUNCHIMAGE_NAME = LaunchImage;
 				CODE_SIGN_ENTITLEMENTS = LutraTV.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 18;
+				CURRENT_PROJECT_VERSION = 19;
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.3.3;
+				MARKETING_VERSION = 1.3.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.local.lutra.tv;
 				PRODUCT_NAME = LutraTV;
 				SDKROOT = appletvos;

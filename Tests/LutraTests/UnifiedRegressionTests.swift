@@ -547,3 +547,213 @@ final class UnifiedRegressionTests: XCTestCase {
         XCTAssertTrue(yml.contains("type: folder"))
     }
 }
+
+extension UnifiedRegressionTests {
+    func testReview133SeasonOwnershipOfFreshResponse() async throws {
+        let svc = try seedActiveService()
+        let series = try decodeItem(#"{"Id":"series","Type":"Series","Name":"Series"}"#)
+        let season = try decodeItem(#"{"Id":"s2","Type":"Season","Name":"S2"}"#)
+        let view = MediaDetailView(item: series, emby: svc, onPlay: { _ in }, onOpenItem: { _ in })
+        OrderedMockURLProtocol.reset { req in
+            let path = req.url!.path
+            let episodes = path.hasSuffix("/Episodes")
+            let code = episodes ? 200 : path.hasSuffix("/PlayedItems/s1e1") ? 204 : 500
+            let json = #"{"Items":[{"Id":"s1e1","Type":"Episode","SeasonId":"s1","SeriesId":"series","Name":"S1E1"}],"TotalRecordCount":1}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!, episodes ? Data(json.utf8) : Data())
+        }
+        await view.testAuditMarkOtherSeason(seriesId: "series", season: season)
+        let requests = OrderedMockURLProtocol.snapshotRecordedRequests()
+        XCTAssertTrue(requests.contains { $0.url?.query?.contains("SeasonId=s2") == true })
+        let wrongWrites = requests.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/PlayedItems/s1e1") == true }
+        XCTAssertEqual(wrongWrites.compactMap { $0.url?.path }, [], "Fresh response with wrong SeasonId must not produce cross-season POST")
+        XCTAssertFalse(svc.playedItemIds.contains("s1e1"))
+    }
+
+    func testReview133SeasonFallbackMustRespectLaterUnplayed() async throws {
+        let svc = try seedActiveService()
+        let entered = expectation(description: "Season call in flight")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let season = req.url!.path.hasSuffix("/PlayedItems/s")
+            if season {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: season ? 500 : 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let first = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [entered], timeout: 3)
+        let newer = await svc.setPlayed(itemId: "ep", played: false)
+        XCTAssertTrue(newer)
+        gate.signal()
+        _ = await first.value
+        let sequence = OrderedMockURLProtocol.snapshotRecordedRequests().filter { $0.url?.path.hasSuffix("/PlayedItems/ep") == true }.compactMap(\.httpMethod)
+        XCTAssertEqual(sequence, ["DELETE"], "An older fallback must not undo the successful newer unplayed action")
+        XCTAssertFalse(svc.playedItemIds.contains("ep"))
+    }
+
+    func testReview133CancelSeasonOnSameAccount() async throws {
+        let svc = try seedActiveService()
+        let entered = expectation(description: "Season call in flight")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            if req.url!.path.hasSuffix("/PlayedItems/s") {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let action = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [entered], timeout: 3)
+        action.cancel()
+        gate.signal()
+        let result = await action.value
+        XCTAssertFalse(result)
+        XCTAssertTrue(svc.playedItemIds.isEmpty, "Cancelled action still marked played: \(svc.playedItemIds.sorted())")
+    }
+
+    func testReview133SourceChoiceMustNotSilentlyChange() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie","Type":"Movie","Name":"Test","MediaSources":[{"Id":"A"},{"Id":"B"}]}"#)
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{"MediaSources":[{"Id":"A","Container":"mkv"}],"PlaySessionId":"session"}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let resolved = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "B", useUniversalEngine: true)
+        XCTAssertTrue(OrderedMockURLProtocol.snapshotRecordedRequests().contains { $0.url?.query?.contains("MediaSourceId=B") == true })
+        XCTAssertNotEqual(resolved?.mediaSource?.Id, "A", "Asked for B but resolver returned A without confirmation")
+    }
+}
+
+extension UnifiedRegressionTests {
+    // White-box wiring check. Reads the actual AVPlayer argument and replays the
+    // two production generation transitions. No AVPlayer, media or GUI required.
+    func testReview133MacAVGenerationPassedAtCallSite() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/Lutra/Views/Player/CinemaPlayerView.swift"), encoding: .utf8)
+        let lines = code.split(separator: "\n")
+        let call = try XCTUnwrap(lines.first { $0.contains("await startAVPlayer(resolved:") })
+        let expr = try XCTUnwrap(call.components(separatedBy: "sessionGeneration: ").last?.dropLast())
+        let life = PlayerSessionLifecycle()
+        let transition = try XCTUnwrap(life.beginTransition())
+        let active = life.beginSession(stamp: nil)
+        let values = ["sessionGen": transition, "activeGen": active]
+        let arg = try XCTUnwrap(values[String(expr)])
+        XCTAssertTrue(life.isCurrent(arg), "AVPlayer received generation \(arg), expected active generation \(active)")
+        XCTAssertFalse(code.contains("sessionGeneration: activeGen)\n            guard sessionLifecycle.isCurrent(sessionGen)"), "Update the post-call guard too")
+    }
+
+    func testReview133PlayedItemWithResidualProgress() throws {
+        let svc = try seedActiveService()
+        let original = try decodeItem(#"{"Id":"movie","Type":"Movie","Name":"Test","RunTimeTicks":72000000000,"UserData":{"Played":true,"IsFavorite":false,"PlaybackPositionTicks":18000000000}}"#)
+        let target = svc.overlayLiveUserData(on: original)
+        XCTAssertTrue(svc.isEffectivelyPlayed(target))
+        XCTAssertEqual(target.resumeSeconds, 0, "An already-watched item without an explicit resume choice must not carry a stale start position")
+    }
+
+    func testReview133TwoFailedFavoriteActions() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie","Type":"Movie","Name":"Test","UserData":{"IsFavorite":false}}"#)
+        let entered = expectation(description: "Favorite POST started")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            if req.httpMethod == "POST" {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let first = Task { await svc.setFavorite(itemId: item.Id, favorite: true, itemSnapshot: item) }
+        await fulfillment(of: [entered], timeout: 3)
+        let secondResult = await svc.setFavorite(itemId: item.Id, favorite: false, itemSnapshot: item)
+        gate.signal()
+        let firstResult = await first.value
+        XCTAssertFalse(firstResult)
+        XCTAssertFalse(secondResult)
+        XCTAssertFalse(svc.favoriteItemIds.contains(item.Id), "Both writes failed but the original non-favorite became a favorite")
+    }
+
+    // MARK: - v1.3.4 Additional Behavioral Regression Tests
+
+    func testFavoriteRaceFirstSucceedsAfterSecondFails() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie-race","Type":"Movie","Name":"Race","UserData":{"IsFavorite":false}}"#)
+        let entered = expectation(description: "Favorite POST started")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            if req.httpMethod == "POST" {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+                return (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let first = Task { await svc.setFavorite(itemId: item.Id, favorite: true, itemSnapshot: item) }
+        await fulfillment(of: [entered], timeout: 3)
+        let secondResult = await svc.setFavorite(itemId: item.Id, favorite: false, itemSnapshot: item)
+        XCTAssertFalse(secondResult)
+        XCTAssertFalse(svc.favoriteItemIds.contains(item.Id))
+        gate.signal()
+        let firstResult = await first.value
+        XCTAssertTrue(firstResult)
+        XCTAssertTrue(svc.favoriteItemIds.contains(item.Id), "Confirmed server favorite=true must reconcile local state after newer DELETE failed")
+    }
+
+    func testResolvePlaybackStreamPreservesAllMediaSourcesOnSingleSourceResponse() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"movie-multi","Type":"Movie","Name":"Multi","MediaSources":[{"Id":"A"},{"Id":"B"}]}"#)
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{"MediaSources":[{"Id":"B","Container":"mkv"}],"PlaySessionId":"session-b"}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let resolved = await svc.resolvePlaybackStream(for: item, preferredMediaSourceId: "B", useUniversalEngine: true)
+        XCTAssertEqual(resolved?.mediaSource?.Id, "B")
+        let ids = Set(resolved?.allMediaSources.map(\.Id) ?? [])
+        XCTAssertEqual(ids, Set(["A", "B"]), "Single-source PlaybackInfo must not drop other known MediaSources")
+    }
+
+    func testASSTrackDetectionWithURLQueryParameters() {
+        let track = MPVTrackItem(
+            id: 7,
+            type: "sub",
+            title: "External ZH",
+            lang: "chi",
+            codec: "",
+            externalFilename: "https://example.com/Videos/sub.ass?api_key=abc#frag",
+            isSelected: false,
+            isExternal: true
+        )
+        XCTAssertTrue(track.isASSTrack)
+    }
+
+    func testFetchLibraryPageResultDistinguishesFailureFromEmpty() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let failed = await svc.fetchLibraryPageResult(parentId: "lib-1")
+        XCTAssertFalse(failed.didSucceed)
+        XCTAssertTrue(failed.items.isEmpty)
+
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{"Items":[],"TotalRecordCount":0}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        let empty = await svc.fetchLibraryPageResult(parentId: "lib-1")
+        XCTAssertTrue(empty.didSucceed)
+        XCTAssertTrue(empty.items.isEmpty)
+        XCTAssertEqual(empty.total, 0)
+    }
+
+    func testTVOSLicenseAndFontBundledInProjectYml() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let licenseURL = repoRoot.appendingPathComponent("tvOS/Resources/Licenses/OFL-NotoSansSC.txt")
+        XCTAssertTrue(FileManager.default.isReadableFile(atPath: licenseURL.path))
+        let yml = try String(contentsOf: repoRoot.appendingPathComponent("tvOS/project.yml"), encoding: .utf8)
+        XCTAssertTrue(yml.contains("path: Resources/SubFonts"))
+        XCTAssertTrue(yml.contains("path: Resources/Licenses/OFL-NotoSansSC.txt"))
+    }
+}

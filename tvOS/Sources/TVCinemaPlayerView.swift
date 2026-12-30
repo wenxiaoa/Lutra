@@ -65,7 +65,18 @@ struct TVCinemaPlayerView: View {
     @State private var preResolveNextTask: Task<Void, Never>?
     @State private var preResolveGeneration: UInt64 = 0
     @State private var didAutoSkipIntroForItemId: String? = nil
+    @State private var playerToastMessage: String? = nil
+    @State private var playerToastTask: Task<Void, Never>? = nil
     @FocusState private var playerSurfaceFocused: Bool
+
+    private struct TVPlaybackStopRecord {
+        let item: EmbyItem
+        let mediaSourceId: String?
+        let playSessionId: String?
+        let positionSeconds: Double
+        let durationSeconds: Double
+        let stamp: SessionStamp?
+    }
 
     init(request: PlaybackLaunchRequest, emby: EmbyService, onDismiss: @escaping () -> Void) {
         self.request = request
@@ -104,10 +115,15 @@ struct TVCinemaPlayerView: View {
     }
 
     private var availableSources: [EmbyMediaSource] {
-        if let pbSources = activeStream?.allMediaSources, !pbSources.isEmpty {
-            return pbSources
+        var merged: [EmbyMediaSource] = []
+        var seen = Set<String>()
+        for src in (activeStream?.allMediaSources ?? []) where seen.insert(src.Id).inserted {
+            merged.append(src)
         }
-        return currentItem.MediaSources ?? []
+        for src in (currentItem.MediaSources ?? []) where seen.insert(src.Id).inserted {
+            merged.append(src)
+        }
+        return merged
     }
 
     private var nextEpisode: EmbyItem? {
@@ -311,18 +327,10 @@ struct TVCinemaPlayerView: View {
                                     revealOSDTemporarily(interactive: false)
                                 },
                                 onSelectMediaSource: { sourceId in
-                                    let preservedPos = PlayerSessionLifecycle.resolvedEngineSwitchPosition(
-                                        capturedCurrentPosition: effectiveCurrentTime,
-                                        fallbackResumeSeconds: currentItem.resumeSeconds,
-                                        startFromBeginning: false
-                                    )
                                     activeMenuSubpage = nil
                                     activeMenu = nil
-                                    scheduleTransition(
-                                        to: currentItem,
-                                        startSeconds: preservedPos,
-                                        targetMediaSourceId: sourceId
-                                    )
+                                    guard sourceId != (selectedMediaSourceId ?? activeStream?.mediaSource?.Id) else { return }
+                                    Task { await switchMediaSourceSafely(to: sourceId) }
                                 }
                             )
                             .padding(.trailing, 80)
@@ -331,6 +339,22 @@ struct TVCinemaPlayerView: View {
                     }
                     .transition(.scale(scale: 0.96, anchor: .bottomTrailing).combined(with: .opacity))
                 }
+            }
+
+            if let toast = playerToastMessage {
+                VStack {
+                    Text(toast)
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 14)
+                        .tvLiquidGlassCapsule(interactive: false)
+                        .padding(.top, 56)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             if isResolvingStream || isAutoReconnecting || (!useNativeAVKit && mpv.isBuffering && activePlaybackError == nil) {
@@ -472,7 +496,7 @@ struct TVCinemaPlayerView: View {
             guard !useNativeAVKit, err != nil, autoReconnectAttempts < 2, !isAutoReconnecting else { return }
             autoReconnectAttempts += 1
             isAutoReconnecting = true
-            let resumeAt = max(effectiveCurrentTime, sessionStartSeconds)
+            let resumeAt = effectiveCurrentTime > 1 ? effectiveCurrentTime : sessionStartSeconds
             let target = currentItem
             reconnectTask?.cancel()
             reconnectTask = Task {
@@ -542,7 +566,9 @@ struct TVCinemaPlayerView: View {
         }
         .task {
             UIApplication.shared.isIdleTimerDisabled = true
-            await startSession(for: request.item, startSeconds: request.startFromBeginning ? 0 : request.item.resumeSeconds)
+            let liveInitial = emby.overlayLiveUserData(on: request.item)
+            let initialStart = (request.startFromBeginning || emby.isEffectivelyPlayed(liveInitial)) ? 0 : liveInitial.resumeSeconds
+            await startSession(for: liveInitial, startSeconds: initialStart)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -552,12 +578,60 @@ struct TVCinemaPlayerView: View {
 
     // MARK: - Unified Stop / Start Session Transition
 
+    private func showPlayerToast(_ message: String) {
+        playerToastTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) {
+            playerToastMessage = message
+        }
+        playerToastTask = Task {
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.24)) {
+                playerToastMessage = nil
+            }
+        }
+    }
+
+    private func switchMediaSourceSafely(to sourceId: String) async {
+        let capturedStamp = emby.currentStamp()
+        let oldDuration = effectiveDuration
+        let currentPos = effectiveCurrentTime
+        let targetItem = currentItem
+        let candidate = await emby.resolvePlaybackStream(
+            for: targetItem,
+            preferredMediaSourceId: sourceId,
+            useUniversalEngine: !useNativeAVKit
+        )
+        guard capturedStamp == nil || emby.isCurrent(capturedStamp!) else { return }
+        guard let candidate, candidate.mediaSource?.Id == sourceId else {
+            showPlayerToast("所选片源不可用，已保持原版本")
+            revealOSDTemporarily(interactive: false)
+            return
+        }
+        let newDuration = candidate.mediaSource?.RunTimeTicks.map { Double($0) / 10_000_000.0 } ?? oldDuration
+        let posPolicy = MediaVersionSwitchPolicy.resolvePosition(
+            currentSeconds: currentPos,
+            oldDuration: oldDuration,
+            newDuration: newDuration
+        )
+        if let notice = posPolicy.noticeMessage {
+            showPlayerToast(notice)
+        }
+        scheduleTransition(
+            to: targetItem,
+            startSeconds: posPolicy.targetSeconds,
+            targetMediaSourceId: sourceId,
+            preResolvedOverride: candidate
+        )
+    }
+
     private func scheduleTransition(
         to targetItem: EmbyItem,
         startSeconds: Double,
         targetNativeAVKit: Bool? = nil,
         targetRenderBackend: TVMPVRenderBackend? = nil,
-        targetMediaSourceId: String? = nil
+        targetMediaSourceId: String? = nil,
+        preResolvedOverride: ResolvedPlaybackStream? = nil
     ) {
         transitionTask?.cancel()
         transitionTask = Task {
@@ -566,7 +640,8 @@ struct TVCinemaPlayerView: View {
                 startSeconds: startSeconds,
                 targetNativeAVKit: targetNativeAVKit,
                 targetRenderBackend: targetRenderBackend,
-                targetMediaSourceId: targetMediaSourceId
+                targetMediaSourceId: targetMediaSourceId,
+                preResolvedOverride: preResolvedOverride
             )
         }
     }
@@ -576,7 +651,8 @@ struct TVCinemaPlayerView: View {
         startSeconds: Double,
         targetNativeAVKit: Bool? = nil,
         targetRenderBackend: TVMPVRenderBackend? = nil,
-        targetMediaSourceId: String? = nil
+        targetMediaSourceId: String? = nil,
+        preResolvedOverride: ResolvedPlaybackStream? = nil
     ) async {
         countdownTask?.cancel()
         nextEpisodeCountdown = nil
@@ -585,7 +661,6 @@ struct TVCinemaPlayerView: View {
         preResolveNextTask?.cancel()
         preResolveNextTask = nil
         preResolveGeneration &+= 1
-        preResolvedNextCache = nil
         queueHydrateTask?.cancel()
 
         if scrubState.isActive {
@@ -594,14 +669,16 @@ struct TVCinemaPlayerView: View {
         }
 
         let capturedStamp = sessionLifecycle.sessionStamp
-        guard let transGen = sessionLifecycle.beginTransition() else { return }
+        guard sessionLifecycle.beginTransition() != nil else { return }
 
-        await reportStopForCurrentItem()
+        // Capture stop record synchronously and dispatch independently so rapid A->B->C switching never drops B's /Stopped.
+        if let stopRecord = captureStopRecordIfEligible() {
+            dispatchStopReport(stopRecord, refreshContinueWatching: false)
+        }
         guard !Task.isCancelled,
-              sessionLifecycle.isCurrent(transGen),
               capturedStamp == nil || emby.isCurrent(capturedStamp!) else { return }
 
-        mpv.shutdown()
+        mpv.shutdownAsync()
         mpv.clearError()
         NowPlayingManager.shared.deactivate()
         emby.activeSessionHook = nil
@@ -620,12 +697,17 @@ struct TVCinemaPlayerView: View {
             mpv.setRenderBackend(targetRenderBackend)
         }
 
-        await startSession(for: targetItem, startSeconds: startSeconds)
+        await startSession(for: targetItem, startSeconds: startSeconds, preResolvedOverride: preResolvedOverride)
     }
 
     // MARK: - Session Lifecycle
 
-    private func startSession(for targetItem: EmbyItem, startSeconds: Double, isReconnect: Bool = false) async {
+    private func startSession(
+        for targetItem: EmbyItem,
+        startSeconds: Double,
+        isReconnect: Bool = false,
+        preResolvedOverride: ResolvedPlaybackStream? = nil
+    ) async {
         let capturedStamp = emby.currentStamp()
         let sessionGen = sessionLifecycle.beginSession(stamp: capturedStamp)
         countdownTask?.cancel()
@@ -668,7 +750,10 @@ struct TVCinemaPlayerView: View {
         let preferredSource = selectedMediaSourceId ?? (targetItem.Id == request.item.Id ? request.mediaSourceId : nil)
         let useUniversal = !useNativeAVKit
         let resolved: ResolvedPlaybackStream?
-        if !isReconnect,
+        if let preResolvedOverride {
+            preResolvedNextCache = nil
+            resolved = preResolvedOverride
+        } else if !isReconnect,
            let cached = preResolvedNextCache,
            PlayerSessionLifecycle.canUsePreResolvedCache(
                cachedKey: cached.key,
@@ -702,6 +787,9 @@ struct TVCinemaPlayerView: View {
         activeStream = stream
         isResolvingStream = false
 
+        let seriesMem = SeriesPlaybackMemoryStore.shared.profile(for: targetItem.SeriesId, profileID: emby.activeProfileId)
+        let preferSubDisabled = (seriesMem?.isSubDisabled == true)
+
         var externalSubs: [ExternalServerSubtitle] = []
         if let ms = stream.mediaSource, let streams = ms.MediaStreams {
             for s in streams where s.Type == "Subtitle" && s.IsExternal == true {
@@ -714,7 +802,7 @@ struct TVCinemaPlayerView: View {
                             lang: s.Language ?? "chi",
                             url: subURL,
                             isLocalFile: false,
-                            autoSelect: isZh && externalSubs.isEmpty
+                            autoSelect: !preferSubDisabled && isZh && externalSubs.isEmpty
                         )
                     )
                 }
@@ -729,7 +817,7 @@ struct TVCinemaPlayerView: View {
                     lang: saved.langCode,
                     url: localURL,
                     isLocalFile: true,
-                    autoSelect: true
+                    autoSelect: !preferSubDisabled
                 )
             )
         }
@@ -742,24 +830,23 @@ struct TVCinemaPlayerView: View {
         )
 
         if useNativeAVKit {
-            mpv.shutdown()
+            mpv.shutdownAsync()
             NowPlayingManager.shared.deactivate()
         } else {
             mpv.onEOF = { handlePlaybackFinished() }
-            if let seriesMem = SeriesPlaybackMemoryStore.shared.profile(for: targetItem.SeriesId, profileID: emby.activeProfileId) {
-                if let spd = seriesMem.preferredSpeed, spd > 0.4 {
-                    mpv.playbackSpeed = spd
-                }
-                if let delay = seriesMem.subtitleDelaySeconds, abs(delay) > 0.01 {
-                    mpv.subtitleDelay = delay
-                }
-            }
+            let targetSpeed = (seriesMem?.preferredSpeed.flatMap { $0 > 0.4 ? $0 : nil }) ?? 1.0
+            let targetDelay = seriesMem?.subtitleDelaySeconds ?? 0.0
+            mpv.playbackSpeed = targetSpeed
+            mpv.subtitleDelay = targetDelay
             mpv.load(
                 url: stream.url,
                 headers: stream.headers,
                 proxyURL: stream.proxyURL,
                 startSeconds: safeStart,
-                externalSubtitles: externalSubs
+                externalSubtitles: externalSubs,
+                preferredAudioLang: seriesMem?.preferredAudioLang,
+                preferredSubLang: seriesMem?.preferredSubLang,
+                preferSubDisabled: preferSubDisabled
             )
 
             if PlayerSessionLifecycle.shouldUseCustomNowPlaying(isTVOS: true, isNativeAVKit: false) {
@@ -878,6 +965,7 @@ struct TVCinemaPlayerView: View {
                         playMethod: stream.playMethod,
                         stamp: capturedStamp
                     )
+                    guard !Task.isCancelled, sessionLifecycle.isCurrent(sessionGen) else { break }
                     if PlayerSessionLifecycle.shouldUseCustomNowPlaying(isTVOS: true, isNativeAVKit: useNativeAVKit) {
                         NowPlayingManager.shared.updateProgress(duration: dur, elapsed: pos, rate: mpv.playbackSpeed, isPlaying: effectiveIsPlaying)
                     }
@@ -926,50 +1014,54 @@ struct TVCinemaPlayerView: View {
         preResolveNextTask?.cancel()
         preResolveNextTask = nil
         preResolveGeneration &+= 1
+        playerToastTask?.cancel()
+        playerToastTask = nil
         queueHydrateTask?.cancel()
         preResolvedNextCache = nil
         trickplay.reset()
         NowPlayingManager.shared.deactivate()
         emby.activeSessionHook = nil
 
-        let finalPos = effectiveCurrentTime
-        let finalDur = effectiveDuration
-        let stoppedItem = currentItem
-        let stoppedStream = activeStream
-        let capturedStamp = sessionLifecycle.sessionStamp
-        let didStart = sessionLifecycle.consumeStopEligibility()
-
+        let stopRecord = captureStopRecordIfEligible()
         mpv.shutdown()
 
-        if finalPos > 2 {
-            emby.recordLocalPlaybackProgress(item: stoppedItem, seconds: finalPos, knownDuration: finalDur, stamp: capturedStamp)
-        }
-        if didStart {
-            Task {
-                await emby.reportPlaybackStopped(
-                    itemId: stoppedItem.Id,
-                    mediaSourceId: stoppedStream?.mediaSource?.Id,
-                    playSessionId: stoppedStream?.playSessionId,
-                    positionTicks: Int64(max(finalPos, 0) * 10_000_000),
-                    stamp: capturedStamp
-                )
-                await emby.refreshContinueWatchingAfterPlayback(stamp: capturedStamp)
-            }
+        if let stopRecord {
+            dispatchStopReport(stopRecord, refreshContinueWatching: true)
         }
     }
 
-    private func reportStopForCurrentItem() async {
-        guard sessionLifecycle.consumeStopEligibility() else { return }
+    private func captureStopRecordIfEligible() -> TVPlaybackStopRecord? {
+        guard sessionLifecycle.consumeStopEligibility() else { return nil }
         let pos = effectiveCurrentTime
+        let dur = effectiveDuration
         let capturedStamp = sessionLifecycle.sessionStamp
-        emby.recordLocalPlaybackProgress(item: currentItem, seconds: pos, knownDuration: effectiveDuration, stamp: capturedStamp)
-        await emby.reportPlaybackStopped(
-            itemId: currentItem.Id,
+        if pos > 2 {
+            emby.recordLocalPlaybackProgress(item: currentItem, seconds: pos, knownDuration: dur, stamp: capturedStamp)
+        }
+        return TVPlaybackStopRecord(
+            item: currentItem,
             mediaSourceId: activeStream?.mediaSource?.Id,
             playSessionId: activeStream?.playSessionId,
-            positionTicks: Int64(max(pos, 0) * 10_000_000),
+            positionSeconds: pos,
+            durationSeconds: dur,
             stamp: capturedStamp
         )
+    }
+
+    private func dispatchStopReport(_ record: TVPlaybackStopRecord, refreshContinueWatching: Bool) {
+        let embyRef = emby
+        Task { @MainActor in
+            await embyRef.reportPlaybackStopped(
+                itemId: record.item.Id,
+                mediaSourceId: record.mediaSourceId,
+                playSessionId: record.playSessionId,
+                positionTicks: Int64(max(record.positionSeconds, 0) * 10_000_000),
+                stamp: record.stamp
+            )
+            if refreshContinueWatching {
+                await embyRef.refreshContinueWatchingAfterPlayback(stamp: record.stamp)
+            }
+        }
     }
 
     private func revealOSDTemporarily(interactive: Bool) {

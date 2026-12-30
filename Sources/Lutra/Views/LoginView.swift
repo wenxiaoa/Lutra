@@ -118,7 +118,7 @@ struct LoginView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         labeledInput(
                             label: "服务器地址",
-                            placeholder: "例如 https://xxx.terminus.media 或 https://host:12345",
+                            placeholder: "例如 https://emby.example.com 或 http://host:8096",
                             text: $serverAddress
                         )
 
@@ -148,7 +148,7 @@ struct LoginView: View {
 
                         labeledInput(
                             label: "备注名称（可选）",
-                            placeholder: "例如 终点站 / Terminus+",
+                            placeholder: "例如 客厅影音库 / 主服务器",
                             text: $serverAlias
                         )
 

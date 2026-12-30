@@ -47,6 +47,9 @@ final class EmbyService: ObservableObject {
     var pendingViewportProbeIds: [String] = []
     var viewportProbeWorkerTask: Task<Void, Never>?
     var favoriteActionSequence: [String: UInt64] = [:]
+    var confirmedFavoriteBaseline: [String: (wasFavorite: Bool, wasExplicitUnfav: Bool, cachedItem: EmbyItem?)] = [:]
+    var inFlightFavoriteCount: [String: Int] = [:]
+    var latestFailedFavoriteSeq: [String: UInt64] = [:]
     var playedActionSequence: [String: UInt64] = [:]
     static let maxMovieDetailCacheCount = 120
     static let maxFranchiseCacheCount = 60
@@ -458,6 +461,9 @@ final class EmbyService: ObservableObject {
         inFlightUserDataProbeIds.removeAll()
         pendingViewportProbeIds.removeAll()
         favoriteActionSequence.removeAll()
+        confirmedFavoriteBaseline.removeAll()
+        inFlightFavoriteCount.removeAll()
+        latestFailedFavoriteSeq.removeAll()
         playedActionSequence.removeAll()
         clearMemoryCaches()
         loadKnownUserDataSets(for: profile.id)
@@ -578,6 +584,9 @@ final class EmbyService: ObservableObject {
         inFlightUserDataProbeIds = []
         pendingViewportProbeIds = []
         favoriteActionSequence = [:]
+        confirmedFavoriteBaseline = [:]
+        inFlightFavoriteCount = [:]
+        latestFailedFavoriteSeq = [:]
         playedActionSequence = [:]
         clearMemoryCaches()
         defaults.set(true, forKey: Self.explicitLogoutStorageKey)

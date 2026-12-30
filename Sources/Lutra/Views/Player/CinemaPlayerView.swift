@@ -87,10 +87,15 @@ struct CinemaPlayerView: View {
     private var item: EmbyItem { fullDetailItem ?? request.item }
 
     private var availableSources: [EmbyMediaSource] {
-        if let pbSources = resolvedStream?.allMediaSources, !pbSources.isEmpty {
-            return pbSources
+        var merged: [EmbyMediaSource] = []
+        var seen = Set<String>()
+        for src in (resolvedStream?.allMediaSources ?? []) where seen.insert(src.Id).inserted {
+            merged.append(src)
         }
-        return item.MediaSources ?? []
+        for src in (item.MediaSources ?? []) where seen.insert(src.Id).inserted {
+            merged.append(src)
+        }
+        return merged
     }
 
     private var isCurrentlyPlaying: Bool {
@@ -648,8 +653,8 @@ struct CinemaPlayerView: View {
                             onUserInteract: { wakeFullHUD() },
                             onToggleMiniPlayer: { toggleMiniPlayerMode() },
                             onSelectMediaSource: { newSourceId in
-                                selectedMediaSourceId = newSourceId
-                                Task { await prepareAndStartPlayback(preserveCurrentPosition: true) }
+                                guard newSourceId != (selectedMediaSourceId ?? resolvedStream?.mediaSource?.Id) else { return }
+                                Task { await switchMediaSourceSafely(to: newSourceId) }
                             },
                             onOpenOnlineSubtitleSearch: { openOnlineSubtitleDrawer() },
                             onPickLocalSubtitle: { pickLocalSubtitleFile() },
@@ -1018,13 +1023,53 @@ struct CinemaPlayerView: View {
 
     // MARK: - Stream Startup, Track Mapping & Cross-Episode Preference Inheritance
 
-    private func prepareAndStartPlayback(preserveCurrentPosition: Bool = false, forceStartFromBeginning: Bool = false) async {
+    private func switchMediaSourceSafely(to newSourceId: String) async {
+        let capturedStamp = emby.currentStamp()
+        let currentPos = activeCurrentTime
+        let oldDuration = activeDurationSeconds
+        let currentItemSnapshot = item
+        let candidate = await emby.resolvePlaybackStream(
+            for: currentItemSnapshot,
+            preferredMediaSourceId: newSourceId,
+            useUniversalEngine: !useAVPlayerMode,
+            audioStreamIndex: request.preferredAudioStreamIndex,
+            subtitleStreamIndex: request.preferredSubtitleStreamIndex
+        )
+        guard capturedStamp == nil || emby.isCurrent(capturedStamp!) else { return }
+        guard let candidate, candidate.mediaSource?.Id == newSourceId else {
+            triggerSubtitleLoadedToast("所选片源当前不可用，已保持原版本")
+            return
+        }
+        let newDuration = candidate.mediaSource?.RunTimeTicks.map { Double($0) / 10_000_000.0 } ?? oldDuration
+        let posPolicy = MediaVersionSwitchPolicy.resolvePosition(
+            currentSeconds: currentPos,
+            oldDuration: oldDuration,
+            newDuration: newDuration
+        )
+        selectedMediaSourceId = newSourceId
+        if let notice = posPolicy.noticeMessage {
+            triggerSubtitleLoadedToast(notice)
+        }
+        await prepareAndStartPlayback(
+            preserveCurrentPosition: true,
+            preResolvedOverride: candidate,
+            explicitStartSeconds: posPolicy.targetSeconds
+        )
+    }
+
+    private func prepareAndStartPlayback(
+        preserveCurrentPosition: Bool = false,
+        forceStartFromBeginning: Bool = false,
+        preResolvedOverride: ResolvedPlaybackStream? = nil,
+        explicitStartSeconds: Double? = nil
+    ) async {
         let previousDidStart = sessionLifecycle.consumeStopEligibility()
         let previousStamp = sessionLifecycle.sessionStamp
         let previousItemId = item.Id
         let previousMsId = resolvedStream?.mediaSource?.Id ?? selectedMediaSourceId
         let previousPsId = resolvedStream?.playSessionId
         let previousPos = activeCurrentTime
+        let previousDuration = activeDurationSeconds
 
         let capturedStamp = emby.currentStamp()
         guard let sessionGen = sessionLifecycle.beginTransition() else { return }
@@ -1070,9 +1115,15 @@ struct CinemaPlayerView: View {
         }
 
         let currentPos = activeCurrentTime
-        let resumeTarget: Double = {
+        let liveItem = emby.overlayLiveUserData(on: item)
+        let normalResumeTarget: Double = emby.isEffectivelyPlayed(liveItem) ? 0 : max(liveItem.resumeSeconds - 2.0, 0)
+        var switchPolicyNotice: String? = nil
+        let provisionalResumeTarget: Double = {
             if forceStartFromBeginning {
                 return 0
+            }
+            if let explicitStartSeconds {
+                return max(explicitStartSeconds, 0)
             }
             if preserveCurrentPosition && currentPos > 3 {
                 return currentPos
@@ -1080,12 +1131,13 @@ struct CinemaPlayerView: View {
             if request.startFromBeginning {
                 return 0
             }
-            return max(item.resumeSeconds - 2.0, 0)
+            return normalResumeTarget
         }()
 
         cleanupAVPlayer()
 
         let preStreamMatch: ResolvedPlaybackStream? = {
+            if let preResolvedOverride { return preResolvedOverride }
             guard !preserveCurrentPosition, !forceStartFromBeginning, let pre = request.preResolvedStream else { return nil }
             if selectedMediaSourceId == nil || selectedMediaSourceId == pre.mediaSource?.Id {
                 return pre
@@ -1113,6 +1165,23 @@ struct CinemaPlayerView: View {
             return
         }
 
+        let resumeTarget: Double
+        if preserveCurrentPosition && explicitStartSeconds == nil && !forceStartFromBeginning {
+            let newDuration = resolved.mediaSource?.RunTimeTicks.map { Double($0) / 10_000_000.0 } ?? previousDuration
+            let posPolicy = MediaVersionSwitchPolicy.resolvePosition(
+                currentSeconds: provisionalResumeTarget,
+                oldDuration: previousDuration,
+                newDuration: newDuration
+            )
+            resumeTarget = posPolicy.targetSeconds
+            switchPolicyNotice = posPolicy.noticeMessage
+        } else {
+            resumeTarget = provisionalResumeTarget
+        }
+        if let switchPolicyNotice {
+            triggerSubtitleLoadedToast(switchPolicyNotice)
+        }
+
         preResolveGeneration &+= 1
         self.preResolvedNextCache = nil
         self.inFlightPreResolveNextId = nil
@@ -1134,8 +1203,8 @@ struct CinemaPlayerView: View {
         if useAVPlayerMode {
             mpvController.playerError = nil
             mpvController.setPaused(true)
-            await startAVPlayer(resolved: resolved, resumeSeconds: resumeTarget, sessionGeneration: sessionGen)
-            guard sessionLifecycle.isCurrent(sessionGen) else { return }
+            await startAVPlayer(resolved: resolved, resumeSeconds: resumeTarget, sessionGeneration: activeGen)
+            guard sessionLifecycle.isCurrent(activeGen) else { return }
         } else {
             let activeSource = resolved.mediaSource
             let allStreams = activeSource?.MediaStreams ?? item.MediaStreams ?? []

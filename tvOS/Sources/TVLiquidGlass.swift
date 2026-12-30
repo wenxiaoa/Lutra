@@ -211,6 +211,7 @@ struct TVCardRowButtonStyle: ButtonStyle {
 
 struct TVShelfHeaderButtonStyle: ButtonStyle {
     @Environment(\.isFocused) private var isFocused
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -222,6 +223,7 @@ struct TVShelfHeaderButtonStyle: ButtonStyle {
                     .fill(isFocused ? Color.white : Color.clear)
             )
             .shadow(color: isFocused ? Color.black.opacity(0.28) : .clear, radius: 10, y: 4)
+            .opacity(isEnabled ? 1.0 : 0.42)
             .scaleEffect(isFocused ? (configuration.isPressed ? 0.97 : 1.03) : 1.0)
             .animation(.easeOut(duration: 0.14), value: isFocused)
             .animation(.easeOut(duration: 0.10), value: configuration.isPressed)

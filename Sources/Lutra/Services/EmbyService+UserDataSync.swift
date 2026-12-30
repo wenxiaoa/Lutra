@@ -72,17 +72,22 @@ extension EmbyService {
 
     func overlayLiveUserData(on item: EmbyItem) -> EmbyItem {
         var result = item
+        let hasFreshLocalSnap: Bool
         if let snap = localPlaybackSnapshots[item.Id],
            Date().timeIntervalSince(snap.updatedAt) <= 25 {
             result = result.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration)
+            hasFreshLocalSnap = true
+        } else {
+            hasFreshLocalSnap = false
         }
         let effPlayed = isEffectivelyPlayed(result)
         let effFav = isEffectivelyFavorite(result)
-        if result.UserData?.Played != effPlayed || result.UserData?.IsFavorite != effFav {
+        let hasResidualTicksWhilePlayed = effPlayed && !hasFreshLocalSnap && ((result.UserData?.PlaybackPositionTicks ?? 0) > 0)
+        if result.UserData?.Played != effPlayed || result.UserData?.IsFavorite != effFav || hasResidualTicksWhilePlayed {
             var ud = result.UserData ?? EmbyUserData()
             ud.Played = effPlayed
             ud.IsFavorite = effFav
-            if effPlayed {
+            if effPlayed && !hasFreshLocalSnap {
                 ud.PlaybackPositionTicks = 0
                 ud.PlayedPercentage = 100
             }
@@ -531,13 +536,31 @@ extension EmbyService {
 
         var failedIds = Set<String>()
         var succeededIds = Set<String>()
+        let wasCancelledAfterSeason: Bool
 
         if seasonEndpointSucceeded {
+            wasCancelledAfterSeason = false
             succeededIds = targetIdSet
+        } else if Task.isCancelled {
+            wasCancelledAfterSeason = true
+            failedIds.formUnion(episodeIds)
+            if let seasonId, !seasonId.isEmpty {
+                failedIds.insert(seasonId)
+            }
         } else {
-            for epId in episodeIds {
-                guard isCurrent(stamp), !Task.isCancelled else {
+            var cancelledDuringFallback = false
+            for (idx, epId) in episodeIds.enumerated() {
+                guard isCurrent(stamp) else {
                     return SeasonPlayedResult(totalRequested: episodeIds.count, succeededCount: succeededIds.count, failedEpisodeIds: episodeIds.filter { !succeededIds.contains($0) }, seasonEndpointSucceeded: false)
+                }
+                if Task.isCancelled {
+                    cancelledDuringFallback = true
+                    failedIds.formUnion(episodeIds[idx...])
+                    break
+                }
+                // Never send a stale fallback request for an episode already modified by a newer single-episode action.
+                guard let saved = rollbackById[epId], playedActionSequence[epId] == saved.actionSeq else {
+                    continue
                 }
                 guard let url = endpointURL("/Users/\(capturedUserId)/PlayedItems/\(epId)", baseOverride: capturedBase, prefixOverride: capturedPrefix) else {
                     failedIds.insert(epId)
@@ -557,9 +580,17 @@ extension EmbyService {
                 } else {
                     failedIds.insert(epId)
                 }
+                if Task.isCancelled {
+                    cancelledDuringFallback = true
+                    if idx + 1 < episodeIds.count {
+                        failedIds.formUnion(episodeIds[(idx + 1)...])
+                    }
+                    break
+                }
             }
+            wasCancelledAfterSeason = cancelledDuringFallback
             if let seasonId, !seasonId.isEmpty {
-                if !episodeIds.isEmpty && failedIds.isEmpty {
+                if !episodeIds.isEmpty && failedIds.isEmpty && !cancelledDuringFallback {
                     succeededIds.insert(seasonId)
                 } else {
                     failedIds.insert(seasonId)
@@ -603,7 +634,7 @@ extension EmbyService {
 
         let failedEpIds = episodeIds.filter { failedIds.contains($0) }
         let succeededEpCount = episodeIds.filter { succeededIds.contains($0) }.count
-        if !succeededIds.isEmpty {
+        if !succeededIds.isEmpty && !wasCancelledAfterSeason {
             Task { @MainActor [weak self] in
                 guard let self, self.isCurrent(stamp) else { return }
                 await self.refreshContinueWatchingAfterPlayback()
@@ -613,7 +644,7 @@ extension EmbyService {
             totalRequested: episodeIds.count,
             succeededCount: succeededEpCount,
             failedEpisodeIds: failedEpIds,
-            seasonEndpointSucceeded: seasonEndpointSucceeded
+            seasonEndpointSucceeded: seasonEndpointSucceeded && !wasCancelledAfterSeason
         )
     }
 
@@ -624,12 +655,17 @@ extension EmbyService {
         let capturedSession = self.session
         let capturedHeaders = self.standardHeaders
 
+        if (inFlightFavoriteCount[itemId] ?? 0) == 0 {
+            confirmedFavoriteBaseline[itemId] = (
+                wasFavorite: favoriteItemIds.contains(itemId),
+                wasExplicitUnfav: explicitlyUnfavoritedIds.contains(itemId),
+                cachedItem: cachedFavoriteItems.first(where: { $0.Id == itemId })
+            )
+        }
+        inFlightFavoriteCount[itemId] = (inFlightFavoriteCount[itemId] ?? 0) + 1
+
         let actionSeq = (favoriteActionSequence[itemId] ?? 0) &+ 1
         favoriteActionSequence[itemId] = actionSeq
-
-        let wasInFav = favoriteItemIds.contains(itemId)
-        let wasExplicitUnfav = explicitlyUnfavoritedIds.contains(itemId)
-        let removedCachedEntry = cachedFavoriteItems.first(where: { $0.Id == itemId })
 
         verifiedUserDataIds.insert(itemId)
         if favorite {
@@ -654,25 +690,68 @@ extension EmbyService {
         let result = try? await capturedSession.data(for: req)
         guard isCurrent(stamp) else { return false }
 
+        let remainingCount = max((inFlightFavoriteCount[itemId] ?? 1) - 1, 0)
+        inFlightFavoriteCount[itemId] = remainingCount
+        defer {
+            if (inFlightFavoriteCount[itemId] ?? 0) == 0 {
+                inFlightFavoriteCount.removeValue(forKey: itemId)
+                confirmedFavoriteBaseline.removeValue(forKey: itemId)
+                latestFailedFavoriteSeq.removeValue(forKey: itemId)
+            }
+        }
+
         guard let (_, res) = result,
               let http = res as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            // Only roll back if no newer toggle has been issued for this exact itemId.
-            guard favoriteActionSequence[itemId] == actionSeq else { return false }
-            if wasInFav {
+              (200...299).contains(http.statusCode),
+              !Task.isCancelled else {
+            latestFailedFavoriteSeq[itemId] = max(latestFailedFavoriteSeq[itemId] ?? 0, actionSeq)
+            // Roll back to the confirmed server baseline (never an unconfirmed intermediate optimistic state).
+            guard favoriteActionSequence[itemId] == actionSeq,
+                  let baseline = confirmedFavoriteBaseline[itemId] else { return false }
+            if baseline.wasFavorite {
                 favoriteItemIds.insert(itemId)
-                if let restored = removedCachedEntry, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
+                if let restored = baseline.cachedItem, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
                     cachedFavoriteItems.insert(overlayLiveUserData(on: restored), at: 0)
                 }
             } else {
                 favoriteItemIds.remove(itemId)
                 cachedFavoriteItems.removeAll { $0.Id == itemId }
             }
-            if wasExplicitUnfav { explicitlyUnfavoritedIds.insert(itemId) } else { explicitlyUnfavoritedIds.remove(itemId) }
+            if baseline.wasExplicitUnfav {
+                explicitlyUnfavoritedIds.insert(itemId)
+            } else {
+                explicitlyUnfavoritedIds.remove(itemId)
+            }
             persistKnownUserDataSets()
-            propagateUserDataIntoLoadedCollections(for: [itemId], forcedFavoriteOverrides: [itemId: wasInFav])
+            propagateUserDataIntoLoadedCollections(for: [itemId], forcedFavoriteOverrides: [itemId: baseline.wasFavorite])
             favoritesRevision &+= 1
             return false
+        }
+
+        let confirmedCached = favorite ? (itemSnapshot ?? cachedFavoriteItems.first(where: { $0.Id == itemId })) : nil
+        confirmedFavoriteBaseline[itemId] = (
+            wasFavorite: favorite,
+            wasExplicitUnfav: !favorite,
+            cachedItem: confirmedCached
+        )
+
+        // If a newer toggle already failed while this older call succeeded on the server, reconcile local state to confirmed server state.
+        let latestFailed = latestFailedFavoriteSeq[itemId]
+        if favoriteActionSequence[itemId] == actionSeq || (latestFailed != nil && favoriteActionSequence[itemId] == latestFailed) {
+            if favorite {
+                explicitlyUnfavoritedIds.remove(itemId)
+                favoriteItemIds.insert(itemId)
+                if let confirmedCached, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
+                    cachedFavoriteItems.insert(overlayLiveUserData(on: confirmedCached), at: 0)
+                }
+            } else {
+                favoriteItemIds.remove(itemId)
+                explicitlyUnfavoritedIds.insert(itemId)
+                cachedFavoriteItems.removeAll { $0.Id == itemId }
+            }
+            persistKnownUserDataSets()
+            propagateUserDataIntoLoadedCollections(for: [itemId], forcedFavoriteOverrides: [itemId: favorite])
+            favoritesRevision &+= 1
         }
         return true
     }

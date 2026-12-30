@@ -125,6 +125,7 @@ final class TVMPVMetalHostView: UIView {
 
 private enum TVMPVCoreEvent: Sendable {
     case fileLoaded
+    case nativeFontReady(Bool)
     case firstFrameReady
     case eofReached
     case error(String)
@@ -213,6 +214,9 @@ private final class TVMPVCore: @unchecked Sendable {
         let subFontsDir: String?
         let subFontFamily: String
         let externalSubtitles: [ExternalServerSubtitle]
+        let preferredAudioLang: String?
+        let preferredSubLang: String?
+        let preferSubDisabled: Bool
     }
 
     func startAndLoad(_ config: LoadConfig) {
@@ -232,7 +236,18 @@ private final class TVMPVCore: @unchecked Sendable {
             self.cachedPrimaries = ""
             self.cachedSubPlain = ""
             self.cachedSubAss = ""
-            self.pendingExternalSubtitles = config.externalSubtitles
+            self.pendingExternalSubtitles = config.preferSubDisabled
+                ? config.externalSubtitles.map {
+                    ExternalServerSubtitle(
+                        id: $0.id,
+                        url: $0.url,
+                        title: $0.title,
+                        lang: $0.lang,
+                        isLocalFile: $0.isLocalFile,
+                        autoSelect: false
+                    )
+                }
+                : config.externalSubtitles
 
             guard let handle = mpv_create() else {
                 self.emit(.error("无法创建 Libmpv 实例"))
@@ -279,19 +294,29 @@ private final class TVMPVCore: @unchecked Sendable {
             // Subtitle rendering with bundled non-HVF CJK font (Noto Sans SC Medium):
             // Avoids tvOS HVF PingFang.ttc tofu boxes in libass/FreeType while preserving full ASS styling!
             mpv_set_option_string(handle, "embeddedfonts", "yes")
+            var nativeFontConfigured = false
             if let fontsDir = config.subFontsDir, !fontsDir.isEmpty {
-                mpv_set_option_string(handle, "sub-font-provider", "none")
-                mpv_set_option_string(handle, "sub-fonts-dir", fontsDir)
-                mpv_set_option_string(handle, "sub-font", config.subFontFamily)
+                let s1 = mpv_set_option_string(handle, "sub-font-provider", "none")
+                let s2 = mpv_set_option_string(handle, "sub-fonts-dir", fontsDir)
+                let s3 = mpv_set_option_string(handle, "sub-font", config.subFontFamily)
+                nativeFontConfigured = (s1 >= 0 && s2 >= 0 && s3 >= 0)
             }
+            self.emit(.nativeFontReady(nativeFontConfigured))
             mpv_set_option_string(handle, "sub-ass-override", "scale")
             mpv_set_option_string(handle, "sub-scale", String(format: "%.2f", config.subtitleScale))
             mpv_set_option_string(handle, "sub-pos", "100")
-            mpv_set_option_string(handle, "sub-auto", "fuzzy")
+            mpv_set_option_string(handle, "sub-auto", config.preferSubDisabled ? "no" : "fuzzy")
             mpv_set_option_string(handle, "sub-codepage", "auto")
             mpv_set_option_string(handle, "sub-visibility", "no")
-            mpv_set_option_string(handle, "slang", "zh,chi,zho,chs,zh-Hans,zh-CN,en,eng")
-            mpv_set_option_string(handle, "alang", "zh,chi,zho,en,eng,jpn,ja")
+            if config.preferSubDisabled {
+                mpv_set_option_string(handle, "sid", "no")
+            }
+            let baseSlang = ["zh", "chi", "zho", "chs", "zh-Hans", "zh-CN", "en", "eng"]
+            let orderedSlang = Self.mergedLanguageOrder(preferred: config.preferredSubLang, defaults: baseSlang)
+            mpv_set_option_string(handle, "slang", orderedSlang)
+            let baseAlang = ["zh", "chi", "zho", "en", "eng", "jpn", "ja"]
+            let orderedAlang = Self.mergedLanguageOrder(preferred: config.preferredAudioLang, defaults: baseAlang)
+            mpv_set_option_string(handle, "alang", orderedAlang)
 
             // Audio output on tvOS: avfoundation with audiounit fallback
             mpv_set_option_string(handle, "ao", "avfoundation,audiounit")
@@ -361,6 +386,19 @@ private final class TVMPVCore: @unchecked Sendable {
             self.runCommandOnQueue(handle, ["loadfile", config.url.absoluteString, "replace"])
             self.setFlagPropertyOnQueue(handle, "pause", false)
         }
+    }
+
+    private static func mergedLanguageOrder(preferred: String?, defaults: [String]) -> String {
+        var result: [String] = []
+        var seen = Set<String>()
+        if let pref = preferred?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+            result.append(pref)
+            seen.insert(pref.lowercased())
+        }
+        for code in defaults where seen.insert(code.lowercased()).inserted {
+            result.append(code)
+        }
+        return result.joined(separator: ",")
     }
 
     func setPaused(_ paused: Bool) {
@@ -837,6 +875,9 @@ final class TVMPVPlayerController: ObservableObject {
         let proxyURL: String?
         let startSeconds: Double
         let externalSubtitles: [ExternalServerSubtitle]
+        let preferredAudioLang: String?
+        let preferredSubLang: String?
+        let preferSubDisabled: Bool
     }
 
     private let core = TVMPVCore()
@@ -849,6 +890,7 @@ final class TVMPVPlayerController: ObservableObject {
     private var latestRawSubPlain: String = ""
     private var latestRawSubAss: String = ""
     private var latestHwdec: String = ""
+    private var nativeASSFontReady: Bool = false
     private var isTelemetryVisible: Bool = true
 
     init() {
@@ -883,7 +925,10 @@ final class TVMPVPlayerController: ObservableObject {
         headers: [String: String],
         proxyURL: String?,
         startSeconds: Double,
-        externalSubtitles: [ExternalServerSubtitle]
+        externalSubtitles: [ExternalServerSubtitle],
+        preferredAudioLang: String? = nil,
+        preferredSubLang: String? = nil,
+        preferSubDisabled: Bool = false
     ) {
         activeGeneration &+= 1
         errorMessage = nil
@@ -892,12 +937,19 @@ final class TVMPVPlayerController: ObservableObject {
         isPlaying = false
         isSoftwareDecode = false
         latestHwdec = ""
+        nativeASSFontReady = false
+        audioTracks = []
+        subtitleTracks = []
+        selectedSubtitleId = 0
+        chapters = []
+        videoInfoSummary = ""
         let startPos = max(startSeconds, 0)
         latestSilentTimePos = startPos
         latestSilentCachedUntil = startPos
         latestSilentCacheSpeed = 0
         videoSpecBadges = []
         timeline.currentTime = startPos
+        timeline.duration = 0
         timeline.cachedUntilTime = startPos
         timeline.cacheSpeedBytesPerSec = 0
         timeline.droppedFrames = 0
@@ -913,7 +965,10 @@ final class TVMPVPlayerController: ObservableObject {
             headers: headers,
             proxyURL: proxyURL,
             startSeconds: startSeconds,
-            externalSubtitles: externalSubtitles
+            externalSubtitles: externalSubtitles,
+            preferredAudioLang: preferredAudioLang,
+            preferredSubLang: preferredSubLang,
+            preferSubDisabled: preferSubDisabled
         )
 
         guard let hostView else {
@@ -927,8 +982,11 @@ final class TVMPVPlayerController: ObservableObject {
     static let bundledSubtitleFontFamily = "Noto Sans SC Medium"
 
     static func bundledSubtitleFontsDirectory() -> String? {
-        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("SubFonts", isDirectory: true),
-              FileManager.default.fileExists(atPath: dir.path) else {
+        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("SubFonts", isDirectory: true) else {
+            return nil
+        }
+        let fontFile = dir.appendingPathComponent("NotoSansSC-Medium.otf")
+        guard FileManager.default.isReadableFile(atPath: fontFile.path) else {
             return nil
         }
         return dir.path
@@ -949,7 +1007,10 @@ final class TVMPVPlayerController: ObservableObject {
             subtitleScale: subtitleScale,
             subFontsDir: Self.bundledSubtitleFontsDirectory(),
             subFontFamily: Self.bundledSubtitleFontFamily,
-            externalSubtitles: req.externalSubtitles
+            externalSubtitles: req.externalSubtitles,
+            preferredAudioLang: req.preferredAudioLang,
+            preferredSubLang: req.preferredSubLang,
+            preferSubDisabled: req.preferSubDisabled
         )
         core.startAndLoad(config)
     }
@@ -957,6 +1018,9 @@ final class TVMPVPlayerController: ObservableObject {
     private func handleCoreEvent(_ event: TVMPVCoreEvent, generation: UInt64) {
         guard generation == activeGeneration else { return }
         switch event {
+        case .nativeFontReady(let ready):
+            nativeASSFontReady = ready
+            syncSubtitleRenderPipeline()
         case .fileLoaded:
             isReady = true
             isBuffering = false
@@ -1053,7 +1117,7 @@ final class TVMPVPlayerController: ObservableObject {
         let shouldUseNative: Bool = {
             guard let activeTrack else { return false }
             if activeTrack.isGraphicalBitmap { return true }
-            if activeTrack.isASSTrack && assRenderMode == .nativeEffects && Self.bundledSubtitleFontsDirectory() != nil {
+            if activeTrack.isASSTrack && assRenderMode == .nativeEffects && nativeASSFontReady {
                 return true
             }
             return false
@@ -1086,6 +1150,19 @@ final class TVMPVPlayerController: ObservableObject {
 
     func togglePlayPause() {
         setPaused(isPlaying)
+    }
+
+    private static func mergedLanguageOrder(preferred: String?, defaults: [String]) -> String {
+        var result: [String] = []
+        var seen = Set<String>()
+        if let pref = preferred?.trimmingCharacters(in: .whitespacesAndNewlines), !pref.isEmpty {
+            result.append(pref)
+            seen.insert(pref.lowercased())
+        }
+        for code in defaults where seen.insert(code.lowercased()).inserted {
+            result.append(code)
+        }
+        return result.joined(separator: ",")
     }
 
     func setPaused(_ paused: Bool) {
@@ -1186,6 +1263,17 @@ final class TVMPVPlayerController: ObservableObject {
 
     func clearError() {
         errorMessage = nil
+    }
+
+    func shutdownAsync() {
+        activeGeneration &+= 1
+        pendingLoad = nil
+        onEOF = nil
+        errorMessage = nil
+        hostView?.resetDisplayCriteria()
+        core.shutdown(waitTimeout: 0)
+        isPlaying = false
+        isReady = false
     }
 
     func shutdown() {

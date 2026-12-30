@@ -965,12 +965,6 @@ final class MPVPlayerController: ObservableObject {
         }
     }
 
-    func setSubtitleIdleLift(_ liftPt: Double) {
-        let clamped = min(max(liftPt, 0), 60)
-        subtitleExtraLiftPt = clamped
-        UserDefaults.standard.set(clamped, forKey: "emby_sub_idle_lift_pt")
-    }
-
     func togglePlayPause() {
         setPaused(isPlaying)
     }

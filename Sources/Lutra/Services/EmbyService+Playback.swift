@@ -54,14 +54,31 @@ extension EmbyService {
         }
         guard isCurrent(stamp) else { return nil }
 
-        let candidates = pbResponse?.MediaSources ?? item.MediaSources ?? []
-        let chosenSource: EmbyMediaSource? = {
-            if let wanted = preferredMediaSourceId,
-               let match = candidates.first(where: { $0.Id == wanted }) {
-                return match
+        let responseSources = pbResponse?.MediaSources ?? []
+        let itemSources = item.MediaSources ?? []
+        var mergedSources: [EmbyMediaSource] = []
+        var seenSourceIds = Set<String>()
+        for src in responseSources where seenSourceIds.insert(src.Id).inserted {
+            mergedSources.append(src)
+        }
+        for src in itemSources where seenSourceIds.insert(src.Id).inserted {
+            mergedSources.append(src)
+        }
+        let authoritativeSources = responseSources.isEmpty ? itemSources : responseSources
+        let chosenSource: EmbyMediaSource?
+        if let wanted = preferredMediaSourceId, !wanted.isEmpty {
+            if let exact = authoritativeSources.first(where: { $0.Id == wanted }) {
+                chosenSource = exact
+            } else if !responseSources.isEmpty {
+                // Explicit source choice was not honored by PlaybackInfo — never silently play a different version.
+                return nil
+            } else {
+                chosenSource = nil
             }
-            return candidates.first
-        }()
+        } else {
+            chosenSource = authoritativeSources.first
+        }
+        let candidates = mergedSources
 
         // Priority 1: DirectStreamUrl returned by PlaybackInfo (Terminus & Emby 302 Direct Play / Direct Stream)
         if let dsPath = chosenSource?.DirectStreamUrl, !dsPath.isEmpty,

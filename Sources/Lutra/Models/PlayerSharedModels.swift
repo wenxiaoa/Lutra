@@ -256,7 +256,8 @@ struct MPVTrackItem: Identifiable, Hashable {
     var isASSTrack: Bool {
         let c = codec.lowercased()
         if c == "ass" || c == "ssa" { return true }
-        let ext = (externalFilename as NSString).pathExtension.lowercased()
+        let cleanPath = externalFilename.components(separatedBy: CharacterSet(charactersIn: "?#")).first ?? externalFilename
+        let ext = (cleanPath as NSString).pathExtension.lowercased()
         if ext == "ass" || ext == "ssa" { return true }
         let upperTitle = title.uppercased()
         return upperTitle.contains("(ASS)") || upperTitle.contains("(SSA)")

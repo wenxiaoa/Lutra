@@ -427,12 +427,15 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: MenuHitNSView, context: Context) {
+        let wasEnabled = nsView.isEnabled
         nsView.toolTip = tooltip.isEmpty ? nil : tooltip
         nsView.direction = direction
         nsView.isEnabled = isEnabled
         nsView.onHoverChanged = onHoverChanged
         nsView.buildMenu = buildMenu
-        nsView.updateTrackingAreas()
+        if wasEnabled && !isEnabled {
+            nsView.resetHoverState()
+        }
     }
 
     final class MenuHitNSView: NSView {
@@ -442,7 +445,39 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
         var buildMenu: ((AppKitMenuBuilder) -> Void)?
         private var retainedDispatcher: AppKitMenuActionDispatcher?
         private var hoverTrackingArea: NSTrackingArea?
+        private var windowResignObserver: NSObjectProtocol?
         private var isPointerInside = false
+
+        deinit {
+            if let obs = windowResignObserver {
+                NotificationCenter.default.removeObserver(obs)
+            }
+        }
+
+        func resetHoverState() {
+            if isPointerInside {
+                isPointerInside = false
+                onHoverChanged?(false)
+            }
+            NSCursor.arrow.set()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let obs = windowResignObserver {
+                NotificationCenter.default.removeObserver(obs)
+                windowResignObserver = nil
+            }
+            if let win = window {
+                windowResignObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didResignKeyNotification,
+                    object: win,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.resetHoverState()
+                }
+            }
+        }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -474,10 +509,8 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
         }
 
         override func viewWillMove(toWindow newWindow: NSWindow?) {
-            if newWindow == nil && isPointerInside {
-                isPointerInside = false
-                NSCursor.arrow.set()
-                onHoverChanged?(false)
+            if newWindow == nil {
+                resetHoverState()
             }
             super.viewWillMove(toWindow: newWindow)
         }
@@ -504,6 +537,14 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
             }()
             builder.menu.popUp(positioning: nil, at: anchor, in: self)
             self.retainedDispatcher = nil
+            if let win = self.window {
+                let loc = convert(win.mouseLocationOutsideOfEventStream, from: nil)
+                if !isEnabled || !bounds.contains(loc) {
+                    resetHoverState()
+                }
+            } else {
+                resetHoverState()
+            }
         }
     }
 }

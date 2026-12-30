@@ -812,11 +812,50 @@ struct TVPlayerFloatingMenuCard: View {
         }
     }
 
+    private func validFocusKeys(for targetSubpage: TVPlayerMenuSubpage?) -> Set<String> {
+        var keys = Set<String>()
+        if let targetSubpage {
+            keys.insert("subpage-back")
+            switch targetSubpage {
+            case .subtitleSettings:
+                for p in SubtitleSizePreset.allCases { keys.insert("sub-size-\(p.rawValue)") }
+                for m in ASSRenderMode.allCases { keys.insert("sub-style-\(m.id)") }
+            case .chapters:
+                for ch in chapters { keys.insert("chapter-\(ch.id)") }
+            case .audioTracks:
+                for t in mpv.audioTracks { keys.insert("audio-\(t.id)") }
+            case .mediaSources:
+                for s in availableSources { keys.insert("source-\(s.Id)") }
+            }
+            return keys
+        }
+        switch menu {
+        case .episodes:
+            for ep in episodeQueue { keys.insert("ep-\(ep.Id)") }
+        case .speed:
+            for spd in speeds { keys.insert("speed-\(spd)") }
+        case .subtitles:
+            keys.insert("sub-off")
+            for t in mpv.subtitleTracks { keys.insert("sub-\(t.id)") }
+            keys.insert("root-sub-online")
+            keys.insert("root-sub-settings")
+        case .more:
+            if mpv.audioTracks.count > 1 { keys.insert("root-more-audio") }
+            if availableSources.count > 1 { keys.insert("root-more-sources") }
+            if !chapters.isEmpty { keys.insert("root-more-chapters") }
+            keys.insert("root-more-aspect")
+            keys.insert("root-more-stats")
+        }
+        return keys
+    }
+
     private func preferredFocusKey(for targetSubpage: TVPlayerMenuSubpage?) -> String {
+        let valid = validFocusKeys(for: targetSubpage)
         if let targetSubpage {
             switch targetSubpage {
             case .subtitleSettings:
-                return "sub-size-\(currentSubtitleSizePreset.rawValue)"
+                let key = "sub-size-\(currentSubtitleSizePreset.rawValue)"
+                return valid.contains(key) ? key : "subpage-back"
             case .chapters:
                 if let first = chapters.first {
                     return "chapter-\(first.id)"
@@ -831,7 +870,7 @@ struct TVPlayerFloatingMenuCard: View {
                 }
                 return "subpage-back"
             case .mediaSources:
-                if let activeId = selectedMediaSourceId {
+                if let activeId = selectedMediaSourceId, valid.contains("source-\(activeId)") {
                     return "source-\(activeId)"
                 }
                 if let first = availableSources.first {
@@ -841,13 +880,16 @@ struct TVPlayerFloatingMenuCard: View {
             }
         }
 
-        if let returnFocusKey {
+        if let returnFocusKey, valid.contains(returnFocusKey) {
             return returnFocusKey
         }
 
         switch menu {
         case .episodes:
-            return "ep-\(currentItem.Id)"
+            let cur = "ep-\(currentItem.Id)"
+            if valid.contains(cur) { return cur }
+            if let first = episodeQueue.first { return "ep-\(first.Id)" }
+            return cur
         case .speed:
             if let matched = speeds.first(where: { abs(mpv.playbackSpeed - $0) < 0.02 }) {
                 return "speed-\(matched)"
@@ -903,6 +945,12 @@ struct TVPlayerFloatingMenuCard: View {
         .onChange(of: subpage) { _, next in
             DispatchQueue.main.async {
                 focusedKey = preferredFocusKey(for: next)
+            }
+        }
+        .onChange(of: menu) { _, _ in
+            returnFocusKey = nil
+            DispatchQueue.main.async {
+                focusedKey = preferredFocusKey(for: subpage)
             }
         }
         .animation(.easeInOut(duration: 0.16), value: subpage)
@@ -1239,6 +1287,11 @@ struct TVPlayerFloatingMenuCard: View {
                 ForEach(mpv.audioTracks) { track in
                     menuCheckRow(title: track.displayLabel, isSelected: track.isSelected) {
                         mpv.selectAudioTrack(id: track.id)
+                        SeriesPlaybackMemoryStore.shared.update(for: currentItem.SeriesId, profileID: profileID) {
+                            if !track.lang.isEmpty {
+                                $0.preferredAudioLang = track.lang
+                            }
+                        }
                     }
                     .focused($focusedKey, equals: "audio-\(track.id)")
                 }

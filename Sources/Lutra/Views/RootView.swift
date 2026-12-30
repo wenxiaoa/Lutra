@@ -13,6 +13,7 @@ struct RootView: View {
     @ViewState private var showAddServerSheet: Bool = false
     @ViewState private var isWindowFullscreen: Bool = false
     @ViewState private var isDetailModalActive: Bool = false
+    @ViewState private var detailModalDismissToken: UInt64 = 0
     @ViewState private var didPerformColdLaunchSync: Bool = false
     @ViewState private var mouseBackMonitor: Any? = nil
     private let maxDetailStackDepth = 8
@@ -168,7 +169,10 @@ struct RootView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .embyNavigateBack)) { _ in
-            if activePlayback == nil && emby.isLoggedIn && canNavigateBack && !isDetailModalActive {
+            guard activePlayback == nil && emby.isLoggedIn else { return }
+            if isDetailModalActive {
+                detailModalDismissToken &+= 1
+            } else if canNavigateBack {
                 navigateBackOneLevel()
             }
         }
@@ -353,7 +357,8 @@ struct RootView: View {
                 },
                 onModalVisibilityChanged: { visible in
                     isDetailModalActive = visible
-                }
+                },
+                dismissModalToken: detailModalDismissToken
             )
             .id("detail-\(detailItem.Id)")
 
@@ -405,9 +410,15 @@ struct RootView: View {
         guard mouseBackMonitor == nil else { return }
         mouseBackMonitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseUp) { event in
             // Button 3 = standard hardware Mouse Back side button on macOS
-            if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn && canNavigateBack && !isDetailModalActive {
-                navigateBackOneLevel()
-                return nil
+            if event.buttonNumber == 3 && activePlayback == nil && emby.isLoggedIn {
+                if isDetailModalActive {
+                    detailModalDismissToken &+= 1
+                    return nil
+                }
+                if canNavigateBack {
+                    navigateBackOneLevel()
+                    return nil
+                }
             }
             return event
         }

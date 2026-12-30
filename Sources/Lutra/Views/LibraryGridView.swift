@@ -63,6 +63,7 @@ struct LibraryGridView: View {
     @ViewState private var sortOption: LibrarySortOption = .latest
     @ViewState private var isLoading = false
     @ViewState private var isLoadingMore = false
+    @ViewState private var loadError: String? = nil
     @ViewState private var queryGeneration: UInt64 = 0
     @ViewState private var nextPageTask: Task<Void, Never>? = nil
     @ViewState private var hoveredWatchedFilter: WatchedStatusFilter? = nil
@@ -216,6 +217,26 @@ struct LibraryGridView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 120)
+                } else if let loadError, items.isEmpty {
+                    VStack(spacing: 14) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.system(size: 40))
+                            .foregroundStyle(.white.opacity(0.45))
+                        Text(loadError)
+                            .font(.headline)
+                            .foregroundStyle(.white.opacity(0.76))
+                        Button("重试") {
+                            Task { await reloadFromScratch() }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 9)
+                        .background(Color.white, in: Capsule())
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 120)
                 } else if items.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: isFavoriteOnly ? "heart.slash" : "film.stack")
@@ -299,7 +320,8 @@ struct LibraryGridView: View {
         let gen = queryGeneration
         isLoadingMore = false
         isLoading = true
-        let result = await emby.fetchLibraryPage(
+        loadError = nil
+        let result = await emby.fetchLibraryPageResult(
             parentId: parentId,
             includeItemTypes: includeItemTypes,
             personId: personId,
@@ -312,8 +334,13 @@ struct LibraryGridView: View {
             limit: pageSize
         )
         guard !Task.isCancelled, queryGeneration == gen else { return }
-        self.items = result.items
-        self.totalCount = result.total
+        if result.didSucceed {
+            self.items = result.items
+            self.totalCount = result.total
+            self.loadError = nil
+        } else {
+            self.loadError = "加载失败，请检查网络连接"
+        }
         isLoading = false
     }
 
@@ -324,7 +351,7 @@ struct LibraryGridView: View {
         isLoadingMore = true
         nextPageTask?.cancel()
         nextPageTask = Task {
-            let next = await emby.fetchLibraryPage(
+            let next = await emby.fetchLibraryPageResult(
                 parentId: parentId,
                 includeItemTypes: includeItemTypes,
                 personId: personId,
@@ -342,12 +369,14 @@ struct LibraryGridView: View {
                 }
                 return
             }
-            let existing = Set(items.map(\.Id))
-            for newItem in next.items where !existing.contains(newItem.Id) {
-                items.append(newItem)
-            }
-            if next.total > 0 {
-                totalCount = next.total
+            if next.didSucceed {
+                let existing = Set(items.map(\.Id))
+                for newItem in next.items where !existing.contains(newItem.Id) {
+                    items.append(newItem)
+                }
+                if next.total > 0 {
+                    totalCount = next.total
+                }
             }
             isLoadingMore = false
             nextPageTask = nil

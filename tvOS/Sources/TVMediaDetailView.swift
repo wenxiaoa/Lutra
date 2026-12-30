@@ -282,13 +282,23 @@ struct TVMediaDetailView: View {
                         .focusSection()
                         .confirmationDialog("更多操作", isPresented: $showMoreDialog, titleVisibility: .visible) {
                             let currentEps = activeSeasonEpisodes
-                            if !currentEps.isEmpty {
+                            if !currentEps.isEmpty, let seriesId = parentSeriesId {
                                 let capturedSeasonId = selectedSeasonId
                                 let capturedIds = currentEps.map(\.Id)
                                 let allWatched = currentEps.allSatisfy { emby.isEffectivelyPlayed($0) }
                                 Button(allWatched ? "本季标为未看" : "本季标为已看") {
                                     let capturedStamp = emby.currentStamp()
+                                    guard loadedEpisodesSeriesId == seriesId,
+                                          loadedEpisodesSeasonId == capturedSeasonId,
+                                          EmbyService.validateSeasonEpisodes(currentEps, expectedSeriesId: seriesId, expectedSeasonId: capturedSeasonId, requireExplicitSeasonId: false) else { return }
                                     Task {
+                                        if let capturedSeasonId, !capturedSeasonId.isEmpty {
+                                            for ep in currentEps where (ep.SeasonId ?? "").isEmpty {
+                                                guard let verified = await emby.fetchItemDetail(itemId: ep.Id),
+                                                      let capturedStamp, emby.isCurrent(capturedStamp),
+                                                      EmbyService.validateSeasonEpisodes([verified], expectedSeriesId: seriesId, expectedSeasonId: capturedSeasonId, requireExplicitSeasonId: true) else { return }
+                                            }
+                                        }
                                         _ = await emby.setSeasonPlayed(
                                             seasonId: capturedSeasonId,
                                             episodeIds: capturedIds,
@@ -343,7 +353,15 @@ struct TVMediaDetailView: View {
                                                             let capturedIds = seasonEps.map(\.Id)
                                                             Button {
                                                                 let capturedStamp = emby.currentStamp()
+                                                                guard loadedEpisodesSeriesId == seriesId,
+                                                                      loadedEpisodesSeasonId == season.Id,
+                                                                      EmbyService.validateSeasonEpisodes(seasonEps, expectedSeriesId: seriesId, expectedSeasonId: season.Id, requireExplicitSeasonId: false) else { return }
                                                                 Task {
+                                                                    for ep in seasonEps where (ep.SeasonId ?? "").isEmpty {
+                                                                        guard let verified = await emby.fetchItemDetail(itemId: ep.Id),
+                                                                              let capturedStamp, emby.isCurrent(capturedStamp),
+                                                                              EmbyService.validateSeasonEpisodes([verified], expectedSeriesId: seriesId, expectedSeasonId: season.Id, requireExplicitSeasonId: true) else { return }
+                                                                    }
                                                                     _ = await emby.setSeasonPlayed(
                                                                         seasonId: season.Id,
                                                                         episodeIds: capturedIds,
@@ -395,6 +413,7 @@ struct TVMediaDetailView: View {
                                             showRemoveFromResume: false,
                                             isCurrentViewing: current.isEpisode && ep.Id == current.Id,
                                             onPlay: { launch(ep, fromStart: false) },
+                                            onPlayFromStart: { launch(ep, fromStart: true) },
                                             onOpenDetail: {
                                                 if ep.Id != current.Id {
                                                     onSelectItem(ep)

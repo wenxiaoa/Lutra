@@ -10,7 +10,7 @@ extension EmbyService {
 
     // MARK: - Paginated Library Browsing (Never crawls full library!)
 
-    func fetchLibraryPage(
+    func fetchLibraryPageResult(
         parentId: String? = nil,
         includeItemTypes: String? = nil,
         personId: String? = nil,
@@ -21,8 +21,8 @@ extension EmbyService {
         genre: String? = nil,
         startIndex: Int = 0,
         limit: Int = 36
-    ) async -> (items: [EmbyItem], total: Int) {
-        guard let stamp = currentStamp() else { return ([], 0) }
+    ) async -> (items: [EmbyItem], total: Int, didSucceed: Bool) {
+        guard let stamp = currentStamp() else { return ([], 0, false) }
         var components = URLComponents()
         var queryItems: [URLQueryItem] = [
             URLQueryItem(name: "Recursive", value: "true"),
@@ -58,7 +58,34 @@ extension EmbyService {
 
         components.queryItems = queryItems
         let query = components.percentEncodedQuery ?? ""
-        return await fetchItemsWithCount(path: "/Users/\(userId)/Items?\(query)", stamp: stamp)
+        return await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(query)", stamp: stamp)
+    }
+
+    func fetchLibraryPage(
+        parentId: String? = nil,
+        includeItemTypes: String? = nil,
+        personId: String? = nil,
+        sortBy: String = "DateCreated,SortName",
+        sortOrder: String = "Descending",
+        isFavorite: Bool = false,
+        watchedFilter: Bool? = nil,
+        genre: String? = nil,
+        startIndex: Int = 0,
+        limit: Int = 36
+    ) async -> (items: [EmbyItem], total: Int) {
+        let res = await fetchLibraryPageResult(
+            parentId: parentId,
+            includeItemTypes: includeItemTypes,
+            personId: personId,
+            sortBy: sortBy,
+            sortOrder: sortOrder,
+            isFavorite: isFavorite,
+            watchedFilter: watchedFilter,
+            genre: genre,
+            startIndex: startIndex,
+            limit: limit
+        )
+        return (res.items, res.total)
     }
 
     func fetchGenres(parentId: String?, includeItemTypes: String?) async -> [String] {
@@ -109,6 +136,31 @@ extension EmbyService {
         return await fetchItems(path: "/Shows/\(seriesId)/Seasons?UserId=\(userId)&Fields=Overview,PrimaryImageAspectRatio", stamp: stamp)
     }
 
+    static func validateSeasonEpisodes(
+        _ items: [EmbyItem],
+        expectedSeriesId: String,
+        expectedSeasonId: String?,
+        requireExplicitSeasonId: Bool = false
+    ) -> Bool {
+        guard !items.isEmpty else { return true }
+        for item in items {
+            guard item.isEpisode else { return false }
+            if let sId = item.SeriesId, !sId.isEmpty, sId != expectedSeriesId {
+                return false
+            }
+            if let expectedSeason = expectedSeasonId, !expectedSeason.isEmpty {
+                if let actualSeason = item.SeasonId, !actualSeason.isEmpty {
+                    if actualSeason != expectedSeason {
+                        return false
+                    }
+                } else if requireExplicitSeasonId {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
     func fetchEpisodesResult(seriesId: String, seasonId: String? = nil, stamp: SessionStamp? = nil) async -> (items: [EmbyItem], didSucceed: Bool) {
         guard let effectiveStamp = stamp ?? currentStamp(), isCurrent(effectiveStamp) else {
             return ([], false)
@@ -119,6 +171,9 @@ extension EmbyService {
         }
         let outcome = await fetchItemsWithStatus(path: path, stamp: effectiveStamp)
         guard outcome.didSucceed, isCurrent(effectiveStamp), !Task.isCancelled else {
+            return ([], false)
+        }
+        guard Self.validateSeasonEpisodes(outcome.items, expectedSeriesId: seriesId, expectedSeasonId: seasonId, requireExplicitSeasonId: false) else {
             return ([], false)
         }
         return (outcome.items.map { overlayLiveUserData(on: $0) }, true)
