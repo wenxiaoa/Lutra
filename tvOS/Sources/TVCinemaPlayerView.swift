@@ -836,7 +836,8 @@ struct TVCinemaPlayerView: View {
             guard let localURL = subtitleService.localFileURL(for: saved, itemId: targetItem.Id, profileID: emby.activeProfileId) else { return nil }
             return (saved, localURL)
         }
-        let hasSavedLocalSub = !savedLocalEntries.isEmpty
+        let hasExplicitDefaultLocalSub = savedLocalEntries.contains { $0.0.isSelectedDefault }
+        let defaultSavedId = savedLocalEntries.first(where: { $0.0.isSelectedDefault })?.0.id
 
         var externalSubs: [ExternalServerSubtitle] = []
         var didSelectExternal = false
@@ -846,7 +847,7 @@ struct TVCinemaPlayerView: View {
                     let autoSelect = SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
                         trackLang: s.Language,
                         preferSubDisabled: preferSubDisabled,
-                        hasSavedLocalSubtitle: hasSavedLocalSub,
+                        hasSavedLocalSubtitle: hasExplicitDefaultLocalSub,
                         preferredSubLang: seriesMem?.preferredSubLang,
                         alreadySelectedExternal: didSelectExternal
                     )
@@ -864,7 +865,6 @@ struct TVCinemaPlayerView: View {
                 }
             }
         }
-        let defaultSavedId = savedLocalEntries.first(where: { $0.0.isSelectedDefault })?.0.id ?? savedLocalEntries.first?.0.id
         for (saved, localURL) in savedLocalEntries {
             externalSubs.append(
                 ExternalServerSubtitle(
@@ -873,7 +873,7 @@ struct TVCinemaPlayerView: View {
                     lang: saved.langCode,
                     url: localURL,
                     isLocalFile: true,
-                    autoSelect: !preferSubDisabled && saved.id == defaultSavedId
+                    autoSelect: !preferSubDisabled && defaultSavedId != nil && saved.id == defaultSavedId
                 )
             )
         }
@@ -1110,16 +1110,15 @@ struct TVCinemaPlayerView: View {
     private func dispatchStopReport(_ record: TVPlaybackStopRecord, refreshContinueWatching: Bool) {
         let embyRef = emby
         Task { @MainActor in
-            await embyRef.reportPlaybackStopped(
+            _ = await PlaybackSessionCoordinator.dispatchUncancellableStop(
+                emby: embyRef,
                 itemId: record.item.Id,
                 mediaSourceId: record.mediaSourceId,
                 playSessionId: record.playSessionId,
                 positionTicks: Int64(max(record.positionSeconds, 0) * 10_000_000),
-                stamp: record.stamp
+                stamp: record.stamp,
+                refreshContinueWatching: refreshContinueWatching
             )
-            if refreshContinueWatching {
-                await embyRef.refreshContinueWatchingAfterPlayback(stamp: record.stamp)
-            }
         }
     }
 

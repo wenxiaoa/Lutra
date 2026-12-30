@@ -23,9 +23,9 @@ final class LutraAppDelegate: NSObject, NSApplicationDelegate {
             forName: NSWindow.didExitFullScreenNotification,
             object: nil,
             queue: .main
-        ) { note in
+        ) { _ in
             MainActor.assumeIsolated {
-                if let win = note.object as? NSWindow {
+                for win in NSApplication.shared.windows {
                     Self.configureImmersiveWindow(win)
                 }
             }

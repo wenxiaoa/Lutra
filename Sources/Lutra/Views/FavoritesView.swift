@@ -27,6 +27,7 @@ struct FavoritesView: View {
     @ViewState private var sortOption: LibrarySortOption = .latest
     @ViewState private var isLoading: Bool = false
     @ViewState private var hasLoadedOnce: Bool = false
+    @ViewState private var loadError: String? = nil
     @ViewState private var loadGeneration: UInt64 = 0
     @ViewState private var hoveredCategoryTab: FavoriteCategoryTab? = nil
     @ViewState private var hoveredWatchedFilter: WatchedStatusFilter? = nil
@@ -192,20 +193,61 @@ struct FavoritesView: View {
                     .padding(.vertical, 130)
                 } else if !hasAnyVisibleItems {
                     VStack(spacing: 12) {
-                        Image(systemName: "heart.slash")
+                        Image(systemName: loadError != nil ? "wifi.exclamationmark" : "heart.slash")
                             .font(.system(size: 40))
-                            .foregroundStyle(.white.opacity(0.26))
-                        Text(emptyStateTitle)
+                            .foregroundStyle(.white.opacity(loadError != nil ? 0.45 : 0.26))
+                        Text(loadError ?? emptyStateTitle)
                             .font(.headline)
                             .foregroundStyle(.white.opacity(0.68))
-                        Text("在海报右键菜单或影片详情页点击爱心即可加入收藏")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.42))
+                        if loadError != nil {
+                            Button("重试") {
+                                Task { await reloadFavorites() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 9)
+                            .background(Color.white, in: Capsule())
+                        } else {
+                            Text("在海报右键菜单或影片详情页点击爱心即可加入收藏")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.42))
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 130)
                 } else {
                     VStack(alignment: .leading, spacing: 36) {
+                        if let loadError {
+                            HStack(spacing: 12) {
+                                Image(systemName: "wifi.exclamationmark")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.orange)
+                                Text("\(loadError)，当前显示本地缓存")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.84))
+                                Spacer()
+                                Button("重试") {
+                                    Task { await reloadFavorites() }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.black)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .background(Color.white, in: Capsule())
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+                            )
+                            .padding(.horizontal, 40)
+                        }
+
                         if (categoryTab == .all || categoryTab == .movies) && !favoriteMovies.isEmpty {
                             posterCategorySection(
                                 title: "电影",
@@ -359,14 +401,23 @@ struct FavoritesView: View {
         loadGeneration &+= 1
         let gen = loadGeneration
         isLoading = true
-        let fetched = await emby.fetchAllFavorites(
+        loadError = nil
+        let result = await emby.fetchAllFavoritesResult(
             sortBy: sortOption.sortBy,
             sortOrder: sortOption.sortOrder,
             watchedFilter: watchedFilter.boolValue
         )
         guard !Task.isCancelled, gen == loadGeneration else { return }
         withAnimation(.easeOut(duration: 0.2)) {
-            self.items = fetched
+            if result.didSucceed {
+                self.items = result.items
+                self.loadError = nil
+            } else {
+                if !result.items.isEmpty {
+                    self.items = result.items
+                }
+                self.loadError = "同步失败，请检查网络连接"
+            }
             self.hasLoadedOnce = true
             self.isLoading = false
         }

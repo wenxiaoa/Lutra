@@ -84,6 +84,7 @@ struct TVWatchNowView: View {
                                         },
                                         onOpenDetail: { onOpenItem(item) }
                                     )
+                                    .id("upnext-\(item.Id)")
                                 }
                             }
                             .padding(.horizontal, 80)
@@ -98,12 +99,12 @@ struct TVWatchNowView: View {
                 if emby.librarySections.isEmpty {
                     if !emby.latestMovies.isEmpty {
                         shelfSection(title: "最新添加电影") {
-                            posterRail(items: emby.latestMovies)
+                            posterRail(items: emby.latestMovies, idPrefix: "latest-movies")
                         }
                     }
                     if !emby.latestShows.isEmpty {
                         shelfSection(title: "最新添加剧集") {
-                            posterRail(items: emby.latestShows)
+                            posterRail(items: emby.latestShows, idPrefix: "latest-shows")
                         }
                     }
                 }
@@ -135,6 +136,7 @@ struct TVWatchNowView: View {
                                             },
                                             onOpenDetail: { onOpenItem(item) }
                                         )
+                                        .id("shelf-\(section.library.Id)-\(item.Id)")
                                     }
                                 }
                                 .padding(.horizontal, 80)
@@ -142,7 +144,7 @@ struct TVWatchNowView: View {
                             }
                             .scrollClipDisabled()
                         } else {
-                            posterRail(items: section.items)
+                            posterRail(items: section.items, idPrefix: "shelf-\(section.library.Id)")
                         }
                     }
                 }
@@ -154,7 +156,7 @@ struct TVWatchNowView: View {
     }
 
     @ViewBuilder
-    private func posterRail(items: [EmbyItem]) -> some View {
+    private func posterRail(items: [EmbyItem], idPrefix: String) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 34) {
                 ForEach(items) { item in
@@ -170,6 +172,7 @@ struct TVWatchNowView: View {
                             }
                         }
                     )
+                    .id("\(idPrefix)-\(item.Id)")
                 }
             }
             .padding(.horizontal, 80)

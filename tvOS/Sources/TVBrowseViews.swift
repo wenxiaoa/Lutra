@@ -10,16 +10,20 @@ struct TVLibraryTabView: View {
 
     @State private var sortOption: SortOption = .dateAdded
     @State private var watchStatus: WatchStatusFilter = .all
-    @State private var items: [EmbyItem] = []
-    @State private var totalCount: Int = 0
-    @State private var isLoading = false
-    @State private var isLoadingMore = false
-    @State private var loadError: String? = nil
+    @State private var queryState = LibraryQueryPaginationState<EmbyItem>()
     @State private var showSortDialog = false
     @State private var showWatchFilterDialog = false
     @State private var reloadTask: Task<Void, Never>?
     @State private var nextPageTask: Task<Void, Never>?
-    @State private var queryGeneration: UInt64 = 0
+
+    private var items: [EmbyItem] { queryState.items }
+    private var totalCount: Int { queryState.totalCount }
+    private var isLoading: Bool { queryState.isLoading }
+    private var isLoadingMore: Bool { queryState.isLoadingMore }
+    private var loadError: String? { queryState.loadError }
+    private func queryKey(for libId: String) -> String {
+        "\(libId)|\(sortOption.rawValue)|\(watchStatus.rawValue)"
+    }
 
     enum SortOption: String, CaseIterable, Identifiable {
         case dateAdded = "最新入库"
@@ -153,6 +157,22 @@ struct TVLibraryTabView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 100)
                 } else {
+                    if let loadError {
+                        HStack(spacing: 18) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .foregroundStyle(.orange)
+                            Text(loadError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重试") {
+                                scheduleReloadFirstPage()
+                            }
+                            .buttonStyle(TVFilterPillButtonStyle(selected: false))
+                        }
+                        .padding(.horizontal, 80)
+                    }
+
                     LazyVGrid(columns: columns, spacing: 46) {
                         ForEach(items) { item in
                             TVPosterCard(
@@ -213,6 +233,7 @@ struct TVLibraryTabView: View {
         .onDisappear {
             reloadTask?.cancel()
             nextPageTask?.cancel()
+            queryState.cancelAndInvalidate()
         }
     }
 
@@ -220,33 +241,28 @@ struct TVLibraryTabView: View {
         reloadTask?.cancel()
         nextPageTask?.cancel()
         nextPageTask = nil
-        isLoadingMore = false
-        queryGeneration &+= 1
-        let generation = queryGeneration
+        guard let libId = selectedLibraryId ?? emby.visibleLibraries.first?.Id else {
+            queryState.reset()
+            return
+        }
+        let key = queryKey(for: libId)
+        let generation = queryState.beginFirstPage(queryKey: key)
         reloadTask = Task {
-            await reloadFirstPage(generation: generation)
+            await reloadFirstPage(libId: libId, queryKey: key, generation: generation)
         }
     }
 
     private func scheduleLoadNextPageIfNeeded() {
-        guard !isLoading, !isLoadingMore, items.count < totalCount else { return }
-        let generation = queryGeneration
+        guard let libId = selectedLibraryId ?? emby.visibleLibraries.first?.Id else { return }
+        let key = queryKey(for: libId)
+        guard let nextReq = queryState.beginNextPage(queryKey: key) else { return }
         nextPageTask?.cancel()
         nextPageTask = Task {
-            await loadNextPage(generation: generation)
+            await loadNextPage(libId: libId, generation: nextReq.generation, startIndex: nextReq.startIndex)
         }
     }
 
-    private func reloadFirstPage(generation: UInt64) async {
-        guard let libId = selectedLibraryId ?? emby.visibleLibraries.first?.Id else {
-            items = []
-            totalCount = 0
-            isLoading = false
-            isLoadingMore = false
-            return
-        }
-        isLoading = true
-        loadError = nil
+    private func reloadFirstPage(libId: String, queryKey: String, generation: UInt64) async {
         let res = await emby.fetchLibraryPageResult(
             parentId: libId,
             sortBy: sortOption.apiSortBy,
@@ -255,24 +271,17 @@ struct TVLibraryTabView: View {
             startIndex: 0,
             limit: 42
         )
-        guard !Task.isCancelled, generation == queryGeneration else { return }
-        if res.didSucceed {
-            items = res.items
-            totalCount = res.total
-            loadError = nil
-        } else {
-            loadError = "加载失败，请检查网络连接"
-        }
-        isLoading = false
+        guard !Task.isCancelled else { return }
+        queryState.finishFirstPage(
+            generation: generation,
+            queryKey: queryKey,
+            items: res.items,
+            total: res.total,
+            didSucceed: res.didSucceed
+        )
     }
 
-    private func loadNextPage(generation: UInt64) async {
-        guard let libId = selectedLibraryId ?? emby.visibleLibraries.first?.Id,
-              !isLoading,
-              !isLoadingMore,
-              generation == queryGeneration else { return }
-        isLoadingMore = true
-        let startIndex = items.count
+    private func loadNextPage(libId: String, generation: UInt64, startIndex: Int) async {
         let res = await emby.fetchLibraryPageResult(
             parentId: libId,
             sortBy: sortOption.apiSortBy,
@@ -281,16 +290,16 @@ struct TVLibraryTabView: View {
             startIndex: startIndex,
             limit: 42
         )
-        guard !Task.isCancelled, generation == queryGeneration else { return }
-        if res.didSucceed {
-            let existingIds = Set(items.map(\.Id))
-            let fresh = res.items.filter { !existingIds.contains($0.Id) }
-            items.append(contentsOf: fresh)
-            if res.total > 0 {
-                totalCount = res.total
-            }
+        guard !Task.isCancelled else {
+            queryState.cancelNextPage(generation: generation)
+            return
         }
-        isLoadingMore = false
+        queryState.finishNextPage(
+            generation: generation,
+            items: res.items,
+            total: res.total,
+            didSucceed: res.didSucceed
+        )
     }
 }
 
@@ -416,6 +425,8 @@ struct TVFavoritesView: View {
     @State private var watchFilter: WatchFilter = .all
     @State private var showWatchFilterDialog = false
     @State private var isLoading = false
+    @State private var loadError: String? = nil
+    @State private var reloadToken: Int = 0
 
     private let columns = [
         GridItem(.adaptive(minimum: 250, maximum: 280), spacing: 36)
@@ -491,6 +502,21 @@ struct TVFavoritesView: View {
                         Spacer()
                     }
                     .padding(.top, 100)
+                } else if let loadError, favorites.isEmpty {
+                    VStack(spacing: 24) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text(loadError)
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                        Button("重试") {
+                            reloadToken &+= 1
+                        }
+                        .buttonStyle(TVActionPillButtonStyle(emphasis: .primary))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 100)
                 } else if favorites.isEmpty {
                     Text("长按任意影片卡片即可加入收藏")
                         .font(.body)
@@ -504,6 +530,22 @@ struct TVFavoritesView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 100)
                 } else {
+                    if let loadError {
+                        HStack(spacing: 18) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .foregroundStyle(.orange)
+                            Text("\(loadError)，当前显示本地缓存")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("重试") {
+                                reloadToken &+= 1
+                            }
+                            .buttonStyle(TVFilterPillButtonStyle(selected: false))
+                        }
+                        .padding(.horizontal, 80)
+                    }
+
                     LazyVGrid(columns: columns, spacing: 46) {
                         ForEach(filteredFavorites) { item in
                             TVPosterCard(
@@ -526,9 +568,19 @@ struct TVFavoritesView: View {
         }
         .ignoresSafeArea(edges: .horizontal)
         .tvCinemaBackdrop()
-        .task(id: "\(emby.activeProfileId ?? "")-\(emby.favoritesRevision)") {
+        .task(id: "\(emby.activeProfileId ?? "")-\(emby.favoritesRevision)-\(reloadToken)") {
             isLoading = true
-            favorites = await emby.fetchAllFavorites()
+            loadError = nil
+            let res = await emby.fetchAllFavoritesResult()
+            if res.didSucceed {
+                favorites = res.items
+                loadError = nil
+            } else {
+                if !res.items.isEmpty {
+                    favorites = res.items
+                }
+                loadError = "同步失败，请检查网络连接"
+            }
             isLoading = false
         }
     }

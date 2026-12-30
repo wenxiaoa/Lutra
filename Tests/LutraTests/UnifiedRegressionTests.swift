@@ -1150,3 +1150,219 @@ extension UnifiedRegressionTests {
         XCTAssertEqual(reqs.filter { $0.url?.path.hasSuffix("/Sessions/Playing") == true }.count, 1)
     }
 }
+
+extension UnifiedRegressionTests {
+    func testHealth136NewerRejectedOverrideMustNotRestorePreSeasonProgress() async throws {
+        let svc = try seedActiveService()
+        let ep = try decodeItem(#"{"Id":"ep","Name":"Episode","Type":"Episode","SeriesId":"show","SeasonId":"s","RunTimeTicks":18000000000}"#)
+        svc.recordLocalPlaybackProgress(item: ep, seconds: 240, knownDuration: 1800)
+        XCTAssertEqual(svc.overlayLiveUserData(on: ep).resumeSeconds, 240, accuracy: 0.1)
+        let seasonEntered = expectation(description: "Season in flight")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            let season = req.url!.path.hasSuffix("/PlayedItems/s")
+            if season {
+                seasonEntered.fulfill()
+                _ = gate.wait(timeout: .now() + 5)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: season ? 204 : 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let marking = Task { await svc.setSeasonPlayed(seasonId: "s", episodeIds: ["ep"], played: true) }
+        await fulfillment(of: [seasonEntered], timeout: 3)
+        let overrideOK = await svc.setPlayed(itemId: "ep", played: false)
+        gate.signal()
+        _ = await marking.value
+        XCTAssertFalse(overrideOK)
+        XCTAssertEqual(svc.playedItemIds.sorted(), ["ep", "s"])
+        XCTAssertTrue(svc.isEffectivelyPlayed(ep), "Card must agree with confirmed watched IDs")
+        XCTAssertEqual(svc.overlayLiveUserData(on: ep).resumeSeconds, 0, accuracy: 0.1, "Confirmed season must supersede older snapshot")
+    }
+
+    func testHealth136ResumeFailureRetainsLastGoodRowsAndUpdatesNextUp() async throws {
+        let svc = try seedActiveService()
+        let movie = try decodeItem(#"{"Id":"m1","Type":"Movie","Name":"In progress","RunTimeTicks":18000000000}"#)
+        svc.recordLocalPlaybackProgress(item: movie, seconds: 240, knownDuration: 1800)
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["m1"])
+        OrderedMockURLProtocol.reset { req in
+            let next = req.url!.path.hasSuffix("/Shows/NextUp")
+            let json = #"{"Items":[{"Id":"e2","Type":"Episode","Name":"Next"}],"TotalRecordCount":1}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: next ? 200 : 503, httpVersion: nil, headerFields: nil)!, next ? Data(json.utf8) : Data())
+        }
+        await svc.refreshContinueWatchingAfterPlayback()
+        XCTAssertEqual(svc.nextUpItems.map(\.Id), ["e2"])
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["m1"], "Resume 503 must not discard a fresh local row")
+    }
+
+    func testHealth136FavoriteServerFailureKeepsLastSuccessfulCache() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{"Items":[{"Id":"fav1","Name":"F","Type":"Movie","UserData":{"IsFavorite":true}}],"TotalRecordCount":1}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        _ = await svc.fetchAllFavorites()
+        XCTAssertEqual(svc.cachedFavoriteItems.map(\.Id), ["fav1"])
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        _ = await svc.fetchAllFavorites()
+        XCTAssertEqual(svc.cachedFavoriteItems.map(\.Id), ["fav1"], "503 is not a valid empty library")
+    }
+
+    func testHealth136FavoriteAt301IncludedByWatchedFilter() async throws {
+        let svc = try seedActiveService()
+        OrderedMockURLProtocol.reset { req in
+            let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let start = Int(query.first { $0.name == "StartIndex" }?.value ?? "0") ?? 0
+            let limit = Int(query.first { $0.name == "Limit" }?.value ?? "301") ?? 301
+            let filter = query.first { $0.name == "Filters" }?.value ?? ""
+            let onlyUnplayed = filter.contains("IsUnplayed") || query.contains { $0.name == "IsPlayed" && $0.value == "false" }
+            let ids = onlyUnplayed ? [301] : Array(1...301)
+            let entries: [[String: Any]] = ids.dropFirst(start).prefix(limit).map { i in
+                ["Id": String(i), "Name": "Favorite", "Type": "Movie", "UserData": ["Played": i < 301, "IsFavorite": true]]
+            }
+            let payload = (try? JSONSerialization.data(withJSONObject: ["Items": entries, "TotalRecordCount": ids.count])) ?? Data()
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        let found = await svc.fetchAllFavorites(watchedFilter: false)
+        XCTAssertEqual(found.map(\.Id), ["301"], "Only unplayed favorite is beyond first 300")
+    }
+
+    func testHealth136SuccessfulEmptyClearsBothRailsAndFavorites() async throws {
+        let svc = try seedActiveService()
+        let item = try decodeItem(#"{"Id":"old","Name":"Old","Type":"Movie"}"#)
+        svc.resumeItems = [item]
+        svc.nextUpItems = [item]
+        svc.cachedFavoriteItems = [item]
+        OrderedMockURLProtocol.reset { req in
+            let json = #"{"Items":[],"TotalRecordCount":0}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        await svc.refreshContinueWatchingAfterPlayback()
+        _ = await svc.fetchAllFavorites()
+        XCTAssertTrue(svc.resumeItems.isEmpty && svc.nextUpItems.isEmpty && svc.cachedFavoriteItems.isEmpty)
+    }
+
+    // MARK: - v1.4.0 Track A/C/D Integration Regressions
+
+    func testHealth140CrossFilterLibraryFailureClearsStaleRows() throws {
+        var state = LibraryQueryPaginationState<EmbyItem>()
+        let itemA = try decodeItem(#"{"Id":"a1","Name":"Alpha","Type":"Movie"}"#)
+        let genA = state.beginFirstPage(queryKey: "lib|all")
+        XCTAssertTrue(state.finishFirstPage(generation: genA, queryKey: "lib|all", items: [itemA], total: 1, didSucceed: true))
+        XCTAssertEqual(state.items.map(\.Id), ["a1"])
+
+        // Same-query retry failure retains existing rows with inline error.
+        let genRetry = state.beginFirstPage(queryKey: "lib|all")
+        XCTAssertEqual(state.items.map(\.Id), ["a1"])
+        XCTAssertTrue(state.finishFirstPage(generation: genRetry, queryKey: "lib|all", items: [], total: 0, didSucceed: false))
+        XCTAssertEqual(state.items.map(\.Id), ["a1"])
+        XCTAssertNotNil(state.loadError)
+
+        // Switching filter immediately clears stale rows so failed filter B never shows filter A items.
+        let genB = state.beginFirstPage(queryKey: "lib|unwatched")
+        XCTAssertTrue(state.items.isEmpty)
+        XCTAssertEqual(state.totalCount, 0)
+        XCTAssertTrue(state.finishFirstPage(generation: genB, queryKey: "lib|unwatched", items: [], total: 0, didSucceed: false))
+        XCTAssertTrue(state.items.isEmpty)
+        XCTAssertNotNil(state.loadError)
+    }
+
+    func testHealth140ResumeSuccessAndNextUpFailureKeepsNextUp() async throws {
+        let svc = try seedActiveService()
+        let next1 = try decodeItem(#"{"Id":"e1","Type":"Episode","Name":"KeepMe"}"#)
+        svc.nextUpItems = [next1]
+        OrderedMockURLProtocol.reset { req in
+            let isNext = req.url!.path.hasSuffix("/Shows/NextUp")
+            if isNext {
+                return (HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let json = #"{"Items":[{"Id":"m2","Type":"Movie","Name":"FreshResume"}],"TotalRecordCount":1}"#
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        await svc.refreshContinueWatchingAfterPlayback()
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["m2"])
+        XCTAssertEqual(svc.nextUpItems.map(\.Id), ["e1"])
+    }
+
+    func testHealth140FavoritesPaginationFailurePreservesPriorCache() async throws {
+        let svc = try seedActiveService()
+        let prior = try decodeItem(#"{"Id":"fav-old","Name":"OldFav","Type":"Movie","UserData":{"IsFavorite":true}}"#)
+        svc.cachedFavoriteItems = [prior]
+        OrderedMockURLProtocol.reset { req in
+            let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let start = Int(query.first { $0.name == "StartIndex" }?.value ?? "0") ?? 0
+            if start >= 300 {
+                return (HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let entries: [[String: Any]] = (1...300).map { i in
+                ["Id": "p\(i)", "Name": "Item \(i)", "Type": "Movie", "UserData": ["IsFavorite": true]]
+            }
+            let payload = (try? JSONSerialization.data(withJSONObject: ["Items": entries, "TotalRecordCount": 450])) ?? Data()
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+        }
+        let res = await svc.fetchAllFavoritesResult()
+        XCTAssertFalse(res.didSucceed)
+        XCTAssertEqual(svc.cachedFavoriteItems.map(\.Id), ["fav-old"])
+        XCTAssertEqual(res.items.map(\.Id), ["fav-old"])
+    }
+
+    func testHealth140PlaybackSessionCoordinatorStopsOldSessionEvenWhenCancelled() async throws {
+        let svc = try seedActiveService()
+        let stopExpectation = expectation(description: "Stopped received")
+        OrderedMockURLProtocol.reset { req in
+            if req.url?.path.hasSuffix("/Sessions/Playing/Stopped") == true {
+                stopExpectation.fulfill()
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let stamp = svc.currentStamp()
+        let sent = await Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await PlaybackSessionCoordinator.dispatchUncancellableStop(
+                emby: svc,
+                itemId: "movie-1",
+                mediaSourceId: "src-a",
+                playSessionId: "sess-a",
+                positionTicks: 120_000_000,
+                stamp: stamp
+            )
+        }.value
+        await fulfillment(of: [stopExpectation], timeout: 3)
+        XCTAssertTrue(sent)
+    }
+
+    func testHealth140SubtitleSelectionPrefersMatchingExternalTrackAtNonZeroIndex() {
+        let tracks = ["chi", "eng", "eng"]
+        var picked: [Int] = []
+        var alreadySelected = false
+        for (idx, lang) in tracks.enumerated() {
+            let pick = SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+                trackLang: lang,
+                preferSubDisabled: false,
+                hasSavedLocalSubtitle: false,
+                preferredSubLang: "en",
+                alreadySelectedExternal: alreadySelected
+            )
+            if pick {
+                picked.append(idx)
+                alreadySelected = true
+            }
+        }
+        XCTAssertEqual(picked, [1])
+    }
+
+    func testHealth140ConfirmedUnplayedClearsStaleSnapshot() async throws {
+        let svc = try seedActiveService()
+        let movie = try decodeItem(#"{"Id":"m-snap","Name":"SnapMovie","Type":"Movie","RunTimeTicks":36000000000}"#)
+        svc.recordLocalPlaybackProgress(item: movie, seconds: 240, knownDuration: 3600)
+        XCTAssertEqual(svc.overlayLiveUserData(on: movie).resumeSeconds, 240, accuracy: 0.1)
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let ok = await svc.setPlayed(itemId: "m-snap", played: false)
+        XCTAssertTrue(ok)
+        XCTAssertNil(svc.localPlaybackSnapshots["m-snap"])
+        XCTAssertFalse(svc.isEffectivelyPlayed(movie))
+        XCTAssertEqual(svc.overlayLiveUserData(on: movie).resumeSeconds, 0, accuracy: 0.1)
+    }
+}

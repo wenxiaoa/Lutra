@@ -406,6 +406,13 @@ struct TVPosterCard: View {
                 .frame(width: width, height: height)
             }
             .buttonStyle(.card)
+            .onPlayPauseCommand {
+                if let onPlay {
+                    onPlay()
+                } else {
+                    onOpen()
+                }
+            }
             .contextMenu {
                 TVMediaItemContextMenu(
                     item: item,
@@ -528,6 +535,7 @@ struct TVWideContinueCard: View {
                 .frame(width: width, height: height)
             }
             .buttonStyle(.card)
+            .onPlayPauseCommand(perform: onPlay)
             .contextMenu {
                 TVMediaItemContextMenu(
                     item: item,

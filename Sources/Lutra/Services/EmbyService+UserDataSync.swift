@@ -51,8 +51,11 @@ extension EmbyService {
     }
 
     func isEffectivelyPlayed(_ item: EmbyItem) -> Bool {
-        if let snap = localPlaybackSnapshots[item.Id],
-           Date().timeIntervalSince(snap.updatedAt) <= 25 {
+        if let snap = WatchedStateLedger.freshSnapshot(
+            in: localPlaybackSnapshots,
+            for: item.Id,
+            latestConfirmedSeq: latestConfirmedPlayedSeq[item.Id] ?? 0
+        ) {
             return item.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration).isPlayed
         }
         if playedItemIds.contains(item.Id) { return true }
@@ -73,8 +76,11 @@ extension EmbyService {
     func overlayLiveUserData(on item: EmbyItem) -> EmbyItem {
         var result = item
         let hasFreshLocalSnap: Bool
-        if let snap = localPlaybackSnapshots[item.Id],
-           Date().timeIntervalSince(snap.updatedAt) <= 25 {
+        if let snap = WatchedStateLedger.freshSnapshot(
+            in: localPlaybackSnapshots,
+            for: item.Id,
+            latestConfirmedSeq: latestConfirmedPlayedSeq[item.Id] ?? 0
+        ) {
             result = result.withLocalPosition(seconds: snap.seconds, knownDurationSeconds: snap.duration)
             hasFreshLocalSnap = true
         } else {
@@ -101,7 +107,7 @@ extension EmbyService {
         guard seconds > 2, activeProfileId != nil else { return }
         let seq = nextPlayedActionSequence(for: item.Id)
         unmarkHiddenFromResume(item.Id)
-        let newSnap = (seconds: seconds, duration: knownDuration, updatedAt: Date())
+        let newSnap = LocalPlaybackSnapshot(seconds: seconds, duration: knownDuration, updatedAt: Date(), actionSeq: seq)
         localPlaybackSnapshots[item.Id] = newSnap
 
         let updatedItem = item.withLocalPosition(seconds: seconds, knownDurationSeconds: knownDuration)
@@ -168,10 +174,11 @@ extension EmbyService {
         verifiedUserDataIds.insert(item.Id)
         var didChange = false
 
-        let hasRecentLocalSnap: Bool = {
-            guard let snap = localPlaybackSnapshots[item.Id] else { return false }
-            return Date().timeIntervalSince(snap.updatedAt) <= 25
-        }()
+        let hasRecentLocalSnap = WatchedStateLedger.freshSnapshot(
+            in: localPlaybackSnapshots,
+            for: item.Id,
+            latestConfirmedSeq: latestConfirmedPlayedSeq[item.Id] ?? 0
+        ) != nil
 
         if !hasRecentLocalSnap {
             if item.UserData?.Played == true {
@@ -335,58 +342,54 @@ extension EmbyService {
 
     func syncFavoritesRegistryFromServer() async {
         guard let stamp = currentStamp() else { return }
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
-            URLQueryItem(name: "Filters", value: "IsFavorite"),
-            URLQueryItem(name: "SortBy", value: "DateCreated,SortName"),
-            URLQueryItem(name: "SortOrder", value: "Descending"),
-            URLQueryItem(name: "Limit", value: "300"),
-            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
-            URLQueryItem(name: "Fields", value: standardItemFields)
-        ]
-        let q = comps.percentEncodedQuery ?? ""
-        let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)", stamp: stamp)
-        guard outcome.didSucceed, isCurrent(stamp) else { return }
-
-        let serverFavIds = Set(outcome.items.map(\.Id))
-        let effectiveFavs: Set<String>
-        if outcome.total > outcome.items.count {
-            effectiveFavs = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
-        } else {
-            effectiveFavs = serverFavIds.subtracting(explicitlyUnfavoritedIds)
-        }
-        if favoriteItemIds != effectiveFavs {
-            favoriteItemIds = effectiveFavs
-            persistKnownUserDataSets()
-        }
-        self.cachedFavoriteItems = outcome.items.map { overlayLiveUserData(on: $0) }
+        let result = await fetchAllFavoritesResult(
+            sortBy: "DateCreated,SortName",
+            sortOrder: "Descending",
+            watchedFilter: nil,
+            expectedStamp: stamp
+        )
+        _ = result
     }
 
     func refreshContinueWatchingAfterPlayback(stamp: SessionStamp? = nil) async {
         guard isLoggedIn, let effectiveStamp = stamp ?? currentStamp(), isCurrent(effectiveStamp) else { return }
         let capturedUserId = self.userId
-        async let resumeTask = fetchItems(
+        async let resumeTask = fetchItemsWithStatus(
             path: "/Users/\(capturedUserId)/Items/Resume?Limit=16&Recursive=true&MediaTypes=Video&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
             stamp: effectiveStamp
         )
         async let nextUpTask = fetchNextUpResult(userId: capturedUserId, stamp: effectiveStamp)
-        let (fetchedResume, nextUpOutcome) = await (resumeTask, nextUpTask)
-        let fetchedNextUp = nextUpOutcome.items
+        let (resumeOutcome, nextUpOutcome) = await (resumeTask, nextUpTask)
         guard isCurrent(effectiveStamp), !Task.isCancelled else { return }
+        guard resumeOutcome.didSucceed || nextUpOutcome.didSucceed else { return }
+
         let hiddenIds = loadHiddenResumeIds()
-        let filteredResume = fetchedResume
-            .filter { !hiddenIds.contains($0.Id) }
-            .map { overlayLiveUserData(on: $0) }
-        let resumeIds = Set(filteredResume.map(\.Id))
-        let filteredNextUp = fetchedNextUp
-            .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
-            .map { overlayLiveUserData(on: $0) }
+        let nextResumeItems: [EmbyItem]
+        if resumeOutcome.didSucceed {
+            nextResumeItems = resumeOutcome.items
+                .filter { !hiddenIds.contains($0.Id) }
+                .map { overlayLiveUserData(on: $0) }
+        } else {
+            nextResumeItems = self.resumeItems
+        }
+        let resumeIds = Set(nextResumeItems.map(\.Id))
+        let nextNextUpItems: [EmbyItem]
+        if nextUpOutcome.didSucceed {
+            nextNextUpItems = nextUpOutcome.items
+                .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
+                .map { overlayLiveUserData(on: $0) }
+        } else {
+            nextNextUpItems = self.nextUpItems
+                .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
+        }
 
         withAnimation(.easeOut(duration: 0.24)) {
-            self.resumeItems = filteredResume
-            self.nextUpItems = filteredNextUp
+            if resumeOutcome.didSucceed {
+                self.resumeItems = nextResumeItems
+            }
+            if nextUpOutcome.didSucceed || resumeOutcome.didSucceed {
+                self.nextUpItems = nextNextUpItems
+            }
         }
         persistCurrentHomeSnapshot(for: effectiveStamp.profileID)
     }
@@ -436,6 +439,7 @@ extension EmbyService {
                 snapshot: nil,
                 removedResumeItems: []
             )
+            WatchedStateLedger.pruneStaleSnapshot(&localPlaybackSnapshots, for: id, upToConfirmedSeq: actionSeq)
             return true
         }
         return false
@@ -453,7 +457,10 @@ extension EmbyService {
         if baseline.wasExplicitUnplayed { explicitlyUnplayedIds.insert(id) } else { explicitlyUnplayedIds.remove(id) }
         if baseline.wasVerified { verifiedUserDataIds.insert(id) } else { verifiedUserDataIds.remove(id) }
         forcedOverrides[id] = baseline.wasPlayed
-        if let snap = baseline.snapshot {
+        if let snap = WatchedStateLedger.canRestoreBaselineSnapshot(
+            baseline.snapshot,
+            latestConfirmedSeq: latestConfirmedPlayedSeq[id] ?? 0
+        ) {
             localPlaybackSnapshots[id] = snap
         }
         restoredResumeItems.append(contentsOf: baseline.removedResumeItems)
@@ -1040,43 +1047,107 @@ extension EmbyService {
         sortOrder: String = "Descending",
         watchedFilter: Bool? = nil
     ) async -> [EmbyItem] {
-        guard let stamp = currentStamp() else { return [] }
-        var comps = URLComponents()
-        comps.queryItems = [
-            URLQueryItem(name: "Recursive", value: "true"),
-            URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
-            URLQueryItem(name: "Filters", value: "IsFavorite"),
-            URLQueryItem(name: "SortBy", value: sortBy),
-            URLQueryItem(name: "SortOrder", value: sortOrder),
-            URLQueryItem(name: "Limit", value: "300"),
-            URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
-            URLQueryItem(name: "Fields", value: standardItemFields)
-        ]
-        let q = comps.percentEncodedQuery ?? ""
-        let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)", stamp: stamp)
-        guard isCurrent(stamp) else { return [] }
+        await fetchAllFavoritesResult(
+            sortBy: sortBy,
+            sortOrder: sortOrder,
+            watchedFilter: watchedFilter
+        ).items
+    }
 
-        if outcome.didSucceed {
-            let pageFavIds = Set(outcome.items.map(\.Id))
-            let serverFavIds: Set<String> = (outcome.total > outcome.items.count
-                ? favoriteItemIds.union(pageFavIds)
-                : pageFavIds
-            ).subtracting(explicitlyUnfavoritedIds)
-            if favoriteItemIds != serverFavIds {
-                favoriteItemIds = serverFavIds
-                persistKnownUserDataSets()
-            }
+    func fetchAllFavoritesResult(
+        sortBy: String = "DateCreated,SortName",
+        sortOrder: String = "Descending",
+        watchedFilter: Bool? = nil,
+        expectedStamp: SessionStamp? = nil
+    ) async -> (items: [EmbyItem], didSucceed: Bool) {
+        guard let stamp = expectedStamp ?? currentStamp(), isCurrent(stamp) else {
+            return ([], false)
         }
-        let overlaid = outcome.items
+        let pageSize = 300
+        let maxPages = 20
+        let filterValue: String = {
+            switch watchedFilter {
+            case .some(true): return "IsFavorite,IsPlayed"
+            case .some(false): return "IsFavorite,IsUnplayed"
+            case .none: return "IsFavorite"
+            }
+        }()
+
+        var startIndex = 0
+        var pagesFetched = 0
+        var serverTotal = 0
+        var accumulated: [EmbyItem] = []
+        var seenIds = Set<String>()
+        var allSucceeded = true
+
+        while pagesFetched < maxPages {
+            var comps = URLComponents()
+            comps.queryItems = [
+                URLQueryItem(name: "Recursive", value: "true"),
+                URLQueryItem(name: "IncludeItemTypes", value: "Movie,Series,Episode,BoxSet"),
+                URLQueryItem(name: "Filters", value: filterValue),
+                URLQueryItem(name: "SortBy", value: sortBy),
+                URLQueryItem(name: "SortOrder", value: sortOrder),
+                URLQueryItem(name: "StartIndex", value: String(startIndex)),
+                URLQueryItem(name: "Limit", value: String(pageSize)),
+                URLQueryItem(name: "EnableImageTypes", value: "Primary,Backdrop,Thumb,Logo"),
+                URLQueryItem(name: "Fields", value: standardItemFields)
+            ]
+            let q = comps.percentEncodedQuery ?? ""
+            let outcome = await fetchItemsWithStatus(path: "/Users/\(userId)/Items?\(q)", stamp: stamp)
+            guard isCurrent(stamp) else { return ([], false) }
+            guard outcome.didSucceed else {
+                allSucceeded = false
+                break
+            }
+            pagesFetched += 1
+            serverTotal = max(serverTotal, outcome.total)
+            for item in outcome.items where seenIds.insert(item.Id).inserted {
+                accumulated.append(item)
+            }
+            if outcome.items.isEmpty || accumulated.count >= serverTotal || outcome.items.count < pageSize {
+                break
+            }
+            startIndex += outcome.items.count
+        }
+
+        if !allSucceeded {
+            let fallback = cachedFavoriteItems
+                .filter { !explicitlyUnfavoritedIds.contains($0.Id) }
+                .map { overlayLiveUserData(on: $0) }
+                .filter { item in
+                    guard let watchedFilter else { return true }
+                    return isEffectivelyPlayed(item) == watchedFilter
+                }
+            return (fallback, false)
+        }
+
+        let serverFavIds = Set(accumulated.map(\.Id))
+        let updatedFavIds: Set<String>
+        if watchedFilter == nil {
+            if serverTotal > accumulated.count {
+                updatedFavIds = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
+            } else {
+                updatedFavIds = serverFavIds.subtracting(explicitlyUnfavoritedIds)
+            }
+        } else {
+            updatedFavIds = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
+        }
+        if favoriteItemIds != updatedFavIds {
+            favoriteItemIds = updatedFavIds
+            persistKnownUserDataSets()
+        }
+
+        let overlaid = accumulated
             .filter { !explicitlyUnfavoritedIds.contains($0.Id) }
             .map { overlayLiveUserData(on: $0) }
-        if sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
+        if watchedFilter == nil && sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
             self.cachedFavoriteItems = overlaid
         }
         if let watchedFilter {
-            return overlaid.filter { isEffectivelyPlayed($0) == watchedFilter }
+            return (overlaid.filter { isEffectivelyPlayed($0) == watchedFilter }, true)
         }
-        return overlaid
+        return (overlaid, true)
     }
 
     func removeFromContinueWatching(itemId: String) async {

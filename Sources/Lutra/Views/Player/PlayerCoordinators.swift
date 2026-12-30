@@ -118,6 +118,7 @@ enum MiniPlayerWindowCoordinator {
 
 // MARK: - HUD Interaction Clock & Geometry Cache
 
+@MainActor
 final class InteractionClock {
     var hudShownAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     var lastActiveTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()

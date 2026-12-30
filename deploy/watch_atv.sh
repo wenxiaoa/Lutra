@@ -1,21 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SPARSEBUNDLE="/Volumes/T7_Shield/XcodeDev.sparsebundle"
-MOUNT_POINT="/Volumes/XcodeDev"
-XCODE_APP="$MOUNT_POINT/Xcode.app"
+XCODE_VOLUME="${LUTRA_XCODE_VOLUME:-}"
+XCODE_SPARSEBUNDLE="${LUTRA_XCODE_SPARSEBUNDLE:-}"
+if [[ -n "$XCODE_VOLUME" && ! -d "$XCODE_VOLUME" && -n "$XCODE_SPARSEBUNDLE" && -d "$XCODE_SPARSEBUNDLE" ]]; then
+  echo "==> Mounting Xcode disk image ($XCODE_VOLUME)..."
+  diskutil image attach "$XCODE_SPARSEBUNDLE" >/dev/null
+fi
 
-if [ ! -d "$XCODE_APP" ]; then
-  if [ -d "$SPARSEBUNDLE" ]; then
-    echo "==> Mounting XcodeDev..."
-    hdiutil attach "$SPARSEBUNDLE" -nobrowse -quiet
-  else
-    echo "Error: $SPARSEBUNDLE not found. Please connect Samsung T7 Shield SSD."
-    exit 1
+XCODE_DEV_DIR=""
+if [[ -n "$XCODE_VOLUME" && -d "$XCODE_VOLUME/Xcode.app/Contents/Developer" ]]; then
+  XCODE_DEV_DIR="$XCODE_VOLUME/Xcode.app/Contents/Developer"
+elif [[ -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+  XCODE_DEV_DIR="/Applications/Xcode.app/Contents/Developer"
+else
+  CURRENT_DEV="$(xcode-select -p 2>/dev/null || true)"
+  if [[ "$CURRENT_DEV" == *".app/Contents/Developer" && -d "$CURRENT_DEV" ]]; then
+    XCODE_DEV_DIR="$CURRENT_DEV"
   fi
 fi
 
-export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+if [[ -z "$XCODE_DEV_DIR" ]]; then
+  echo "ERROR: Xcode.app not found. Set LUTRA_XCODE_VOLUME or install /Applications/Xcode.app."
+  exit 1
+fi
+
+XCODE_APP="${XCODE_DEV_DIR%/Contents/Developer}"
+export DEVELOPER_DIR="$XCODE_DEV_DIR"
 
 echo "==> Checking paired Apple TV devices..."
 PAIRED_TV=$(xcrun devicectl list devices 2>/dev/null | grep -i "Apple TV" || true)

@@ -32,7 +32,7 @@ final class EmbyService: ObservableObject {
     @Published var credentialWarning: String?
 
     // Zero-latency local playback progress cache + library/favorites customization revision counters
-    @Published var localPlaybackSnapshots: [String: (seconds: Double, duration: Double, updatedAt: Date)] = [:]
+    @Published var localPlaybackSnapshots: [String: LocalPlaybackSnapshot] = [:]
     @Published var libraryPrefsRevision: Int = 0
     @Published var favoritesRevision: Int = 0
     @Published var cachedFavoriteItems: [EmbyItem] = []
@@ -50,13 +50,6 @@ final class EmbyService: ObservableObject {
     var confirmedFavoriteBaseline: [String: (wasFavorite: Bool, wasExplicitUnfav: Bool, cachedItem: EmbyItem?)] = [:]
     var inFlightFavoriteCount: [String: Int] = [:]
     var latestFailedFavoriteSeq: [String: UInt64] = [:]
-    struct ConfirmedPlayedBaseline {
-        var wasPlayed: Bool
-        var wasExplicitUnplayed: Bool
-        var wasVerified: Bool
-        var snapshot: (seconds: Double, duration: Double, updatedAt: Date)?
-        var removedResumeItems: [EmbyItem]
-    }
 
     var playedActionSequence: [String: UInt64] = [:]
     var confirmedPlayedBaseline: [String: ConfirmedPlayedBaseline] = [:]

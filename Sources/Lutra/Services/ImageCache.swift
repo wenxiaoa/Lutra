@@ -11,10 +11,10 @@ import CryptoKit
 
 // MARK: - High-Performance Native Image Pipeline (Eager Off-Main-Thread ImageIO Decode + Memory/Disk Cache)
 
-final class ImagePipeline {
+final class ImagePipeline: @unchecked Sendable {
     static let shared = ImagePipeline()
 
-    private final class InFlightEntry {
+    private final class InFlightEntry: @unchecked Sendable {
         let id = UUID()
         var task: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<PlatformImage?, Never>] = [:]
@@ -230,7 +230,7 @@ final class ImagePipeline {
         cancelledCont?.resume(returning: nil)
     }
 
-    private static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> (PlatformImage, Int)? {
+    static func decodeBitmapOffMainThread(data: Data, maxPixelSize: Int) -> (PlatformImage, Int)? {
         let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(data as CFData, srcOptions as CFDictionary) else {
             guard let fallback = PlatformImage(data: data) else { return nil }

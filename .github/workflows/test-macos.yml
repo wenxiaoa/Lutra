@@ -1,0 +1,73 @@
+name: Test macOS (Lutra)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "Sources/**"
+      - "Tests/**"
+      - "Package.swift"
+      - "VERSION"
+      - "tvOS/project.yml"
+      - ".github/workflows/test-macos.yml"
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-macos:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_APP" ]; then
+            sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Verify single-source VERSION consistency
+        run: |
+          set -euo pipefail
+          source VERSION
+          CLIENT_VER=$(grep -oE 'fallbackVersion = "[^"]+"' Sources/Lutra/Services/ClientIdentity.swift | cut -d'"' -f2)
+          CLIENT_BUILD=$(grep -oE 'fallbackBuild = "[^"]+"' Sources/Lutra/Services/ClientIdentity.swift | cut -d'"' -f2)
+          TV_VER=$(grep -oE 'MARKETING_VERSION: "[^"]+"' tvOS/project.yml | head -n1 | cut -d'"' -f2)
+          TV_BUILD=$(grep -oE 'CURRENT_PROJECT_VERSION: "[^"]+"' tvOS/project.yml | head -n1 | cut -d'"' -f2)
+          echo "VERSION=${LUTRA_VERSION} (${LUTRA_BUILD})"
+          echo "ClientIdentity=${CLIENT_VER} (${CLIENT_BUILD})"
+          echo "tvOS=${TV_VER} (${TV_BUILD})"
+          test "$CLIENT_VER" = "$LUTRA_VERSION"
+          test "$CLIENT_BUILD" = "$LUTRA_BUILD"
+          test "$TV_VER" = "$LUTRA_VERSION"
+          test "$TV_BUILD" = "$LUTRA_BUILD"
+
+      - name: Verify no personal team ID or secrets in tracked files
+        run: |
+          set -euo pipefail
+          ! grep -rnE "DEVELOPMENT_TEAM\s*=" tvOS/LutraTV.xcodeproj/project.pbxproj
+
+      - name: Install libmpv build dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install mpv pkg-config molten-vk
+
+      - name: Build with complete strict concurrency checks
+        run: |
+          set -euo pipefail
+          BUILD_LOG=$(mktemp)
+          swift build -Xswiftc -strict-concurrency=complete >"$BUILD_LOG" 2>&1
+          cat "$BUILD_LOG"
+          WARNINGS=$(grep -cE 'Sources/(Lutra|CMPV)/.*warning:' "$BUILD_LOG" || true)
+          echo "Strict concurrency warnings in Sources/(Lutra|CMPV): $WARNINGS"
+          test "$WARNINGS" -eq 0
+
+      - name: Run Swift unit & regression tests
+        run: |
+          swift test

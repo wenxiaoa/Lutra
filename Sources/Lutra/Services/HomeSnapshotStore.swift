@@ -271,17 +271,22 @@ extension EmbyService {
 
         guard stampValid, hook.hasReportedStart() else { return }
         let pausedTicks = Int64(max(currentPos, 0) * 10_000_000)
+        let itemId = hook.item.Id
+        let mediaSourceId = hook.mediaSourceId
+        let playSessionId = hook.playSessionId
+        let playMethod = hook.playMethod
+        let hookStamp = hook.stamp
 
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor [weak self] in
-                await self?.reportPlaybackProgress(
-                    itemId: hook.item.Id,
-                    mediaSourceId: hook.mediaSourceId,
-                    playSessionId: hook.playSessionId,
+            group.addTask {
+                await self.reportPlaybackProgress(
+                    itemId: itemId,
+                    mediaSourceId: mediaSourceId,
+                    playSessionId: playSessionId,
                     positionTicks: pausedTicks,
                     isPaused: true,
-                    playMethod: hook.playMethod,
-                    stamp: hook.stamp
+                    playMethod: playMethod,
+                    stamp: hookStamp
                 )
             }
             group.addTask {
@@ -320,15 +325,19 @@ extension EmbyService {
 
         guard stampValid, didStart else { return }
         let stopTicks = Int64(max(finalPos, 0) * 10_000_000)
+        let itemId = hook.item.Id
+        let mediaSourceId = hook.mediaSourceId
+        let playSessionId = hook.playSessionId
+        let hookStamp = hook.stamp
 
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { @MainActor [weak self] in
-                await self?.reportPlaybackStopped(
-                    itemId: hook.item.Id,
-                    mediaSourceId: hook.mediaSourceId,
-                    playSessionId: hook.playSessionId,
+            group.addTask {
+                await self.reportPlaybackStopped(
+                    itemId: itemId,
+                    mediaSourceId: mediaSourceId,
+                    playSessionId: playSessionId,
                     positionTicks: stopTicks,
-                    stamp: hook.stamp
+                    stamp: hookStamp
                 )
             }
             group.addTask {

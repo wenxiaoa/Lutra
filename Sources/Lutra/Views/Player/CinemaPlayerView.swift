@@ -1291,18 +1291,22 @@ struct CinemaPlayerView: View {
             }
 
             if let ms = activeSource {
-                for (i, sub) in externalSubStreams.enumerated() {
+                var didSelectExternal = false
+                for sub in externalSubStreams {
                     if let subURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
                         let shouldAutoSelect: Bool = {
-                            if effectiveSubOff || hasAutoSelectedSavedSub { return false }
                             if let wanted = request.preferredSubtitleStreamIndex {
-                                return wanted == sub.Index
+                                return !effectiveSubOff && !hasAutoSelectedSavedSub && wanted == sub.Index
                             }
-                            if let subLang = effectiveSubLang, !subLang.isEmpty {
-                                return (sub.Language ?? "").localizedCaseInsensitiveContains(subLang) && i == 0
-                            }
-                            return embeddedSubStreams.isEmpty && i == 0
+                            return SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+                                trackLang: sub.Language,
+                                preferSubDisabled: effectiveSubOff,
+                                hasSavedLocalSubtitle: hasAutoSelectedSavedSub,
+                                preferredSubLang: effectiveSubLang,
+                                alreadySelectedExternal: didSelectExternal
+                            )
                         }()
+                        if shouldAutoSelect { didSelectExternal = true }
                         externalSubsToAttach.append(ExternalServerSubtitle(
                             url: subURL.absoluteString,
                             title: sub.readableTitle,
@@ -1524,12 +1528,12 @@ struct CinemaPlayerView: View {
             object: playerItem,
             queue: .main
         ) { note in
+            let errDesc = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
             MainActor.assumeIsolated {
                 guard self.sessionLifecycle.isCurrent(sessionGeneration) else { return }
-                let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 self.avIsPlaying = false
                 self.streamError = EmbyService.sanitizePlayerErrorMessage(
-                    err?.localizedDescription ?? "AVPlayer playback failed to complete"
+                    errDesc ?? "AVPlayer playback failed to complete"
                 )
             }
         }

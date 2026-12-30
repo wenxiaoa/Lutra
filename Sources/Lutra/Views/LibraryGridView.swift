@@ -55,22 +55,26 @@ struct LibraryGridView: View {
     let onOpenItem: (EmbyItem) -> Void
     let onPlayItem: (PlaybackLaunchRequest) -> Void
 
-    @ViewState private var items: [EmbyItem] = []
+    @ViewState private var queryState = LibraryQueryPaginationState<EmbyItem>()
     @ViewState private var genres: [String] = []
     @ViewState private var selectedGenre: String = ""
     @ViewState private var watchedFilter: WatchedStatusFilter = .all
-    @ViewState private var totalCount: Int = 0
     @ViewState private var sortOption: LibrarySortOption = .latest
-    @ViewState private var isLoading = false
-    @ViewState private var isLoadingMore = false
-    @ViewState private var loadError: String? = nil
-    @ViewState private var queryGeneration: UInt64 = 0
     @ViewState private var nextPageTask: Task<Void, Never>? = nil
     @ViewState private var hoveredWatchedFilter: WatchedStatusFilter? = nil
     @ViewState private var isGenreHovered: Bool = false
     @ViewState private var isSortHovered: Bool = false
 
     private let pageSize = 36
+
+    private var items: [EmbyItem] { queryState.items }
+    private var totalCount: Int { queryState.totalCount }
+    private var isLoading: Bool { queryState.isLoading }
+    private var isLoadingMore: Bool { queryState.isLoadingMore }
+    private var loadError: String? { queryState.loadError }
+    private var currentQueryKey: String {
+        "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")|\(isFavoriteOnly)|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(selectedGenre)"
+    }
 
     private var headerSubtitleText: String {
         if let subtitle, !subtitle.isEmpty {
@@ -249,6 +253,35 @@ struct LibraryGridView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 120)
                 } else {
+                    if let loadError {
+                        HStack(spacing: 12) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.orange)
+                            Text(loadError)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(0.84))
+                            Spacer()
+                            Button("重试") {
+                                Task { await reloadFromScratch() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 5)
+                            .background(Color.white, in: Capsule())
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.12), lineWidth: 0.8))
+                        )
+                        .padding(.horizontal, 40)
+                    }
+
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 168, maximum: 196), spacing: 22)],
                         spacing: 28
@@ -298,7 +331,7 @@ struct LibraryGridView: View {
         .onDisappear {
             nextPageTask?.cancel()
             nextPageTask = nil
-            queryGeneration &+= 1
+            queryState.cancelAndInvalidate()
         }
         .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")") {
             selectedGenre = ""
@@ -308,7 +341,7 @@ struct LibraryGridView: View {
                 genres = []
             }
         }
-        .task(id: "\(parentId ?? "")|\(includeItemTypes ?? "")|\(personId ?? "")|\(isFavoriteOnly)|\(sortOption.rawValue)|\(watchedFilter.rawValue)|\(selectedGenre)") {
+        .task(id: currentQueryKey) {
             await reloadFromScratch()
         }
     }
@@ -316,11 +349,8 @@ struct LibraryGridView: View {
     private func reloadFromScratch() async {
         nextPageTask?.cancel()
         nextPageTask = nil
-        queryGeneration &+= 1
-        let gen = queryGeneration
-        isLoadingMore = false
-        isLoading = true
-        loadError = nil
+        let key = currentQueryKey
+        let gen = queryState.beginFirstPage(queryKey: key)
         let result = await emby.fetchLibraryPageResult(
             parentId: parentId,
             includeItemTypes: includeItemTypes,
@@ -333,22 +363,19 @@ struct LibraryGridView: View {
             startIndex: 0,
             limit: pageSize
         )
-        guard !Task.isCancelled, queryGeneration == gen else { return }
-        if result.didSucceed {
-            self.items = result.items
-            self.totalCount = result.total
-            self.loadError = nil
-        } else {
-            self.loadError = "加载失败，请检查网络连接"
-        }
-        isLoading = false
+        guard !Task.isCancelled else { return }
+        queryState.finishFirstPage(
+            generation: gen,
+            queryKey: key,
+            items: result.items,
+            total: result.total,
+            didSucceed: result.didSucceed
+        )
     }
 
     private func scheduleLoadNextPageIfNeeded() {
-        guard !isLoading && !isLoadingMore && items.count < totalCount else { return }
-        let gen = queryGeneration
-        let startIdx = items.count
-        isLoadingMore = true
+        let key = currentQueryKey
+        guard let nextReq = queryState.beginNextPage(queryKey: key) else { return }
         nextPageTask?.cancel()
         nextPageTask = Task {
             let next = await emby.fetchLibraryPageResult(
@@ -360,25 +387,19 @@ struct LibraryGridView: View {
                 isFavorite: isFavoriteOnly,
                 watchedFilter: watchedFilter.boolValue,
                 genre: selectedGenre.isEmpty ? nil : selectedGenre,
-                startIndex: startIdx,
+                startIndex: nextReq.startIndex,
                 limit: pageSize
             )
-            guard !Task.isCancelled, queryGeneration == gen else {
-                if queryGeneration == gen {
-                    isLoadingMore = false
-                }
+            guard !Task.isCancelled else {
+                queryState.cancelNextPage(generation: nextReq.generation)
                 return
             }
-            if next.didSucceed {
-                let existing = Set(items.map(\.Id))
-                for newItem in next.items where !existing.contains(newItem.Id) {
-                    items.append(newItem)
-                }
-                if next.total > 0 {
-                    totalCount = next.total
-                }
-            }
-            isLoadingMore = false
+            queryState.finishNextPage(
+                generation: nextReq.generation,
+                items: next.items,
+                total: next.total,
+                didSucceed: next.didSucceed
+            )
             nextPageTask = nil
         }
     }

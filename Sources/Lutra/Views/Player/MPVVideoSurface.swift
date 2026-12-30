@@ -3,7 +3,7 @@ import AppKit
 import Observation
 import QuartzCore
 import os
-import CMPV
+@preconcurrency import CMPV
 
 // Shared PlaybackBufferProfile, MPVTrackItem, MPVChapterItem, ExternalServerSubtitle,
 // ASSRenderMode, MPVTimelineState & MPVSubtitleState are defined in Sources/Lutra/Models/PlayerSharedModels.swift.
@@ -13,7 +13,7 @@ import CMPV
 struct MPVVideoSurface: NSViewRepresentable, Equatable {
     let controller: MPVPlayerController
 
-    static func == (lhs: MPVVideoSurface, rhs: MPVVideoSurface) -> Bool {
+    nonisolated static func == (lhs: MPVVideoSurface, rhs: MPVVideoSurface) -> Bool {
         lhs.controller === rhs.controller
     }
 
@@ -29,7 +29,7 @@ struct MPVVideoSurface: NSViewRepresentable, Equatable {
 final class MPVHostView: NSView {
     private weak var controller: MPVPlayerController?
     private let renderBridge: CMPVRenderBridge
-    private var windowObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var windowObservers: [NSObjectProtocol] = []
 
     init(controller: MPVPlayerController) {
         self.controller = controller
@@ -79,7 +79,9 @@ final class MPVHostView: NSView {
                 object: win,
                 queue: .main
             ) { [weak self] _ in
-                self?.syncScaleAndRedraw()
+                MainActor.assumeIsolated {
+                    self?.syncScaleAndRedraw()
+                }
             }
             windowObservers.append(token)
         }
@@ -111,7 +113,7 @@ final class MPVHostView: NSView {
 
 /// Retained C-callback trampoline for `mpv_set_wakeup_callback` so libmpv can never dereference
 /// a deallocating `MPVAsyncEngine`. Invalidated under lock before `mpv_terminate_destroy`.
-private final class MPVWakeupBox {
+private final class MPVWakeupBox: @unchecked Sendable {
     private var lock = os_unfair_lock()
     private weak var engine: MPVAsyncEngine?
     private var invalidated = false
@@ -135,7 +137,7 @@ private final class MPVWakeupBox {
     }
 }
 
-private final class MPVAsyncEngine {
+private final class MPVAsyncEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.embytv.mpv.engine", qos: .userInitiated)
     private var mpv: OpaquePointer?
     private var wakeupBox: MPVWakeupBox?
@@ -145,10 +147,10 @@ private final class MPVAsyncEngine {
     private var activeGeneration: UInt64 = 0
     private var lastTimePublish: CFAbsoluteTime = 0
 
-    var onReadyForRenderContext: ((OpaquePointer) -> Void)?
-    var onStateEvent: ((UInt64, MPVEngineSnapshotUpdate) -> Void)?
+    var onReadyForRenderContext: (@MainActor @Sendable (OpaquePointer) -> Void)?
+    var onStateEvent: (@MainActor @Sendable (UInt64, MPVEngineSnapshotUpdate) -> Void)?
 
-    enum MPVEngineSnapshotUpdate {
+    enum MPVEngineSnapshotUpdate: Sendable {
         case pause(Bool)
         case buffering(Bool)
         case firstFrameReady
@@ -292,8 +294,10 @@ private final class MPVAsyncEngine {
         }, retainedBoxPtr)
 
         let readyCB = onReadyForRenderContext
+        let handleBits = Int(bitPattern: handle)
         DispatchQueue.main.async {
-            readyCB?(handle)
+            guard let ptr = OpaquePointer(bitPattern: handleBits) else { return }
+            readyCB?(ptr)
         }
     }
 
@@ -1105,7 +1109,7 @@ final class MPVPlayerController: ObservableObject {
 
     func captureVideoScreenshot(
         suggestedTitle: String,
-        completion: @escaping @MainActor (Result<URL, Error>) -> Void
+        completion: @escaping @MainActor @Sendable (Result<URL, Error>) -> Void
     ) {
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)

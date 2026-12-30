@@ -445,7 +445,7 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
         var buildMenu: ((AppKitMenuBuilder) -> Void)?
         private var retainedDispatcher: AppKitMenuActionDispatcher?
         private var hoverTrackingArea: NSTrackingArea?
-        private var windowResignObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var windowResignObserver: NSObjectProtocol?
         private var isPointerInside = false
 
         deinit {
@@ -474,7 +474,9 @@ struct NativeAppKitMenuHitTarget: NSViewRepresentable {
                     object: win,
                     queue: .main
                 ) { [weak self] _ in
-                    self?.resetHoverState()
+                    MainActor.assumeIsolated {
+                        self?.resetHoverState()
+                    }
                 }
             }
         }
