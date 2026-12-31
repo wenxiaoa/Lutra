@@ -1,6 +1,7 @@
 name: Test macOS (Lutra)
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main ]
     paths:
@@ -29,6 +30,7 @@ jobs:
             sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           fi
           xcodebuild -version
+          swift --version
 
       - name: Verify single-source VERSION consistency
         run: |
@@ -62,8 +64,8 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_LOG=$(mktemp)
-          swift build -Xswiftc -strict-concurrency=complete >"$BUILD_LOG" 2>&1
-          cat "$BUILD_LOG"
+          trap 'rm -f "$BUILD_LOG"' EXIT
+          swift build -Xswiftc -strict-concurrency=complete 2>&1 | tee "$BUILD_LOG"
           WARNINGS=$(grep -cE 'Sources/(Lutra|CMPV)/.*warning:' "$BUILD_LOG" || true)
           echo "Strict concurrency warnings in Sources/(Lutra|CMPV): $WARNINGS"
           test "$WARNINGS" -eq 0

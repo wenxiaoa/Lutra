@@ -296,8 +296,10 @@ private final class MPVAsyncEngine: @unchecked Sendable {
         let readyCB = onReadyForRenderContext
         let handleBits = Int(bitPattern: handle)
         DispatchQueue.main.async {
-            guard let ptr = OpaquePointer(bitPattern: handleBits) else { return }
-            readyCB?(ptr)
+            MainActor.assumeIsolated {
+                guard let ptr = OpaquePointer(bitPattern: handleBits) else { return }
+                readyCB?(ptr)
+            }
         }
     }
 
@@ -695,7 +697,9 @@ private final class MPVAsyncEngine: @unchecked Sendable {
         let gen = activeGeneration
         let cb = onStateEvent
         DispatchQueue.main.async {
-            cb?(gen, update)
+            MainActor.assumeIsolated {
+                cb?(gen, update)
+            }
         }
     }
 
@@ -841,21 +845,17 @@ final class MPVPlayerController: ObservableObject {
         self.attachedBridge = renderBridge
 
         engine.onReadyForRenderContext = { [weak self] handle in
-            Task { @MainActor in
-                guard let self, !self.isShutDown else { return }
-                self.readyHandle = handle
-                if let bridge = self.attachedBridge {
-                    bridge.attachMPVHandle(handle)
-                }
-                self.pendingLoadAction?()
-                self.pendingLoadAction = nil
+            guard let self, !self.isShutDown else { return }
+            self.readyHandle = handle
+            if let bridge = self.attachedBridge {
+                bridge.attachMPVHandle(handle)
             }
+            self.pendingLoadAction?()
+            self.pendingLoadAction = nil
         }
 
         engine.onStateEvent = { [weak self] generation, event in
-            Task { @MainActor in
-                self?.applyEngineUpdate(event, generation: generation)
-            }
+            self?.applyEngineUpdate(event, generation: generation)
         }
 
         engine.start(renderBridge: renderBridge, bufferProfile: bufferProfile)
