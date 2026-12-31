@@ -369,7 +369,8 @@ private final class MPVAsyncEngine: @unchecked Sendable {
                 completion(false)
                 return
             }
-            var cStrings: [UnsafePointer<CChar>?] = ["screenshot-to-file", path, "video"].map { UnsafePointer(strdup($0)) }
+            let args: [String] = ["screenshot-to-file", path, "video"]
+            var cStrings: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) }
             cStrings.append(nil)
             defer {
                 for ptr in cStrings where ptr != nil {
