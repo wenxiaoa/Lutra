@@ -840,29 +840,31 @@ struct TVCinemaPlayerView: View {
         let defaultSavedId = savedLocalEntries.first(where: { $0.0.isSelectedDefault })?.0.id
 
         var externalSubs: [ExternalServerSubtitle] = []
-        var didSelectExternal = false
         if let ms = stream.mediaSource, let streams = ms.MediaStreams {
-            for s in streams where s.Type == "Subtitle" && s.IsExternal == true {
-                if let subURL = emby.externalSubtitleURL(itemId: targetItem.Id, mediaSourceId: ms.Id, stream: s) {
-                    let autoSelect = SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
-                        trackLang: s.Language,
-                        preferSubDisabled: preferSubDisabled,
-                        hasSavedLocalSubtitle: hasExplicitDefaultLocalSub,
-                        preferredSubLang: seriesMem?.preferredSubLang,
-                        alreadySelectedExternal: didSelectExternal
-                    )
-                    if autoSelect { didSelectExternal = true }
-                    externalSubs.append(
-                        ExternalServerSubtitle(
-                            id: "srv-\(s.Index)",
-                            title: s.DisplayTitle ?? s.Language ?? "外挂字幕",
-                            lang: s.Language ?? "chi",
-                            url: subURL,
-                            isLocalFile: false,
-                            autoSelect: autoSelect
-                        )
-                    )
+            let candidateExternalSubs: [(stream: EmbyMediaStream, url: URL)] = streams
+                .filter { $0.Type == "Subtitle" && $0.IsExternal == true }
+                .compactMap { s in
+                    guard let subURL = emby.externalSubtitleURL(itemId: targetItem.Id, mediaSourceId: ms.Id, stream: s) else { return nil }
+                    return (s, subURL)
                 }
+            let bestExternalIdx = SubtitleSelectionPolicy.bestExternalSubtitleIndex(
+                trackLanguages: candidateExternalSubs.map { $0.stream.Language },
+                preferSubDisabled: preferSubDisabled,
+                hasSavedLocalSubtitle: hasExplicitDefaultLocalSub,
+                preferredSubLang: seriesMem?.preferredSubLang
+            )
+            for (idx, entry) in candidateExternalSubs.enumerated() {
+                let s = entry.stream
+                externalSubs.append(
+                    ExternalServerSubtitle(
+                        id: "srv-\(s.Index)",
+                        title: s.DisplayTitle ?? s.Language ?? "外挂字幕",
+                        lang: s.Language ?? "chi",
+                        url: entry.url,
+                        isLocalFile: false,
+                        autoSelect: idx == bestExternalIdx
+                    )
+                )
             }
         }
         for (saved, localURL) in savedLocalEntries {

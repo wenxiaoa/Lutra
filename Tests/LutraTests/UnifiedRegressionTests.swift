@@ -1366,3 +1366,299 @@ extension UnifiedRegressionTests {
         XCTAssertEqual(svc.overlayLiveUserData(on: movie).resumeSeconds, 0, accuracy: 0.1)
     }
 }
+
+// Independent review of Lutra 1.4.0. All traffic goes through OrderedMockURLProtocol.
+extension UnifiedRegressionTests {
+    private func review140Movie() throws -> EmbyItem {
+        try decodeItem(#"{"Id":"m1","Name":"Movie","Type":"Movie","RunTimeTicks":18000000000}"#)
+    }
+
+    private func awaitHomeSnapshot(at snapshotURL: URL, after date: Date) async throws -> HomeSnapshotCache {
+        for _ in 0..<120 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            if let data = try? Data(contentsOf: snapshotURL),
+               let snap = try? JSONDecoder().decode(HomeSnapshotCache.self, from: data),
+               snap.savedAt > date { return snap }
+        }
+        throw NSError(domain: "Missing isolated home snapshot", code: 140)
+    }
+
+    private func check140Home(resume: Int, next: Int) async throws {
+        let svc = try seedActiveService()
+        let m = try review140Movie()
+        svc.recordLocalPlaybackProgress(item: m, seconds: 240, knownDuration: 1800)
+        svc.nextUpItems = [try decodeItem(#"{"Id":"ep2","Name":"Next","Type":"Episode"}"#)]
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["m1"])
+        let profile = try XCTUnwrap(svc.activeProfileId)
+        let snapshotURL = try XCTUnwrap(svc.homeSnapshotFileURL(for: profile))
+        await Task.yield()
+        await svc.drainSnapshotOperationsForTesting()
+        let start = Date()
+        svc.persistCurrentHomeSnapshot(for: profile, delayNanoseconds: 0)
+        let prior = try await awaitHomeSnapshot(at: snapshotURL, after: start)
+        XCTAssertEqual(prior.resumeItems.map(\.Id), ["m1"])
+        XCTAssertEqual(prior.nextUpItems.map(\.Id), ["ep2"])
+        OrderedMockURLProtocol.reset { req in
+            let path = req.url!.path
+            let status = path.hasSuffix("/Items/Resume") ? resume : (path.hasSuffix("/Shows/NextUp") ? next : 200)
+            return (HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+        }
+        await svc.fetchHomeContent(force: true)
+        let written = try await awaitHomeSnapshot(at: snapshotURL, after: prior.savedAt)
+        XCTAssertEqual(written.resumeItems.map(\.Id), resume == 200 ? [] : ["m1"], "Resume in snapshot")
+        XCTAssertEqual(written.nextUpItems.map(\.Id), next == 200 ? [] : ["ep2"], "NextUp in snapshot")
+        let paths = OrderedMockURLProtocol.snapshotRecordedRequests().compactMap { $0.url?.path }
+        XCTAssertTrue(paths.contains { $0.hasSuffix("/Items/Resume") })
+        XCTAssertTrue(paths.contains { $0.hasSuffix("/Shows/NextUp") })
+        XCTAssertEqual(svc.resumeItems.map(\.Id), resume == 200 ? [] : ["m1"])
+        XCTAssertEqual(svc.nextUpItems.map(\.Id), next == 200 ? [] : ["ep2"])
+    }
+
+    func testReview140HomeResume503() async throws { try await check140Home(resume: 503, next: 200) }
+    func testReview140HomeNext503() async throws { try await check140Home(resume: 200, next: 503) }
+    func testReview140HomeSuccessfulEmptyControl() async throws { try await check140Home(resume: 200, next: 200) }
+
+    func testReview140StaleFullFavoriteRead() async throws {
+        let svc = try seedActiveService()
+        let m = try review140Movie()
+        let entered = expectation(description: "server captured empty list")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            if req.httpMethod == "GET" {
+                entered.fulfill()
+                if gate.wait(timeout: .now() + 6) == .timedOut { XCTFail("GET gate timed out") }
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let read = Task { await svc.fetchAllFavoritesResult() }
+        await fulfillment(of: [entered], timeout: 3)
+        let ok = await svc.setFavorite(itemId: m.Id, favorite: true, itemSnapshot: m)
+        XCTAssertTrue(ok)
+        XCTAssertTrue(svc.favoriteItemIds.contains(m.Id))
+        XCTAssertTrue(svc.cachedFavoriteItems.contains { $0.Id == m.Id })
+        gate.signal()
+        _ = await read.value
+        XCTAssertTrue(svc.favoriteItemIds.contains(m.Id), "Late older GET erased acknowledged favorite")
+        XCTAssertTrue(svc.cachedFavoriteItems.contains { $0.Id == m.Id }, "Late older GET erased favorite card")
+    }
+
+    func testReview140DelayedFirstFavoriteAck() async throws {
+        let svc = try seedActiveService()
+        let m = try review140Movie()
+        let entered = expectation(description: "first POST accepted, delay response only")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            var status = 204
+            if req.httpMethod == "POST" {
+                if OrderedMockURLProtocol.snapshotRecordedRequests().filter({ $0.httpMethod == "POST" }).count == 1 {
+                    entered.fulfill()
+                    if gate.wait(timeout: .now() + 6) == .timedOut { XCTFail("POST gate timed out") }
+                } else {
+                    status = 500
+                }
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let first = Task { await svc.setFavorite(itemId: m.Id, favorite: true, itemSnapshot: m) }
+        await fulfillment(of: [entered], timeout: 3)
+        let second = await svc.setFavorite(itemId: m.Id, favorite: false, itemSnapshot: m)
+        let third = await svc.setFavorite(itemId: m.Id, favorite: true, itemSnapshot: m)
+        XCTAssertTrue(second)
+        XCTAssertFalse(third)
+        XCTAssertFalse(svc.favoriteItemIds.contains(m.Id))
+        gate.signal()
+        let firstOK = await first.value
+        XCTAssertTrue(firstOK)
+        XCTAssertEqual(OrderedMockURLProtocol.snapshotRecordedRequests().compactMap(\.httpMethod), ["POST", "DELETE", "POST"])
+        XCTAssertFalse(svc.favoriteItemIds.contains(m.Id), "Old ACK beat newer successful DELETE")
+        XCTAssertFalse(svc.cachedFavoriteItems.contains { $0.Id == m.Id }, "Old ACK revived favorite card")
+    }
+
+    // Proposed product criterion. Regional variants should outrank a generic language match.
+    func testReview140TraditionalPreferenceBeforeFallback() {
+        var choice: String?
+        for lang in ["zh-Hans", "zh-Hant"] {
+            if SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
+                trackLang: lang,
+                preferSubDisabled: false,
+                hasSavedLocalSubtitle: false,
+                preferredSubLang: "zh-Hant",
+                alreadySelectedExternal: choice != nil
+            ) {
+                choice = lang
+            }
+        }
+        XCTAssertEqual(choice, "zh-Hant")
+    }
+
+    // MARK: - v1.4.1 Additional Coverage for Review Findings
+
+    func testReview140HomeBoth503RetainsRowsAndKeepsSnapshot() async throws {
+        let svc = try seedActiveService()
+        let m = try review140Movie()
+        svc.recordLocalPlaybackProgress(item: m, seconds: 240, knownDuration: 1800)
+        svc.nextUpItems = [try decodeItem(#"{"Id":"ep2","Name":"Next","Type":"Episode"}"#)]
+        let profile = try XCTUnwrap(svc.activeProfileId)
+        let snapshotURL = try XCTUnwrap(svc.homeSnapshotFileURL(for: profile))
+        await svc.drainSnapshotOperationsForTesting()
+        let start = Date()
+        svc.persistCurrentHomeSnapshot(for: profile, delayNanoseconds: 0)
+        let prior = try await awaitHomeSnapshot(at: snapshotURL, after: start)
+
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        await svc.fetchHomeContent(force: true)
+        await svc.drainSnapshotOperationsForTesting()
+
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["m1"])
+        XCTAssertEqual(svc.nextUpItems.map(\.Id), ["ep2"])
+        let persisted = try JSONDecoder().decode(HomeSnapshotCache.self, from: Data(contentsOf: snapshotURL))
+        XCTAssertEqual(persisted.savedAt, prior.savedAt, "Total outage must not overwrite disk snapshot")
+        XCTAssertEqual(persisted.resumeItems.map(\.Id), ["m1"])
+        XCTAssertEqual(persisted.nextUpItems.map(\.Id), ["ep2"])
+    }
+
+    func testReview140HomeSlowRefreshDoesNotOverwriteNewerRefresh() async throws {
+        let svc = try seedActiveService()
+        let slowEntered = expectation(description: "slow refresh resume entered")
+        let gate = DispatchSemaphore(value: 0)
+
+        OrderedMockURLProtocol.reset { req in
+            let path = req.url!.path
+            if path.hasSuffix("/Items/Resume") {
+                let callNum = OrderedMockURLProtocol.snapshotRecordedRequests().filter { $0.url?.path.hasSuffix("/Items/Resume") == true }.count
+                if callNum == 1 {
+                    slowEntered.fulfill()
+                    _ = gate.wait(timeout: .now() + 6)
+                    let oldJSON = #"{"Items":[{"Id":"old-r","Name":"Old","Type":"Movie"}],"TotalRecordCount":1}"#
+                    return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(oldJSON.utf8))
+                } else {
+                    let newJSON = #"{"Items":[{"Id":"new-r","Name":"New","Type":"Movie"}],"TotalRecordCount":1}"#
+                    return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(newJSON.utf8))
+                }
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+        }
+
+        let slowTask = Task { await svc.fetchHomeContent(force: true) }
+        await fulfillment(of: [slowEntered], timeout: 3)
+        await svc.fetchHomeContent(force: true)
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["new-r"])
+
+        gate.signal()
+        await slowTask.value
+        XCTAssertEqual(svc.resumeItems.map(\.Id), ["new-r"], "Slower older home refresh must not overwrite newer refresh")
+    }
+
+    func testReview140FavoriteEmptyWithoutConcurrentMutationStillClears() async throws {
+        let svc = try seedActiveService()
+        let m = try review140Movie()
+        svc.favoriteItemIds = [m.Id]
+        svc.cachedFavoriteItems = [m]
+        OrderedMockURLProtocol.reset { req in
+            (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+             Data(#"{"Items":[],"TotalRecordCount":0}"#.utf8))
+        }
+        let res = await svc.fetchAllFavoritesResult()
+        XCTAssertTrue(res.didSucceed)
+        XCTAssertTrue(res.items.isEmpty)
+        XCTAssertTrue(svc.favoriteItemIds.isEmpty)
+        XCTAssertTrue(svc.cachedFavoriteItems.isEmpty)
+    }
+
+    func testReview140FavoriteConcurrentMutationIsolatedAcrossAccountSwitch() async throws {
+        let profileA = makeProfile(id: "prof-A", name: "Server A", host: "a.example.invalid", userId: "uA")
+        let profileB = makeProfile(id: "prof-B", name: "Server B", host: "b.example.invalid", userId: "uB")
+        sandbox.credentialStore.seedToken("tok-a", for: profileA.id)
+        sandbox.credentialStore.seedToken("tok-b", for: profileB.id)
+        sandbox.defaults.set(try JSONEncoder().encode([profileA, profileB]), forKey: "emby_saved_profiles_v1")
+        sandbox.defaults.set(profileA.id, forKey: "emby_active_profile_id")
+        let svc = sandbox.makeEmbyService(protocolClasses: [OrderedMockURLProtocol.self], autoRestore: true)
+        let m = try review140Movie()
+
+        let entered = expectation(description: "account A favorite POST entered")
+        let gate = DispatchSemaphore(value: 0)
+        OrderedMockURLProtocol.reset { req in
+            if req.httpMethod == "POST" {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + 6)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 204, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let favTask = Task { await svc.setFavorite(itemId: m.Id, favorite: true, itemSnapshot: m) }
+        await fulfillment(of: [entered], timeout: 3)
+
+        XCTAssertTrue(svc.applyProfile(profileB, userInitiated: true))
+        XCTAssertTrue(svc.favoriteItemIds.isEmpty)
+        XCTAssertTrue(svc.cachedFavoriteItems.isEmpty)
+
+        gate.signal()
+        let ok = await favTask.value
+        XCTAssertFalse(ok)
+        XCTAssertTrue(svc.favoriteItemIds.isEmpty, "Account A late favorite ACK must not leak into Account B")
+        XCTAssertTrue(svc.cachedFavoriteItems.isEmpty)
+    }
+
+    func testReview140BoxSetAndContainersAreNotDirectlyPlayable() throws {
+        let movie = try decodeItem(#"{"Id":"m","Name":"Movie","Type":"Movie"}"#)
+        let ep = try decodeItem(#"{"Id":"e","Name":"Ep","Type":"Episode"}"#)
+        let series = try decodeItem(#"{"Id":"s","Name":"Show","Type":"Series"}"#)
+        let season = try decodeItem(#"{"Id":"sn","Name":"Season 1","Type":"Season"}"#)
+        let boxSet = try decodeItem(#"{"Id":"b","Name":"Trilogy","Type":"BoxSet"}"#)
+        let folder = try decodeItem(#"{"Id":"f","Name":"Folder","Type":"Folder"}"#)
+        let collection = try decodeItem(#"{"Id":"c","Name":"Movies","Type":"CollectionFolder"}"#)
+
+        XCTAssertTrue(movie.isDirectlyPlayable)
+        XCTAssertTrue(ep.isDirectlyPlayable)
+        XCTAssertFalse(series.isDirectlyPlayable)
+        XCTAssertFalse(season.isDirectlyPlayable)
+        XCTAssertFalse(boxSet.isDirectlyPlayable)
+        XCTAssertFalse(folder.isDirectlyPlayable)
+        XCTAssertFalse(collection.isDirectlyPlayable)
+    }
+
+    func testReview140SubtitleBestIndexPrefersExactVariantAndFallsBackWhenAbsent() {
+        XCTAssertEqual(
+            SubtitleSelectionPolicy.bestExternalSubtitleIndex(
+                trackLanguages: ["zh-Hans", "zh-Hant"],
+                preferSubDisabled: false,
+                hasSavedLocalSubtitle: false,
+                preferredSubLang: "zh-Hant"
+            ),
+            1
+        )
+        XCTAssertEqual(
+            SubtitleSelectionPolicy.bestExternalSubtitleIndex(
+                trackLanguages: ["zh-Hans", "zh-TW"],
+                preferSubDisabled: false,
+                hasSavedLocalSubtitle: false,
+                preferredSubLang: "zh-Hant"
+            ),
+            1
+        )
+        XCTAssertEqual(
+            SubtitleSelectionPolicy.bestExternalSubtitleIndex(
+                trackLanguages: ["en", "zh-Hans"],
+                preferSubDisabled: false,
+                hasSavedLocalSubtitle: false,
+                preferredSubLang: "zh-Hant"
+            ),
+            1,
+            "Falls back to Simplified Chinese when Traditional is absent"
+        )
+        XCTAssertNil(
+            SubtitleSelectionPolicy.bestExternalSubtitleIndex(
+                trackLanguages: ["zh-Hans", "zh-Hant"],
+                preferSubDisabled: true,
+                hasSavedLocalSubtitle: false,
+                preferredSubLang: "zh-Hant"
+            )
+        )
+    }
+}

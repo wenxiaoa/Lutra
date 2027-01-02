@@ -49,7 +49,12 @@ final class EmbyService: ObservableObject {
     var favoriteActionSequence: [String: UInt64] = [:]
     var confirmedFavoriteBaseline: [String: (wasFavorite: Bool, wasExplicitUnfav: Bool, cachedItem: EmbyItem?)] = [:]
     var inFlightFavoriteCount: [String: Int] = [:]
+    var latestConfirmedFavoriteSeq: [String: UInt64] = [:]
     var latestFailedFavoriteSeq: [String: UInt64] = [:]
+    var favoriteMutationVersion: UInt64 = 0
+    var favoriteItemMutationVersion: [String: UInt64] = [:]
+    var fullFavoritesReadSeq: UInt64 = 0
+    var latestCompletedFullFavoritesReadSeq: UInt64 = 0
 
     var playedActionSequence: [String: UInt64] = [:]
     var confirmedPlayedBaseline: [String: ConfirmedPlayedBaseline] = [:]
@@ -100,6 +105,7 @@ final class EmbyService: ObservableObject {
 
     // Session boundary & concurrency guards
     private var sessionEpoch: UInt64 = 0
+    private var homeFetchGeneration: UInt64 = 0
     private var snapshotSequence: UInt64 = 0
     private var activeLoginAttemptId: UUID?
     let snapshotStore = HomeSnapshotStore()
@@ -253,6 +259,7 @@ final class EmbyService: ObservableObject {
 
     func invalidateSession() {
         sessionEpoch &+= 1
+        homeFetchGeneration &+= 1
         activeLoginAttemptId = nil
         isLoadingHome = false
         viewportProbeWorkerTask?.cancel()
@@ -470,7 +477,13 @@ final class EmbyService: ObservableObject {
         favoriteActionSequence.removeAll()
         confirmedFavoriteBaseline.removeAll()
         inFlightFavoriteCount.removeAll()
+        latestConfirmedFavoriteSeq.removeAll()
         latestFailedFavoriteSeq.removeAll()
+        favoriteMutationVersion = 0
+        favoriteItemMutationVersion.removeAll()
+        fullFavoritesReadSeq = 0
+        latestCompletedFullFavoritesReadSeq = 0
+        homeFetchGeneration &+= 1
         playedActionSequence.removeAll()
         confirmedPlayedBaseline.removeAll()
         inFlightPlayedCount.removeAll()
@@ -599,7 +612,13 @@ final class EmbyService: ObservableObject {
         favoriteActionSequence = [:]
         confirmedFavoriteBaseline = [:]
         inFlightFavoriteCount = [:]
+        latestConfirmedFavoriteSeq = [:]
         latestFailedFavoriteSeq = [:]
+        favoriteMutationVersion = 0
+        favoriteItemMutationVersion = [:]
+        fullFavoritesReadSeq = 0
+        latestCompletedFullFavoritesReadSeq = 0
+        homeFetchGeneration &+= 1
         playedActionSequence = [:]
         confirmedPlayedBaseline = [:]
         inFlightPlayedCount = [:]
@@ -891,11 +910,13 @@ final class EmbyService: ObservableObject {
         guard isLoggedIn, let stamp = currentStamp() else { return }
         if isLoadingHome && !force { return }
 
+        homeFetchGeneration &+= 1
+        let fetchGen = homeFetchGeneration
         let capturedUserId = self.userId
         isLoadingHome = true
         errorMessage = nil
         defer {
-            if isCurrent(stamp) {
+            if isCurrent(stamp) && homeFetchGeneration == fetchGen {
                 isLoadingHome = false
             }
         }
@@ -912,52 +933,64 @@ final class EmbyService: ObservableObject {
         _ = await favoritesTask
         let resumeOutcome = await resumeTask
         let nextUpOutcome = await nextUpTask
-        guard isCurrent(stamp), !Task.isCancelled else { return }
+        guard isCurrent(stamp), homeFetchGeneration == fetchGen, !Task.isCancelled else { return }
 
-        let fetchedViews = viewsOutcome.items
-        let fetchedResume = resumeOutcome.items
-        let fetchedNextUp = nextUpOutcome.items
+        let mergedContinue = mergeContinueWatchingRails(
+            resumeOutcome: resumeOutcome,
+            nextUpOutcome: nextUpOutcome
+        )
 
-        let hiddenIds = loadHiddenResumeIds()
-        let filteredResume = fetchedResume
-            .filter { !hiddenIds.contains($0.Id) }
-            .map { overlayFreshLocalProgress(on: $0) }
-        let resumeIds = Set(filteredResume.map(\.Id))
-        let filteredNextUp = fetchedNextUp
-            .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
-            .map { overlayFreshLocalProgress(on: $0) }
+        let existingSectionsById = Dictionary(uniqueKeysWithValues: self.librarySections.map { ($0.library.Id, $0.items) })
+        let orderedViews: [EmbyItem]
+        let enabledViews: [EmbyItem]
+        let sections: [(library: EmbyItem, items: [EmbyItem])]
+        var anyLibrarySectionSucceeded = false
 
-        let orderedViews = sortLibrariesByUserOrder(fetchedViews)
-        let hiddenLibs = loadHiddenLibraryIds()
-        let enabledViews = orderedViews.filter { !hiddenLibs.contains($0.Id) }
+        if viewsOutcome.didSucceed {
+            let fetchedViews = viewsOutcome.items
+            orderedViews = sortLibrariesByUserOrder(fetchedViews)
+            let hiddenLibs = loadHiddenLibraryIds()
+            enabledViews = orderedViews.filter { !hiddenLibs.contains($0.Id) }
 
-        let curatedViews: [EmbyItem] = {
-            let nonAggregate = enabledViews.filter { !$0.Name.hasPrefix("全部") }
-            return nonAggregate.isEmpty ? enabledViews : nonAggregate
-        }()
+            let curatedViews: [EmbyItem] = {
+                let nonAggregate = enabledViews.filter { !$0.Name.hasPrefix("全部") }
+                return nonAggregate.isEmpty ? enabledViews : nonAggregate
+            }()
 
-        let targetLibs = Array(curatedViews.prefix(12))
-        var indexedSections: [(Int, EmbyItem, [EmbyItem])] = []
-        await withTaskGroup(of: (Int, EmbyItem, [EmbyItem]).self) { group in
-            for (index, lib) in targetLibs.enumerated() {
-                group.addTask { [weak self] in
-                    guard let self else { return (index, lib, []) }
-                    let latestInLib = await self.fetchItems(
-                        path: "/Users/\(capturedUserId)/Items/Latest?ParentId=\(lib.Id)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(self.standardItemFields)",
-                        stamp: stamp
-                    )
-                    return (index, lib, latestInLib)
+            let targetLibs = Array(curatedViews.prefix(12))
+            var indexedSections: [(Int, EmbyItem, [EmbyItem])] = []
+            await withTaskGroup(of: (Int, EmbyItem, [EmbyItem], Bool).self) { group in
+                for (index, lib) in targetLibs.enumerated() {
+                    group.addTask { [weak self] in
+                        guard let self else { return (index, lib, [], false) }
+                        let outcome = await self.fetchItemsWithStatus(
+                            path: "/Users/\(capturedUserId)/Items/Latest?ParentId=\(lib.Id)&Limit=16&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(self.standardItemFields)",
+                            stamp: stamp
+                        )
+                        return (index, lib, outcome.items, outcome.didSucceed)
+                    }
+                }
+                for await entry in group {
+                    if entry.3 {
+                        anyLibrarySectionSucceeded = true
+                        if !entry.2.isEmpty {
+                            indexedSections.append((entry.0, entry.1, entry.2))
+                        }
+                    } else if let prev = existingSectionsById[entry.1.Id], !prev.isEmpty {
+                        indexedSections.append((entry.0, entry.1, prev))
+                    }
                 }
             }
-            for await entry in group where !entry.2.isEmpty {
-                indexedSections.append(entry)
-            }
-        }
-        guard isCurrent(stamp), !Task.isCancelled else { return }
+            guard isCurrent(stamp), homeFetchGeneration == fetchGen, !Task.isCancelled else { return }
 
-        let sections = indexedSections
-            .sorted { $0.0 < $1.0 }
-            .map { (library: $0.1, items: $0.2.map { self.overlayLiveUserData(on: $0) }) }
+            sections = indexedSections
+                .sorted { $0.0 < $1.0 }
+                .map { (library: $0.1, items: $0.2.map { self.overlayLiveUserData(on: $0) }) }
+        } else {
+            orderedViews = self.libraries
+            enabledViews = []
+            sections = self.librarySections
+        }
 
         let movieSectionItems = sections
             .filter { ($0.library.CollectionType ?? "").lowercased() == "movies" }
@@ -970,41 +1003,77 @@ final class EmbyService: ObservableObject {
 
         let resolvedMovies: [EmbyItem]
         let resolvedShows: [EmbyItem]
-        if !fetchedViews.isEmpty && enabledViews.isEmpty {
+        var shouldUpdateMovies = false
+        var shouldUpdateShows = false
+        var fallbackMoviesSucceeded = false
+        var fallbackShowsSucceeded = false
+
+        if viewsOutcome.didSucceed && !viewsOutcome.items.isEmpty && enabledViews.isEmpty {
             // User explicitly hid all libraries — honor that choice instead of falling back to global items.
             resolvedMovies = []
             resolvedShows = []
-        } else if !movieSectionItems.isEmpty || !showSectionItems.isEmpty {
-            resolvedMovies = Array(movieSectionItems.prefix(16))
-            resolvedShows = Array(showSectionItems.prefix(16))
-        } else {
-            async let moviesTask = fetchItems(
+            shouldUpdateMovies = true
+            shouldUpdateShows = true
+        } else if viewsOutcome.didSucceed && (!movieSectionItems.isEmpty || !showSectionItems.isEmpty) {
+            resolvedMovies = movieSectionItems.isEmpty ? self.latestMovies : Array(movieSectionItems.prefix(16))
+            resolvedShows = showSectionItems.isEmpty ? self.latestShows : Array(showSectionItems.prefix(16))
+            shouldUpdateMovies = !movieSectionItems.isEmpty
+            shouldUpdateShows = !showSectionItems.isEmpty
+        } else if viewsOutcome.didSucceed {
+            async let moviesTask = fetchItemsWithStatus(
                 path: "/Users/\(capturedUserId)/Items/Latest?Limit=20&IncludeItemTypes=Movie&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
                 stamp: stamp
             )
-            async let showsTask = fetchItems(
+            async let showsTask = fetchItemsWithStatus(
                 path: "/Users/\(capturedUserId)/Items/Latest?Limit=20&IncludeItemTypes=Series&EnableImageTypes=Primary,Backdrop,Thumb,Logo&Fields=\(standardItemFields)",
                 stamp: stamp
             )
-            resolvedMovies = await moviesTask.filter { !$0.isEpisode }
-            resolvedShows = await showsTask.filter { !$0.isEpisode }
+            let (moviesOutcome, showsOutcome) = await (moviesTask, showsTask)
+            guard isCurrent(stamp), homeFetchGeneration == fetchGen, !Task.isCancelled else { return }
+            fallbackMoviesSucceeded = moviesOutcome.didSucceed
+            fallbackShowsSucceeded = showsOutcome.didSucceed
+            resolvedMovies = moviesOutcome.didSucceed ? moviesOutcome.items.filter { !$0.isEpisode } : self.latestMovies
+            resolvedShows = showsOutcome.didSucceed ? showsOutcome.items.filter { !$0.isEpisode } : self.latestShows
+            shouldUpdateMovies = moviesOutcome.didSucceed
+            shouldUpdateShows = showsOutcome.didSucceed
+        } else {
+            resolvedMovies = self.latestMovies
+            resolvedShows = self.latestShows
         }
 
-        guard isCurrent(stamp), !Task.isCancelled else { return }
+        guard isCurrent(stamp), homeFetchGeneration == fetchGen, !Task.isCancelled else { return }
+        let anyEndpointSucceeded = viewsOutcome.didSucceed
+            || resumeOutcome.didSucceed
+            || nextUpOutcome.didSucceed
+            || anyLibrarySectionSucceeded
+            || fallbackMoviesSucceeded
+            || fallbackShowsSucceeded
         let hasCoreHomeContent = !sections.isEmpty || !resolvedMovies.isEmpty || !resolvedShows.isEmpty
         if !hasCoreHomeContent && !viewsOutcome.didSucceed && !resumeOutcome.didSucceed && errorMessage == nil {
             errorMessage = "无法加载首页内容，请检查服务器或网络状态"
         }
         withAnimation(.easeOut(duration: 0.32)) {
-            self.libraries = orderedViews
-            self.resumeItems = filteredResume.map { overlayLiveUserData(on: $0) }
-            self.nextUpItems = filteredNextUp.map { overlayLiveUserData(on: $0) }
-            self.librarySections = sections
-            self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
-            self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
+            if viewsOutcome.didSucceed {
+                self.libraries = orderedViews
+                self.librarySections = sections
+            }
+            if resumeOutcome.didSucceed {
+                self.resumeItems = mergedContinue.resume
+            }
+            if nextUpOutcome.didSucceed || resumeOutcome.didSucceed {
+                self.nextUpItems = mergedContinue.nextUp
+            }
+            if shouldUpdateMovies {
+                self.latestMovies = resolvedMovies.map { overlayLiveUserData(on: $0) }
+            }
+            if shouldUpdateShows {
+                self.latestShows = resolvedShows.map { overlayLiveUserData(on: $0) }
+            }
         }
 
-        persistCurrentHomeSnapshot(for: stamp.profileID)
+        if anyEndpointSucceeded {
+            persistCurrentHomeSnapshot(for: stamp.profileID)
+        }
 
         var homeVisibleIds: [String] = []
         var seenVisible = Set<String>()

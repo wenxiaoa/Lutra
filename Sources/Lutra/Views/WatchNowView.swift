@@ -48,10 +48,10 @@ struct WatchNowView: View {
                         items: heroCandidates,
                         emby: emby,
                         onPlay: { item in
-                            if item.isSeries {
-                                onOpenItem(item)
-                            } else {
+                            if item.isDirectlyPlayable {
                                 onPlayItem(PlaybackLaunchRequest(item: item))
+                            } else {
+                                onOpenItem(item)
                             }
                         },
                         onDetail: { item in
@@ -93,15 +93,15 @@ struct WatchNowView: View {
                             item: item,
                             emby: emby,
                             onPlay: {
-                                if item.isSeries {
-                                    onOpenItem(item)
-                                } else {
+                                if item.isDirectlyPlayable {
                                     onPlayItem(PlaybackLaunchRequest(item: item))
+                                } else {
+                                    onOpenItem(item)
                                 }
                             },
-                            onPlayFromStart: item.isSeries ? nil : {
+                            onPlayFromStart: item.isDirectlyPlayable ? {
                                 onPlayItem(PlaybackLaunchRequest(item: item, startFromBeginning: true))
-                            },
+                            } : nil,
                             onOpenDetail: {
                                 onOpenItem(item)
                             },
@@ -186,10 +186,10 @@ struct WatchNowView: View {
                                 emby: emby,
                                 onSelect: { onOpenItem(item) },
                                 onPlayDirect: {
-                                    if item.isSeries {
-                                        onOpenItem(item)
-                                    } else {
+                                    if item.isDirectlyPlayable {
                                         onPlayItem(PlaybackLaunchRequest(item: item))
+                                    } else {
+                                        onOpenItem(item)
                                     }
                                 }
                             )
@@ -205,10 +205,10 @@ struct WatchNowView: View {
                                 emby: emby,
                                 onSelect: { onOpenItem(item) },
                                 onPlayDirect: {
-                                    if item.isSeries {
-                                        onOpenItem(item)
-                                    } else {
+                                    if item.isDirectlyPlayable {
                                         onPlayItem(PlaybackLaunchRequest(item: item))
+                                    } else {
+                                        onOpenItem(item)
                                     }
                                 }
                             )

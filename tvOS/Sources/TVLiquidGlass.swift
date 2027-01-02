@@ -289,13 +289,13 @@ struct TVMediaItemContextMenu: View {
         let effectivePlayed = emby.isEffectivelyPlayed(liveItem)
         let effectiveFavorite = emby.isEffectivelyFavorite(liveItem)
 
-        if !liveItem.isSeries, let onPlay {
+        if liveItem.isDirectlyPlayable, let onPlay {
             Button(action: onPlay) {
                 Label(!effectivePlayed && liveItem.resumeSeconds > 15 ? "继续播放" : "立即播放", systemImage: "play.fill")
             }
         }
 
-        if !liveItem.isSeries, let onPlayFromStart, !effectivePlayed && liveItem.resumeSeconds > 15 {
+        if liveItem.isDirectlyPlayable, let onPlayFromStart, !effectivePlayed && liveItem.resumeSeconds > 15 {
             Button(action: onPlayFromStart) {
                 Label("从头播放", systemImage: "arrow.counterclockwise")
             }
@@ -407,7 +407,7 @@ struct TVPosterCard: View {
             }
             .buttonStyle(.card)
             .onPlayPauseCommand {
-                if let onPlay {
+                if liveItem.isDirectlyPlayable, let onPlay {
                     onPlay()
                 } else {
                     onOpen()
@@ -535,7 +535,13 @@ struct TVWideContinueCard: View {
                 .frame(width: width, height: height)
             }
             .buttonStyle(.card)
-            .onPlayPauseCommand(perform: onPlay)
+            .onPlayPauseCommand {
+                if liveItem.isDirectlyPlayable {
+                    onPlay()
+                } else {
+                    onOpenDetail()
+                }
+            }
             .contextMenu {
                 TVMediaItemContextMenu(
                     item: item,

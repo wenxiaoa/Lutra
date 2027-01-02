@@ -1291,29 +1291,33 @@ struct CinemaPlayerView: View {
             }
 
             if let ms = activeSource {
-                var didSelectExternal = false
-                for sub in externalSubStreams {
-                    if let subURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) {
-                        let shouldAutoSelect: Bool = {
-                            if let wanted = request.preferredSubtitleStreamIndex {
-                                return !effectiveSubOff && !hasAutoSelectedSavedSub && wanted == sub.Index
-                            }
-                            return SubtitleSelectionPolicy.shouldAutoSelectExternalSubtitle(
-                                trackLang: sub.Language,
-                                preferSubDisabled: effectiveSubOff,
-                                hasSavedLocalSubtitle: hasAutoSelectedSavedSub,
-                                preferredSubLang: effectiveSubLang,
-                                alreadySelectedExternal: didSelectExternal
-                            )
-                        }()
-                        if shouldAutoSelect { didSelectExternal = true }
-                        externalSubsToAttach.append(ExternalServerSubtitle(
-                            url: subURL.absoluteString,
-                            title: sub.readableTitle,
-                            lang: sub.Language ?? "chi",
-                            autoSelect: shouldAutoSelect
-                        ))
-                    }
+                let candidateExternalSubs: [(stream: EmbyMediaStream, url: URL)] = externalSubStreams.compactMap { sub in
+                    guard let subURL = emby.externalSubtitleURL(itemId: item.Id, mediaSourceId: ms.Id, stream: sub) else { return nil }
+                    return (sub, subURL)
+                }
+                let bestExternalIdx: Int? = {
+                    if request.preferredSubtitleStreamIndex != nil { return nil }
+                    return SubtitleSelectionPolicy.bestExternalSubtitleIndex(
+                        trackLanguages: candidateExternalSubs.map { $0.stream.Language },
+                        preferSubDisabled: effectiveSubOff,
+                        hasSavedLocalSubtitle: hasAutoSelectedSavedSub,
+                        preferredSubLang: effectiveSubLang
+                    )
+                }()
+                for (idx, entry) in candidateExternalSubs.enumerated() {
+                    let sub = entry.stream
+                    let shouldAutoSelect: Bool = {
+                        if let wanted = request.preferredSubtitleStreamIndex {
+                            return !effectiveSubOff && !hasAutoSelectedSavedSub && wanted == sub.Index
+                        }
+                        return idx == bestExternalIdx
+                    }()
+                    externalSubsToAttach.append(ExternalServerSubtitle(
+                        url: entry.url.absoluteString,
+                        title: sub.readableTitle,
+                        lang: sub.Language ?? "chi",
+                        autoSelect: shouldAutoSelect
+                    ))
                 }
             }
 

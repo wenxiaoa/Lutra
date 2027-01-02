@@ -312,6 +312,16 @@ struct EmbyItem: Codable, Identifiable, Hashable {
     var isMovie: Bool { itemType == "Movie" }
     var isBoxSet: Bool { itemType == "BoxSet" }
 
+    private static let nonPlayableContainerTypes: Set<String> = [
+        "Series", "Season", "BoxSet", "Folder", "CollectionFolder",
+        "UserView", "Playlist", "Person", "MusicArtist", "MusicAlbum", "Channel"
+    ]
+
+    /// True only for concrete playable media items (movies, episodes, videos); false for containers such as Series/Season/BoxSet.
+    var isDirectlyPlayable: Bool {
+        !Self.nonPlayableContainerTypes.contains(itemType)
+    }
+
     var hasBackdrop: Bool {
         if let tags = BackdropImageTags, !tags.isEmpty { return true }
         if let pTags = ParentBackdropImageTags, !pTags.isEmpty { return true }

@@ -3,12 +3,19 @@ set -euo pipefail
 
 # Reproducible Track B performance & stability benchmark for Lutra.
 # Synthesizes a local 6s 4K HEVC + bilingual ASS .mkv fixture with ffmpeg,
-# serves it over loopback HTTP, measures mpv TTFF / 10x reload RSS delta /
-# simulated drop+reconnect recovery, and captures Lutra.app cold-idle RSS.
+# serves it over loopback HTTP Range with fault injection, measures:
+#   - standalone mpv 3-run TTFF (baseline)
+#   - same-process single libmpv handle 10x loadfile/stop RSS stability
+#   - simulated drop + retry recovery (asserts retry_rc == 0)
+#   - optional Lutra.app cold/idle RSS (ONLY when BENCH_LAUNCH_APP=1)
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 FFMPEG="${FFMPEG_BIN:-/opt/homebrew/bin/ffmpeg}"
 MPV="${MPV_BIN:-/opt/homebrew/bin/mpv}"
+CLANG="${CLANG_BIN:-clang}"
 APP_PATH="${LUTRA_APP_PATH:-/Applications/Lutra.app}"
+BENCH_LAUNCH_APP="${BENCH_LAUNCH_APP:-0}"
 WORKDIR="$(mktemp -d -t lutra-bench.XXXXXX)"
 SERVER_PID=""
 
@@ -21,15 +28,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for bin in "$FFMPEG" "$MPV" python3; do
+for bin in "$FFMPEG" "$MPV" "$CLANG" python3; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "ERROR: Required tool not found: $bin" >&2
     exit 1
   fi
 done
 
+if [[ -f "$APP_PATH/Contents/Frameworks/libmpv.2.dylib" ]]; then
+  LIBMPV_DIR="$APP_PATH/Contents/Frameworks"
+elif [[ -f "/opt/homebrew/lib/libmpv.2.dylib" ]]; then
+  LIBMPV_DIR="/opt/homebrew/lib"
+elif [[ -f "/usr/local/lib/libmpv.2.dylib" ]]; then
+  LIBMPV_DIR="/usr/local/lib"
+else
+  echo "ERROR: libmpv.2.dylib not found in $APP_PATH or Homebrew." >&2
+  exit 1
+fi
+
 echo "==> Lutra Track B Benchmark ($(date '+%Y-%m-%d %H:%M:%S'))"
 echo "    Workdir: $WORKDIR"
+echo "    libmpv:  $LIBMPV_DIR/libmpv.2.dylib"
 
 ASS_FILE="$WORKDIR/bilingual.ass"
 cat > "$ASS_FILE" <<'EOF'
@@ -68,7 +87,7 @@ echo "==> [2/5] Starting loopback HTTP Range + fault-injection server..."
 PORT_FILE="$WORKDIR/port"
 DROP_FLAG="$WORKDIR/drop_once"
 python3 - "$WORKDIR" "$MKV_FILE" "$PORT_FILE" "$DROP_FLAG" <<'PY' &
-import os, sys, threading
+import os, sys
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 workdir, mkv_path, port_file, drop_flag = sys.argv[1:5]
@@ -146,24 +165,105 @@ for i in range(3):
 print(f"    TTFF samples (ms): {', '.join(f'{x:.1f}' for x in samples)} | median={sorted(samples)[1]:.1f} ms")
 PY
 
-echo "==> [4/5] Measuring 10x rapid reload RSS delta + fault-injection reconnect..."
-python3 - "$MPV" "$BASE_URL" "$DROP_FLAG" <<'PY'
-import os, resource, subprocess, sys, time
-mpv, base_url, drop_flag = sys.argv[1:4]
-rss_kb = []
-for i in range(10):
-    p = subprocess.Popen(
-        [mpv, "--no-config", "--vo=null", "--ao=null", "--hwdec=auto-safe",
-         "--frames=6", "--really-quiet", f"{base_url}/reload_{i}.mkv"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-    _, status, rusage = os.wait4(p.pid, 0)
-    if status != 0:
-        sys.exit(f"reload {i+1} failed: status={status}")
-    # macOS ru_maxrss is in bytes
-    rss_kb.append(rusage.ru_maxrss / 1024.0)
-print(f"    10x reload peak RSS (MB): first={rss_kb[0]/1024:.2f}, last={rss_kb[-1]/1024:.2f}, delta={(rss_kb[-1]-rss_kb[0])/1024:+.2f}, max={max(rss_kb)/1024:.2f}")
+echo "==> [4/5] Measuring same-process single libmpv handle 10x load/stop RSS + fault-injection reconnect..."
+PROBE_SRC="$WORKDIR/same_handle_probe.c"
+PROBE_BIN="$WORKDIR/same_handle_probe"
+cat > "$PROBE_SRC" <<'C'
+#include <mpv/client.h>
+#include <mach/mach.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <time.h>
 
+static double rss_mib(void) {
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) exit(6);
+    return info.resident_size / 1048576.0;
+}
+
+static long long now_ms(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+}
+
+static void check_rc(int rc) {
+    if (rc < 0) {
+        fprintf(stderr, "libmpv error: %s\n", mpv_error_string(rc));
+        exit(2);
+    }
+}
+
+static void wait_event(mpv_handle *h, mpv_event_id id) {
+    long long until = now_ms() + 12000;
+    while (now_ms() < until) {
+        mpv_event *e = mpv_wait_event(h, 0.25);
+        if (e->event_id == id) return;
+        if (e->event_id == MPV_EVENT_SHUTDOWN || (id == MPV_EVENT_PLAYBACK_RESTART && e->event_id == MPV_EVENT_END_FILE)) break;
+    }
+    fprintf(stderr, "Missing libmpv event %s\n", mpv_event_name(id));
+    exit(3);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
+    mpv_handle *h = mpv_create();
+    if (!h) return 4;
+    const char *opts[][2] = {
+        {"config", "no"},
+        {"load-scripts", "no"},
+        {"idle", "yes"},
+        {"vo", "null"},
+        {"ao", "null"},
+        {"terminal", "no"},
+        {"hwdec", "auto-safe"},
+        {"sub-auto", "no"},
+        {"audio-file-auto", "no"}
+    };
+    for (size_t i = 0; i < sizeof(opts) / sizeof(*opts); i++) {
+        check_rc(mpv_set_option_string(h, opts[i][0], opts[i][1]));
+    }
+    check_rc(mpv_initialize(h));
+    printf("round,restart_event_ms,rss_playing_MiB,rss_after_stop_MiB,hwdec_current\n");
+    for (int i = 1; i <= 10; i++) {
+        const char *cmd[] = {"loadfile", argv[1], "replace", NULL};
+        long long start = now_ms();
+        check_rc(mpv_command(h, cmd));
+        wait_event(h, MPV_EVENT_FILE_LOADED);
+        wait_event(h, MPV_EVENT_PLAYBACK_RESTART);
+        long long dt = now_ms() - start;
+        usleep(500000);
+        char *hw = mpv_get_property_string(h, "hwdec-current");
+        double playing_rss = rss_mib();
+        const char *stop[] = {"stop", NULL};
+        check_rc(mpv_command(h, stop));
+        wait_event(h, MPV_EVENT_END_FILE);
+        usleep(500000);
+        double stopped_rss = rss_mib();
+        printf("%d,%lld,%.2f,%.2f,%s\n", i, dt, playing_rss, stopped_rss, hw ? hw : "unavailable");
+        fflush(stdout);
+        mpv_free(hw);
+    }
+    mpv_terminate_destroy(h);
+    return 0;
+}
+C
+
+"$CLANG" -Wall -I "$REPO_ROOT/Sources/CMPV/include" "$PROBE_SRC" "$LIBMPV_DIR/libmpv.2.dylib" -Wl,-rpath,"$LIBMPV_DIR" -o "$PROBE_BIN"
+PROBE_CSV="$WORKDIR/same_handle.csv"
+"$PROBE_BIN" "$BASE_URL/same_handle.mkv" | tee "$PROBE_CSV"
+python3 - "$PROBE_CSV" <<'PY'
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1])))
+if len(rows) != 10:
+    sys.exit(f"Expected 10 rounds, got {len(rows)}")
+after = [float(r["rss_after_stop_MiB"]) for r in rows]
+print(f"    Same-handle 10/10 RSS after stop (MiB): first={after[0]:.2f}, last={after[-1]:.2f}, delta={after[-1]-after[0]:+.2f}, max={max(after):.2f}")
+PY
+
+python3 - "$MPV" "$BASE_URL" "$DROP_FLAG" <<'PY'
+import subprocess, sys, time
+mpv, base_url, drop_flag = sys.argv[1:4]
 open(drop_flag, "w").write("1")
 t0 = time.monotonic()
 r1 = subprocess.run([mpv, "--no-config", "--vo=null", "--ao=null", "--frames=1", "--really-quiet", f"{base_url}/drop.mkv"],
@@ -172,28 +272,28 @@ r2 = subprocess.run([mpv, "--no-config", "--vo=null", "--ao=null", "--frames=2",
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
 dt_ms = (time.monotonic() - t0) * 1000.0
 print(f"    Drop/reconnect recovery: initial_rc={r1.returncode}, retry_rc={r2.returncode}, recovery_total={dt_ms:.1f} ms")
+if r2.returncode != 0:
+    sys.exit(f"Drop/reconnect retry failed with rc={r2.returncode}")
 PY
 
-echo "==> [5/5] Measuring Lutra.app cold launch & idle RSS (isolated check)..."
-if [[ -x "$APP_PATH/Contents/MacOS/Lutra" ]]; then
-  if pgrep -x Lutra >/dev/null 2>&1; then
-    RSS_KB=$(ps -o rss= -p "$(pgrep -x Lutra | head -n1)" | tr -d ' ')
-    echo "    Lutra.app already running: RSS=$(( RSS_KB / 1024 )) MB"
+echo "==> [5/5] Lutra.app RSS check (opt-in launch via BENCH_LAUNCH_APP=1)..."
+if pgrep -x Lutra >/dev/null 2>&1; then
+  RSS_KB=$(ps -o rss= -p "$(pgrep -x Lutra | head -n1)" | tr -d ' ')
+  echo "    Lutra.app already running: RSS=$(( RSS_KB / 1024 )) MB (untouched)"
+elif [[ "$BENCH_LAUNCH_APP" == "1" && -x "$APP_PATH/Contents/MacOS/Lutra" ]]; then
+  "$APP_PATH/Contents/MacOS/Lutra" >/dev/null 2>&1 &
+  LUTRA_PID=$!
+  sleep 4
+  if kill -0 "$LUTRA_PID" 2>/dev/null; then
+    RSS_KB=$(ps -o rss= -p "$LUTRA_PID" | tr -d ' ')
+    echo "    Lutra.app cold/idle RSS after 4s: $(( RSS_KB / 1024 )) MB"
+    kill "$LUTRA_PID" 2>/dev/null || true
+    wait "$LUTRA_PID" 2>/dev/null || true
   else
-    "$APP_PATH/Contents/MacOS/Lutra" >/dev/null 2>&1 &
-    LUTRA_PID=$!
-    sleep 4
-    if kill -0 "$LUTRA_PID" 2>/dev/null; then
-      RSS_KB=$(ps -o rss= -p "$LUTRA_PID" | tr -d ' ')
-      echo "    Lutra.app cold/idle RSS after 4s: $(( RSS_KB / 1024 )) MB"
-      kill "$LUTRA_PID" 2>/dev/null || true
-      wait "$LUTRA_PID" 2>/dev/null || true
-    else
-      echo "    Lutra.app exited before 4s RSS sample"
-    fi
+    echo "    Lutra.app exited before 4s RSS sample"
   fi
 else
-  echo "    Skipped Lutra.app RSS (not found at $APP_PATH)"
+  echo "    Skipped launching Lutra.app (set BENCH_LAUNCH_APP=1 to measure cold launch RSS)"
 fi
 
 echo "==> Benchmark complete."

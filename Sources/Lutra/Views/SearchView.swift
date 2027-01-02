@@ -290,10 +290,10 @@ struct SearchView: View {
                         },
                         onPlayDirect: {
                             recordRecentSearchIfValid(searchText)
-                            if item.isSeries {
-                                onOpenItem(item)
-                            } else {
+                            if item.isDirectlyPlayable {
                                 onPlayItem(PlaybackLaunchRequest(item: item))
+                            } else {
+                                onOpenItem(item)
                             }
                         }
                     )

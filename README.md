@@ -3,7 +3,7 @@
   <h1>Lutra</h1>
   <p><strong>原生 macOS 液态玻璃流媒体私人影院播放器 · Native Liquid Glass Cinema Player for Emby</strong></p>
   <p>
-    <img src="https://img.shields.io/badge/Version-v1.4.0-white?style=flat-square" alt="v1.4.0" />
+    <img src="https://img.shields.io/badge/Version-v1.4.1-white?style=flat-square" alt="v1.4.1" />
     <img src="https://img.shields.io/badge/Platform-macOS%2026%2B%20%7C%20tvOS%2026%2B-white?style=flat-square&logo=apple" alt="macOS 26+ | tvOS 26+" />
     <img src="https://img.shields.io/badge/Swift-5.10%20%2F%206-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift" />
     <img src="https://img.shields.io/badge/Engine-Metal%20%2B%20libplacebo%2016--bit%20EDR-000000?style=flat-square" alt="Engine" />
@@ -76,7 +76,7 @@
 
 ### 从源码编译并安装（推荐）
 
-当前开发主线版本为 **v1.4.0（Build 22）**，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令从 `main` 分支构建并安装。
+当前开发主线版本为 **v1.4.1（Build 23）**，按本地直接安装方式发布，不提供预编译 `.dmg` 安装包。请使用以下命令从 `main` 分支构建并安装。
 
 环境要求：Apple Silicon Mac（`arm64`）、支持 macOS 26 SDK 的 Xcode 工具链、Swift 5.10+、Homebrew `mpv` / `molten-vk` / `meson` / `ninja` / `pkgconf`。
 
@@ -120,6 +120,8 @@ Lutra/
 ---
 
 ## 版本演进 · Changelog
+
+- **v1.4.1**：独立复核可靠性与细节修复版（`VERSION = 1.4.1 / Build 23`）——① **完整首页刷新分栏保护与代际守卫（P1-01）**：抽离共享 `mergeContinueWatchingRails` 由 `fetchHomeContent` 与 `refreshContinueWatchingAfterPlayback` 共用，新增 `homeFetchGeneration` 防慢请求覆写新结果；Resume / NextUp / Views / 各片库货架 / 兜底最新列表均按成功态独立合并，全失败不覆盖磁盘快照，成功空结果仍正常清空；② **收藏读写版本保护（P1-02）**：`fetchAllFavoritesResult` 记录读起点 `favoriteMutationVersion` 与全量读序号，合并时保留期间新收藏/取消及在途条目并丢弃过期全量 `GET`；③ **收藏并发回包单调确认（P1-03）**：新增 `latestConfirmedFavoriteSeq`，晚到的旧成功 `POST` 不再覆写基线或复活已取消收藏；④ **字幕简繁变体优先级（P2-01）**：`SubtitleSelectionPolicy` 拆分简体/繁体/通用中文并新增 `bestExternalSubtitleIndex`，双端外挂字幕严格优先匹配所选文字变体（缺失时再兜底）；⑤ **容器不可直播守卫（P2-02）**：新增 `EmbyItem.isDirectlyPlayable`，双端卡片、右键播放及 Apple TV 遥控器 `Play/Pause` 遇到剧集/季/合集（`BoxSet`）统一进入详情页；⑥ **同进程 `libmpv` 基准升级**：`Scripts/BenchmarkLutra.sh` 改为单 `mpv_handle` 10 次连续 `loadfile/stop` RSS 探针、强校验断流重试成功，默认不启停运行中的 `Lutra.app`（`BENCH_LAUNCH_APP=1` 开启）。
 
 - **v1.4.0**：工程健康度、可靠性与体验综合加固版（`VERSION = 1.4.0 / Build 22`）——① **数据可信度与弱网保护（Track A）**：`LocalPlaybackSnapshot` 新增 `actionSeq` 序号并抽离 `WatchedStateLedger`，已确认的整季/单集操作自动清除旧快照且禁止回滚恢复过期进度；续看刷新改为独立判断 Resume / NextUp 成功状态（HTTP 503 不再抹除本地有效行）；收藏接口新增 `fetchAllFavoritesResult` 与 `IsPlayed/IsUnplayed` 服务端筛选+分页（最高 6,000 条）且失败绝不清空既有缓存；双端片库抽离 `LibraryQueryPaginationState`，切换筛选立即隔离旧列表；② **架构治理与严格并发清零（Track C）**：抽离跨端 `PlaybackSessionCoordinator`，消除全仓 47 条 `-strict-concurrency=complete` 诊断至 0 警告，新增 `.github/workflows/test-macos.yml` CI 并清理 `deploy/watch_atv.sh` 本机路径；③ **双端体验精修（Track D）**：Apple TV 卡片支持物理遥控器播放/暂停键直接起播、补齐货架稳定 `id` 与退出播放无损刷新；macOS 外挂字幕统一接入 `SubtitleSelectionPolicy` 并确保 tvOS 仅显式默认本地字幕覆盖偏好语言；④ **可复现性能基线（Track B）**：新增 `Scripts/BenchmarkLutra.sh`（合成 4K HEVC+ASS 测 TTFF、10 次快切 RSS 与断流恢复）及 `PerformanceBaselineTests`（1,000 条收藏与 200 张封面解码基线）。
 

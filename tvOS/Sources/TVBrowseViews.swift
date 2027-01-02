@@ -181,7 +181,7 @@ struct TVLibraryTabView: View {
                                 width: 256,
                                 onOpen: { onOpenItem(item) },
                                 onPlay: {
-                                    if item.isSeries { onOpenItem(item) } else { onPlayItem(PlaybackLaunchRequest(item: item)) }
+                                    if item.isDirectlyPlayable { onPlayItem(PlaybackLaunchRequest(item: item)) } else { onOpenItem(item) }
                                 }
                             )
                             .onAppear {
@@ -356,7 +356,7 @@ struct TVSearchView: View {
                                 width: 256,
                                 onOpen: { onOpenItem(item) },
                                 onPlay: {
-                                    if item.isSeries { onOpenItem(item) } else { onPlayItem(PlaybackLaunchRequest(item: item)) }
+                                    if item.isDirectlyPlayable { onPlayItem(PlaybackLaunchRequest(item: item)) } else { onOpenItem(item) }
                                 }
                             )
                         }
@@ -554,7 +554,7 @@ struct TVFavoritesView: View {
                                 width: 256,
                                 onOpen: { onOpenItem(item) },
                                 onPlay: {
-                                    if item.isSeries { onOpenItem(item) } else { onPlayItem(PlaybackLaunchRequest(item: item)) }
+                                    if item.isDirectlyPlayable { onPlayItem(PlaybackLaunchRequest(item: item)) } else { onOpenItem(item) }
                                 }
                             )
                         }
@@ -630,7 +630,7 @@ struct TVPersonDetailView: View {
                                 width: 256,
                                 onOpen: { onOpenItem(item) },
                                 onPlay: {
-                                    if item.isSeries { onOpenItem(item) } else { onPlayItem(PlaybackLaunchRequest(item: item)) }
+                                    if item.isDirectlyPlayable { onPlayItem(PlaybackLaunchRequest(item: item)) } else { onOpenItem(item) }
                                 }
                             )
                         }

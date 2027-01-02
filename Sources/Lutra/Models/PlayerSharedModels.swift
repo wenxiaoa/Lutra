@@ -349,8 +349,24 @@ final class MPVSubtitleState {
 // MARK: - Subtitle Auto-Selection Policy (Shared across macOS + tvOS)
 
 enum SubtitleSelectionPolicy {
+    enum ChineseScriptVariant: Equatable {
+        case simplified
+        case traditional
+        case generic
+    }
+
+    private static let simplifiedTokens: Set<String> = [
+        "zh-hans", "zh-cn", "zh-sg", "chs", "sc", "zh-chs", "hans"
+    ]
+    private static let traditionalTokens: Set<String> = [
+        "zh-hant", "zh-tw", "zh-hk", "zh-mo", "cht", "tc", "zh-cht", "hant"
+    ]
+    private static let genericChineseTokens: Set<String> = [
+        "zh", "chi", "zho", "cmn", "chinese", "中文"
+    ]
+
     private static let languageGroups: [Set<String>] = [
-        ["zh", "chi", "zho", "chs", "cht", "cmn", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "chinese", "中文", "简", "繁"],
+        simplifiedTokens.union(traditionalTokens).union(genericChineseTokens).union(["简", "繁"]),
         ["en", "eng", "english", "en-us", "en-gb"],
         ["ja", "jpn", "jp", "japanese", "日语", "日文"],
         ["ko", "kor", "kr", "korean", "韩语", "韩文"],
@@ -360,19 +376,54 @@ enum SubtitleSelectionPolicy {
         ["ru", "rus", "russian"]
     ]
 
-    static func isChineseLanguage(_ lang: String?) -> Bool {
+    private static func normalized(_ lang: String?) -> String? {
         guard let raw = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
-            return false
+            return nil
         }
-        return languageGroups[0].contains(raw) || raw.hasPrefix("zh-") || raw.contains("chi") || raw.contains("zho") || raw.contains("中文")
+        return raw
     }
 
+    static func chineseScriptVariant(of lang: String?) -> ChineseScriptVariant? {
+        guard let raw = normalized(lang) else { return nil }
+        if traditionalTokens.contains(raw)
+            || raw.hasPrefix("zh-hant")
+            || raw.hasPrefix("zh-tw")
+            || raw.hasPrefix("zh-hk")
+            || raw.hasPrefix("zh-mo")
+            || raw.contains("hant")
+            || raw.contains("cht")
+            || raw.contains("繁") {
+            return .traditional
+        }
+        if simplifiedTokens.contains(raw)
+            || raw.hasPrefix("zh-hans")
+            || raw.hasPrefix("zh-cn")
+            || raw.hasPrefix("zh-sg")
+            || raw.contains("hans")
+            || raw.contains("chs")
+            || raw.contains("简") {
+            return .simplified
+        }
+        if genericChineseTokens.contains(raw) || raw.hasPrefix("zh-") || raw.contains("chi") || raw.contains("zho") || raw.contains("中文") {
+            return .generic
+        }
+        return nil
+    }
+
+    static func isChineseLanguage(_ lang: String?) -> Bool {
+        chineseScriptVariant(of: lang) != nil
+    }
+
+    /// Strict match used for sequential policy checks: explicit `zh-Hant` and `zh-Hans` do NOT match each other.
     static func languageMatches(_ trackLang: String?, preferred: String) -> Bool {
-        let pref = preferred.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !pref.isEmpty,
-              let raw = trackLang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !raw.isEmpty else {
+        guard let pref = normalized(preferred), let raw = normalized(trackLang) else {
             return false
+        }
+        if let prefVariant = chineseScriptVariant(of: pref),
+           let trackVariant = chineseScriptVariant(of: raw) {
+            if prefVariant == .traditional && trackVariant == .simplified { return false }
+            if prefVariant == .simplified && trackVariant == .traditional { return false }
+            return true
         }
         if raw == pref || raw.hasPrefix(pref + "-") || pref.hasPrefix(raw + "-") {
             return true
@@ -385,6 +436,68 @@ enum SubtitleSelectionPolicy {
             }
         }
         return false
+    }
+
+    /// Ranks how well `trackLang` satisfies `preferred`:
+    /// exact (100) > same Chinese script (90) > prefix match (80) > language group (70) > generic Chinese (60) > opposite Chinese script fallback (30) > none (0).
+    static func matchScore(trackLang: String?, preferred: String) -> Int {
+        guard let pref = normalized(preferred), let raw = normalized(trackLang) else {
+            return 0
+        }
+        if raw == pref {
+            return 100
+        }
+        if let prefVariant = chineseScriptVariant(of: pref),
+           let trackVariant = chineseScriptVariant(of: raw) {
+            if prefVariant == trackVariant {
+                return prefVariant == .generic ? 80 : 90
+            }
+            if prefVariant == .generic {
+                return 60
+            }
+            if trackVariant == .generic {
+                return 55
+            }
+            // Opposite script variant (e.g. zh-Hans when zh-Hant is preferred): fallback only if no better track exists.
+            return 30
+        }
+        if raw.hasPrefix(pref + "-") || pref.hasPrefix(raw + "-") {
+            return 80
+        }
+        for group in languageGroups {
+            let prefInGroup = group.contains(pref) || group.contains { pref.hasPrefix($0 + "-") }
+            let trackInGroup = group.contains(raw) || group.contains { raw.hasPrefix($0 + "-") }
+            if prefInGroup && trackInGroup {
+                return 70
+            }
+        }
+        return 0
+    }
+
+    /// Picks the single best external subtitle track index:
+    /// exact/regional match > same script variant > generic Chinese > opposite Chinese script fallback.
+    static func bestExternalSubtitleIndex(
+        trackLanguages: [String?],
+        preferSubDisabled: Bool,
+        hasSavedLocalSubtitle: Bool,
+        preferredSubLang: String?
+    ) -> Int? {
+        guard !preferSubDisabled, !hasSavedLocalSubtitle, !trackLanguages.isEmpty else {
+            return nil
+        }
+        if let pref = normalized(preferredSubLang) {
+            var bestIdx: Int? = nil
+            var bestScore = 0
+            for (idx, lang) in trackLanguages.enumerated() {
+                let score = matchScore(trackLang: lang, preferred: pref)
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = idx
+                }
+            }
+            return bestIdx
+        }
+        return trackLanguages.firstIndex { isChineseLanguage($0) }
     }
 
     static func shouldAutoSelectExternalSubtitle(

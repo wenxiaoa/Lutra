@@ -548,7 +548,7 @@ struct MediaItemContextMenu: View {
         let effectivePlayed = emby.isEffectivelyPlayed(liveItem)
         let effectiveFavorite = emby.isEffectivelyFavorite(liveItem)
 
-        if !liveItem.isSeries {
+        if liveItem.isDirectlyPlayable {
             Button(action: onPlay) {
                 Label(!effectivePlayed && liveItem.resumeSeconds > 15 ? "继续播放" : "立即播放", systemImage: "play.fill")
             }

@@ -293,10 +293,10 @@ struct LibraryGridView: View {
                                 width: 168,
                                 onSelect: { onOpenItem(item) },
                                 onPlayDirect: {
-                                    if item.isSeries {
-                                        onOpenItem(item)
-                                    } else {
+                                    if item.isDirectlyPlayable {
                                         onPlayItem(PlaybackLaunchRequest(item: item))
+                                    } else {
+                                        onOpenItem(item)
                                     }
                                 },
                                 onRefreshRequested: {

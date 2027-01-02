@@ -351,6 +351,31 @@ extension EmbyService {
         _ = result
     }
 
+    /// Shared per-rail merge helper used by both `fetchHomeContent` and `refreshContinueWatchingAfterPlayback`.
+    /// Failed rails retain existing rows; succeeded empty rails clear legitimately; NextUp is always deduped against final Resume.
+    func mergeContinueWatchingRails(
+        resumeOutcome: (items: [EmbyItem], total: Int, didSucceed: Bool),
+        nextUpOutcome: (items: [EmbyItem], total: Int, didSucceed: Bool)
+    ) -> (resume: [EmbyItem], nextUp: [EmbyItem]) {
+        let hiddenIds = loadHiddenResumeIds()
+        let nextResumeItems: [EmbyItem]
+        if resumeOutcome.didSucceed {
+            nextResumeItems = resumeOutcome.items
+                .filter { !hiddenIds.contains($0.Id) }
+                .map { overlayLiveUserData(on: $0) }
+        } else {
+            nextResumeItems = self.resumeItems
+                .filter { !hiddenIds.contains($0.Id) }
+                .map { overlayLiveUserData(on: $0) }
+        }
+        let resumeIds = Set(nextResumeItems.map(\.Id))
+        let nextUpCandidates = nextUpOutcome.didSucceed ? nextUpOutcome.items : self.nextUpItems
+        let nextNextUpItems = nextUpCandidates
+            .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
+            .map { overlayLiveUserData(on: $0) }
+        return (nextResumeItems, nextNextUpItems)
+    }
+
     func refreshContinueWatchingAfterPlayback(stamp: SessionStamp? = nil) async {
         guard isLoggedIn, let effectiveStamp = stamp ?? currentStamp(), isCurrent(effectiveStamp) else { return }
         let capturedUserId = self.userId
@@ -363,32 +388,17 @@ extension EmbyService {
         guard isCurrent(effectiveStamp), !Task.isCancelled else { return }
         guard resumeOutcome.didSucceed || nextUpOutcome.didSucceed else { return }
 
-        let hiddenIds = loadHiddenResumeIds()
-        let nextResumeItems: [EmbyItem]
-        if resumeOutcome.didSucceed {
-            nextResumeItems = resumeOutcome.items
-                .filter { !hiddenIds.contains($0.Id) }
-                .map { overlayLiveUserData(on: $0) }
-        } else {
-            nextResumeItems = self.resumeItems
-        }
-        let resumeIds = Set(nextResumeItems.map(\.Id))
-        let nextNextUpItems: [EmbyItem]
-        if nextUpOutcome.didSucceed {
-            nextNextUpItems = nextUpOutcome.items
-                .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
-                .map { overlayLiveUserData(on: $0) }
-        } else {
-            nextNextUpItems = self.nextUpItems
-                .filter { !resumeIds.contains($0.Id) && !hiddenIds.contains($0.Id) }
-        }
+        let merged = mergeContinueWatchingRails(
+            resumeOutcome: resumeOutcome,
+            nextUpOutcome: nextUpOutcome
+        )
 
         withAnimation(.easeOut(duration: 0.24)) {
             if resumeOutcome.didSucceed {
-                self.resumeItems = nextResumeItems
+                self.resumeItems = merged.resume
             }
             if nextUpOutcome.didSucceed || resumeOutcome.didSucceed {
-                self.nextUpItems = nextNextUpItems
+                self.nextUpItems = merged.nextUp
             }
         }
         persistCurrentHomeSnapshot(for: effectiveStamp.profileID)
@@ -934,6 +944,11 @@ extension EmbyService {
         )
     }
 
+    private func bumpFavoriteMutationVersion(for itemId: String) {
+        favoriteMutationVersion &+= 1
+        favoriteItemMutationVersion[itemId] = favoriteMutationVersion
+    }
+
     func setFavorite(itemId: String, favorite: Bool, itemSnapshot: EmbyItem? = nil) async -> Bool {
         guard let stamp = currentStamp(),
               let url = endpointURL("/Users/\(userId)/FavoriteItems/\(itemId)") else { return false }
@@ -952,6 +967,7 @@ extension EmbyService {
 
         let actionSeq = (favoriteActionSequence[itemId] ?? 0) &+ 1
         favoriteActionSequence[itemId] = actionSeq
+        bumpFavoriteMutationVersion(for: itemId)
 
         verifiedUserDataIds.insert(itemId)
         if favorite {
@@ -982,6 +998,7 @@ extension EmbyService {
             if (inFlightFavoriteCount[itemId] ?? 0) == 0 {
                 inFlightFavoriteCount.removeValue(forKey: itemId)
                 confirmedFavoriteBaseline.removeValue(forKey: itemId)
+                latestConfirmedFavoriteSeq.removeValue(forKey: itemId)
                 latestFailedFavoriteSeq.removeValue(forKey: itemId)
             }
         }
@@ -994,6 +1011,7 @@ extension EmbyService {
             // Roll back to the confirmed server baseline (never an unconfirmed intermediate optimistic state).
             guard favoriteActionSequence[itemId] == actionSeq,
                   let baseline = confirmedFavoriteBaseline[itemId] else { return false }
+            bumpFavoriteMutationVersion(for: itemId)
             if baseline.wasFavorite {
                 favoriteItemIds.insert(itemId)
                 if let restored = baseline.cachedItem, !cachedFavoriteItems.contains(where: { $0.Id == itemId }) {
@@ -1015,15 +1033,22 @@ extension EmbyService {
         }
 
         let confirmedCached = favorite ? (itemSnapshot ?? cachedFavoriteItems.first(where: { $0.Id == itemId })) : nil
-        confirmedFavoriteBaseline[itemId] = (
-            wasFavorite: favorite,
-            wasExplicitUnfav: !favorite,
-            cachedItem: confirmedCached
-        )
+        // Enforce monotonic confirmed sequence so a delayed earlier ACK can never overturn a newer confirmed toggle.
+        let didAdvanceConfirmed = actionSeq > (latestConfirmedFavoriteSeq[itemId] ?? 0)
+        if didAdvanceConfirmed {
+            latestConfirmedFavoriteSeq[itemId] = actionSeq
+            confirmedFavoriteBaseline[itemId] = (
+                wasFavorite: favorite,
+                wasExplicitUnfav: !favorite,
+                cachedItem: confirmedCached
+            )
+        }
+        bumpFavoriteMutationVersion(for: itemId)
 
-        // If a newer toggle already failed while this older call succeeded on the server, reconcile local state to confirmed server state.
+        // If a newer toggle already failed while this newer confirmed call succeeded on the server, reconcile local state.
         let latestFailed = latestFailedFavoriteSeq[itemId]
-        if favoriteActionSequence[itemId] == actionSeq || (latestFailed != nil && favoriteActionSequence[itemId] == latestFailed) {
+        if favoriteActionSequence[itemId] == actionSeq
+            || (didAdvanceConfirmed && latestFailed != nil && favoriteActionSequence[itemId] == latestFailed) {
             if favorite {
                 explicitlyUnfavoritedIds.remove(itemId)
                 favoriteItemIds.insert(itemId)
@@ -1065,6 +1090,15 @@ extension EmbyService {
         }
         let pageSize = 300
         let maxPages = 20
+        let isDefaultFullRead = (watchedFilter == nil && sortBy == "DateCreated,SortName" && sortOrder == "Descending")
+        let readStartMutationVersion = favoriteMutationVersion
+        let thisFullReadSeq: UInt64?
+        if isDefaultFullRead {
+            fullFavoritesReadSeq &+= 1
+            thisFullReadSeq = fullFavoritesReadSeq
+        } else {
+            thisFullReadSeq = nil
+        }
         let filterValue: String = {
             switch watchedFilter {
             case .some(true): return "IsFavorite,IsPlayed"
@@ -1122,26 +1156,64 @@ extension EmbyService {
             return (fallback, false)
         }
 
-        let serverFavIds = Set(accumulated.map(\.Id))
-        let updatedFavIds: Set<String>
-        if watchedFilter == nil {
-            if serverTotal > accumulated.count {
-                updatedFavIds = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
-            } else {
-                updatedFavIds = serverFavIds.subtracting(explicitlyUnfavoritedIds)
-            }
-        } else {
-            updatedFavIds = favoriteItemIds.union(serverFavIds).subtracting(explicitlyUnfavoritedIds)
+        // Drop stale default full reads superseded by a newer completed full read for this account.
+        if let thisFullReadSeq, thisFullReadSeq < latestCompletedFullFavoritesReadSeq {
+            let current = cachedFavoriteItems
+                .filter { !explicitlyUnfavoritedIds.contains($0.Id) }
+                .map { overlayLiveUserData(on: $0) }
+            return (current, true)
         }
+
+        // Preserve any item mutated locally (or still in flight) after this GET started.
+        var protectedIds = Set<String>()
+        for (id, version) in favoriteItemMutationVersion where version > readStartMutationVersion {
+            protectedIds.insert(id)
+        }
+        for (id, count) in inFlightFavoriteCount where count > 0 {
+            protectedIds.insert(id)
+        }
+
+        let serverFavIds = Set(accumulated.map(\.Id))
+        var updatedFavIds: Set<String>
+        if watchedFilter == nil && serverTotal <= accumulated.count {
+            updatedFavIds = serverFavIds
+        } else {
+            updatedFavIds = favoriteItemIds.union(serverFavIds)
+        }
+        for pid in protectedIds {
+            if favoriteItemIds.contains(pid) {
+                updatedFavIds.insert(pid)
+            } else {
+                updatedFavIds.remove(pid)
+            }
+        }
+        updatedFavIds.subtract(explicitlyUnfavoritedIds)
         if favoriteItemIds != updatedFavIds {
             favoriteItemIds = updatedFavIds
             persistKnownUserDataSets()
         }
 
-        let overlaid = accumulated
-            .filter { !explicitlyUnfavoritedIds.contains($0.Id) }
+        var overlaid = accumulated
+            .filter { item in
+                if explicitlyUnfavoritedIds.contains(item.Id) { return false }
+                if protectedIds.contains(item.Id) && !favoriteItemIds.contains(item.Id) { return false }
+                return true
+            }
             .map { overlayLiveUserData(on: $0) }
-        if watchedFilter == nil && sortBy == "DateCreated,SortName" && sortOrder == "Descending" {
+
+        var overlaidIds = Set(overlaid.map(\.Id))
+        for pid in protectedIds where favoriteItemIds.contains(pid) && !overlaidIds.contains(pid) {
+            if let snap = cachedFavoriteItems.first(where: { $0.Id == pid }) ?? confirmedFavoriteBaseline[pid]?.cachedItem {
+                let liveSnap = overlayLiveUserData(on: snap)
+                if watchedFilter == nil || isEffectivelyPlayed(liveSnap) == watchedFilter {
+                    overlaid.insert(liveSnap, at: 0)
+                    overlaidIds.insert(pid)
+                }
+            }
+        }
+
+        if let thisFullReadSeq {
+            latestCompletedFullFavoritesReadSeq = thisFullReadSeq
             self.cachedFavoriteItems = overlaid
         }
         if let watchedFilter {

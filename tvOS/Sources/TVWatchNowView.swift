@@ -73,15 +73,15 @@ struct TVWatchNowView: View {
                                         primaryOpensDetail: true,
                                         showRemoveFromResume: isResume,
                                         onPlay: {
-                                            if item.isSeries {
-                                                onOpenItem(item)
-                                            } else {
+                                            if item.isDirectlyPlayable {
                                                 onPlayItem(PlaybackLaunchRequest(item: item))
+                                            } else {
+                                                onOpenItem(item)
                                             }
                                         },
-                                        onPlayFromStart: item.isSeries ? nil : {
+                                        onPlayFromStart: item.isDirectlyPlayable ? {
                                             onPlayItem(PlaybackLaunchRequest(item: item, startFromBeginning: true))
-                                        },
+                                        } : nil,
                                         onOpenDetail: { onOpenItem(item) }
                                     )
                                     .id("upnext-\(item.Id)")
@@ -128,10 +128,10 @@ struct TVWatchNowView: View {
                                             width: 460,
                                             showRemoveFromResume: false,
                                             onPlay: {
-                                                if item.isSeries {
-                                                    onOpenItem(item)
-                                                } else {
+                                                if item.isDirectlyPlayable {
                                                     onPlayItem(PlaybackLaunchRequest(item: item))
+                                                } else {
+                                                    onOpenItem(item)
                                                 }
                                             },
                                             onOpenDetail: { onOpenItem(item) }
@@ -165,10 +165,10 @@ struct TVWatchNowView: View {
                         emby: emby,
                         onOpen: { onOpenItem(item) },
                         onPlay: {
-                            if item.isSeries {
-                                onOpenItem(item)
-                            } else {
+                            if item.isDirectlyPlayable {
                                 onPlayItem(PlaybackLaunchRequest(item: item))
+                            } else {
+                                onOpenItem(item)
                             }
                         }
                     )
@@ -300,25 +300,25 @@ struct TVWatchNowView: View {
 
                     HStack(spacing: 20) {
                         let liveHero = emby.overlayLiveUserData(on: item)
-                        let hasHeroResume = !liveHero.isSeries && !emby.isEffectivelyPlayed(liveHero) && (liveHero.resumeSeconds > 15 || liveHero.progressRatio > 0.01)
+                        let hasHeroResume = liveHero.isDirectlyPlayable && !emby.isEffectivelyPlayed(liveHero) && (liveHero.resumeSeconds > 15 || liveHero.progressRatio > 0.01)
 
                         Button {
-                            if liveHero.isSeries {
-                                onOpenItem(liveHero)
-                            } else {
+                            if liveHero.isDirectlyPlayable {
                                 onPlayItem(PlaybackLaunchRequest(item: liveHero))
+                            } else {
+                                onOpenItem(liveHero)
                             }
                         } label: {
                             Label(
-                                liveHero.isSeries ? "查看剧集" : (hasHeroResume ? "继续播放" : "立即播放"),
-                                systemImage: liveHero.isSeries ? "rectangle.stack.fill" : "play.fill"
+                                liveHero.isSeries ? "查看剧集" : (liveHero.isBoxSet ? "查看合集" : (!liveHero.isDirectlyPlayable ? "查看详情" : (hasHeroResume ? "继续播放" : "立即播放"))),
+                                systemImage: liveHero.isDirectlyPlayable ? "play.fill" : "rectangle.stack.fill"
                             )
                             .font(.caption)
                             .fontWeight(.semibold)
                         }
                         .buttonStyle(TVActionPillButtonStyle(emphasis: .primary))
 
-                        if !liveHero.isSeries {
+                        if liveHero.isDirectlyPlayable {
                             Button {
                                 onOpenItem(liveHero)
                             } label: {
